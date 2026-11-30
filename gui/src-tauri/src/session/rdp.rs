@@ -208,7 +208,7 @@ pub struct RdpOpenArgs {
     /// in the Connection Request and Rustion's
     /// `extract_username_from_cookie` parses only the former, so a
     /// `msts=` token is silently invisible to it — see
-    /// [`super::rdp::describe_finalize_error`].
+    /// [`super::rdp::describe_connect_error`].
     pub ticket_cookie: Option<String>,
     /// Opt in to the Graphics Pipeline (MS-RDPEGFX) for this
     /// session. Only has an effect in a build with the `rdp_egfx`
@@ -988,7 +988,7 @@ async fn dial(
     }
     let should_upgrade = ironrdp_async::connect_begin(&mut framed, &mut connector)
         .await
-        .map_err(|e| DialError::fatal(format!("rdp: connect_begin: {}", e.report())))?;
+        .map_err(|e| DialError::fatal(describe_connect_error(args, "connect_begin", &e)))?;
 
     // Stage 3: TLS upgrade. ironrdp-tls returns the server cert
     // as `x509_cert::Certificate`; extract the SubjectPublicKeyInfo
@@ -1031,7 +1031,7 @@ async fn dial(
     )
     .await
     .map_err(|e| {
-        let message = describe_finalize_error(args, &e);
+        let message = describe_connect_error(args, "connect_finalize", &e);
         if peer_hung_up(&e) {
             DialError::transient(message)
         } else {
@@ -3119,7 +3119,7 @@ fn cert_der_sha256(der: &[u8]) -> String {
     out
 }
 
-/// Render a `connect_finalize` failure with its full cause chain, plus
+/// Render a `connect_begin` / `connect_finalize` failure (`phase`) with its full cause chain, plus
 /// a bastion-specific hint when the peer hung up.
 ///
 /// ironrdp's `Display` prints only `[context @ file:line] kind` — the
@@ -3135,16 +3135,19 @@ fn cert_der_sha256(der: &[u8]) -> String {
 /// RDP-level error PDU, so the operator's client can only ever observe
 /// EOF. When we're on a ticketed dial and the chain bottoms out in a
 /// closed connection, say so and point at the hop that actually broke.
-fn describe_finalize_error(args: &RdpOpenArgs, e: &ironrdp::connector::ConnectorError) -> String {
-    let report = format!("rdp: connect_finalize: {}", e.report());
+fn describe_connect_error(args: &RdpOpenArgs, phase: &str, e: &ironrdp::connector::ConnectorError) -> String {
+    // `phase` stays in the text: `commands::connect::is_connect_layer_error`
+    // matches on "connect_begin" to pick the next host candidate.
+    let report = format!("rdp: {phase}: {}", e.report());
     if let Some(message) = logon_failure_message(&report, &args.host, args.username.as_str()) {
         message
     } else if args.ticket_cookie.is_some() && peer_hung_up(e) {
         format!(
             "{report} — the Rustion bastion at {}:{} closed the connection without \
              answering the RDP exchange. The bastion never reports why on the wire, so \
-             the reason is only in its log: look for the `AUTH_FAILURE` / `RDP session \
-             error` pair for this peer address. A rejected ticket (`user=unknown`, \
+             the reason is only in its log: look for the `AUTH_FAILURE`, `BV target logon \
+             refused` or `RDP session error` entries for this peer address (for example a \
+             password credential on a proxy built without the `nla` feature). A rejected ticket (`user=unknown`, \
              `reason=invalid username or password`) and a failed bastion→target dial \
              both surface here as a bare EOF.",
             args.host, args.port
