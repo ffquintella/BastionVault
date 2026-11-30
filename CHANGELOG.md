@@ -485,6 +485,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### AI-assistant server: survive a re-login
+
+- **The local MCP server no longer stays stopped while the GUI is still signed in after a re-login in the same vault** (T562)
+  -- A FIDO2 or step-up sign-in replaces the session token, which stopped the server ("the BastionVault session this server was started under has ended"); nothing started it again because the GUI only autostarts on the signed-out to signed-in edge. The server now rebinds to the new session in the same vault and mode; a sign-out or a different vault still leaves it off.
+
 #### SQL browser: reconnect when the plugin lost the session
 
 - **A SQL session that the plugin lost (`session_on_other_node`, after a plugin restart or reload) now reconnects by itself under the same window instead of ending** (T561, S109)

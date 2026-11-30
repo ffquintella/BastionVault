@@ -230,6 +230,7 @@ impl McpHost {
             Some(address) => address.to_string(),
             None => "the local vault on this device".to_string(),
         };
+        let bound_to = fingerprint.clone();
         let session = Arc::new(link::SessionGuard { app: app.clone(), fingerprint });
         let instance = self.next_instance.fetch_add(1, Ordering::SeqCst);
         let broker = Arc::new(PromptBroker::new());
@@ -244,8 +245,30 @@ impl McpHost {
                 // connection. Only this instance: a fresh sign-in may already
                 // have started another.
                 let app = ended_app.clone();
+                let bound_to = bound_to.clone();
                 std::thread::spawn(move || {
-                    app.state::<AppState>().mcp_host.stop_instance(instance, Some(&app), link::SESSION_ENDED);
+                    let state = app.state::<AppState>();
+                    state.mcp_host.stop_instance(instance, Some(&app), link::SESSION_ENDED);
+                    // A re-login in the same vault (a FIDO2/step-up sign-in, a
+                    // token swap) replaces the token while the operator is still
+                    // signed in: nothing else would start the server again, as the
+                    // GUI only autostarts on the signed-out -> signed-in edge.
+                    // Rebind to the new session; a sign-out has none, and a
+                    // different vault is the operator's switch to confirm.
+                    let rebind = tauri::async_runtime::block_on(async {
+                        let same_vault = link::current_session(&state)
+                            .await
+                            .is_some_and(|(now, _)| now.mode == bound_to.mode && now.vault == bound_to.vault);
+                        same_vault && enabled_preference()
+                    });
+                    if rebind {
+                        match tauri::async_runtime::block_on(state.mcp_host.start(&app, &state)) {
+                            Ok(_) => {
+                                log::info!(target: "mcp", "rebound the AI-assistant server to the new session in the same vault")
+                            }
+                            Err(e) => log::warn!(target: "mcp", "AI-assistant server did not rebind: {e}"),
+                        }
+                    }
                 });
             }),
         };
