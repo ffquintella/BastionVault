@@ -560,9 +560,15 @@ impl SessionTask {
                 self.emit_aborted(cause).await;
                 Err(aborted_refusal(cause))
             }
-            Err(ExecError::ConnectTimeout) => {
+            Err(error @ ExecError::ConnectTimeout { .. }) => {
+                log::warn!(
+                    target: "security",
+                    "connect.agent.ssh direct connect timed out: resource={} profile={} {error}",
+                    self.resource,
+                    self.profile_id
+                );
                 self.emit_aborted(AbortCause::Timeout).await;
-                Err(SessionRefusal::new("mcp_session_timeout", 504, ExecError::ConnectTimeout.to_string()))
+                Err(SessionRefusal::new("mcp_session_timeout", 504, error.to_string()))
             }
             Err(other) => {
                 self.emit_aborted(AbortCause::ExecutorError).await;
@@ -641,11 +647,18 @@ impl SessionTask {
                 ),
             ),
             ExecError::Aborted(cause) => ("aborted", Some(cause_str(*cause).to_string()), aborted_refusal(*cause)),
-            ExecError::ConnectTimeout => (
-                "not_run",
-                Some("connect_timeout".to_string()),
-                SessionRefusal::new("mcp_session_timeout", 504, error.to_string()),
-            ),
+            ExecError::ConnectTimeout { .. } => {
+                log::warn!(
+                    target: "security",
+                    "connect.agent.ssh bastion listener connect timed out: resource={} {error}",
+                    self.resource
+                );
+                (
+                    "not_run",
+                    Some("connect_timeout".to_string()),
+                    SessionRefusal::new("mcp_session_timeout", 504, error.to_string()),
+                )
+            }
             ExecError::BastionNoAnswer => (
                 "failed",
                 Some("no_answer".to_string()),
@@ -658,7 +671,7 @@ impl SessionTask {
         match &error {
             ExecError::HostKeyMismatch { .. } => self.emit_refused("mcp_session_host_key_mismatch").await,
             ExecError::Aborted(cause) => self.emit_aborted(*cause).await,
-            ExecError::ConnectTimeout => self.emit_aborted(AbortCause::Timeout).await,
+            ExecError::ConnectTimeout { .. } => self.emit_aborted(AbortCause::Timeout).await,
             _ => self.emit_aborted(AbortCause::ExecutorError).await,
         }
         Err(refusal)

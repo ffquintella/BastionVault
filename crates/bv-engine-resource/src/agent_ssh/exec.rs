@@ -154,7 +154,11 @@ pub enum ExecError {
     /// The server's key is not the pinned one. Nothing was authenticated.
     HostKeyMismatch { observed: String },
     /// The connect budget ran out before the session was authenticated.
-    ConnectTimeout,
+    /// `phase` is the step that was still running (`tcp connect`, `ssh
+    /// handshake` or `authentication`) and `dialed` the checked addresses, so
+    /// an operator can tell an unreachable address (a dropped SYN never gets
+    /// past `tcp connect`) from a slow login.
+    ConnectTimeout { phase: &'static str, dialed: String },
     /// No checked address accepted a TCP connection.
     Connect(String),
     /// The server refused the login.
@@ -179,7 +183,11 @@ impl std::fmt::Display for ExecError {
             Self::HostKeyMismatch { observed } => {
                 write!(f, "the target's host key {observed} is not the pinned one; nothing was sent")
             }
-            Self::ConnectTimeout => write!(f, "connecting and authenticating took longer than the connect budget"),
+            Self::ConnectTimeout { phase, dialed } => write!(
+                f,
+                "connecting and authenticating took longer than the connect budget: still in `{phase}` dialing \
+                 {dialed}"
+            ),
             Self::Connect(e) => write!(f, "no checked address accepted the connection: {e}"),
             Self::AuthRejected => write!(f, "the target refused the login"),
             Self::ExecRejected => write!(f, "the target refused to run the command"),
@@ -328,6 +336,11 @@ fn signal_name(sig: &Sig) -> String {
     }
 }
 
+/// The steps of [`connect_and_login`], as a connect timeout names them.
+const PHASE_TCP: &str = "tcp connect";
+const PHASE_HANDSHAKE: &str = "ssh handshake";
+const PHASE_AUTH: &str = "authentication";
+
 /// Connect to the first checked address that accepts, and authenticate.
 /// Takes the login by value: it is dropped — its secret wiped — as soon as
 /// authentication is over, whatever the outcome.
@@ -337,7 +350,14 @@ async fn connect_and_login(
     login: SshLogin,
     deadline: Instant,
     observed: Arc<Mutex<Option<String>>>,
+    phase: Arc<Mutex<&'static str>>,
 ) -> Result<client::Handle<Client>, ExecError> {
+    let set_phase = |p: &'static str| {
+        if let Ok(mut g) = phase.lock() {
+            *g = p;
+        }
+    };
+    set_phase(PHASE_TCP);
     let mut last_err = String::from("no address to dial");
     let mut stream = None;
     for addr in addrs {
@@ -357,6 +377,7 @@ async fn connect_and_login(
         ..Default::default()
     });
     let handler = Client { pinned, observed: observed.clone() };
+    set_phase(PHASE_HANDSHAKE);
     let mut handle = match client::connect_stream(config, stream, handler).await {
         Ok(h) => h,
         Err(e) => {
@@ -370,6 +391,7 @@ async fn connect_and_login(
         }
     };
 
+    set_phase(PHASE_AUTH);
     let username = login.username().to_string();
     let result = match &login {
         SshLogin::Password { password, .. } => {
@@ -476,14 +498,19 @@ async fn run_session(
     let deadline = limits.deadline;
     let observed = Arc::new(Mutex::new(None));
     let connect_deadline = (Instant::now() + connect_budget).min(deadline);
-    let login_fut = connect_and_login(addrs, host_key_sha256, login, deadline, observed.clone());
+    let phase = Arc::new(Mutex::new(PHASE_TCP));
+    let login_fut = connect_and_login(addrs, host_key_sha256, login, deadline, observed.clone(), phase.clone());
     let handle = tokio::select! {
         biased;
         cause = aborted(&mut abort) => return Err(ExecError::Aborted(cause)),
         connected = tokio::time::timeout_at(connect_deadline, login_fut) => {
             match connected {
                 Ok(result) => result?,
-                Err(_) => return Err(ExecError::ConnectTimeout),
+                Err(_) => {
+                    let phase = phase.lock().map(|g| *g).unwrap_or(PHASE_TCP);
+                    let dialed = addrs.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+                    return Err(ExecError::ConnectTimeout { phase, dialed });
+                }
             }
         }
     };
@@ -698,6 +725,51 @@ mod tests {
 
     fn no_abort() -> (watch::Sender<Option<AbortCause>>, watch::Receiver<Option<AbortCause>>) {
         watch::channel(None)
+    }
+
+    /// A connect timeout must say which step was stuck and where it dialed:
+    /// "connecting and authenticating took too long" alone sent an operator
+    /// to the SSH role when the real cause was a route that never connected.
+    /// A listener that accepts the TCP connection and then says nothing
+    /// stalls the handshake, so the error names `ssh handshake` and the
+    /// address, not `tcp connect` or `authentication`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn connect_timeout_names_the_stalled_phase_and_the_address() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = silent.accept().await {
+                held.push(stream);
+            }
+        });
+        let target = DestinationPolicy::new(TargetCidrs::default(), [], [])
+            .permit_loopback_for_tests()
+            .resolve_and_check(&SystemResolver, "127.0.0.1", port)
+            .expect("the seam admits loopback");
+        let spec = ExecSpec {
+            target,
+            host_key_sha256: [0u8; 32],
+            login: password("hunter2"),
+            command: "uptime".to_string(),
+            connect_budget: Duration::from_millis(300),
+            deadline: Instant::now() + Duration::from_secs(10),
+            output_limit: 64 * 1024,
+            drain_limit: 1 << 20,
+            transcript_stream_limit: 1 << 20,
+        };
+        let (_tx, rx) = no_abort();
+        let error = run(spec, rx).await.err().expect("a silent server cannot be logged in to");
+        match &error {
+            ExecError::ConnectTimeout { phase, dialed } => {
+                assert_eq!(*phase, PHASE_HANDSHAKE, "{error}");
+                assert!(dialed.contains(&format!("127.0.0.1:{port}")), "{error}");
+            }
+            other => panic!("expected a connect timeout, got {other}"),
+        }
+        let text = error.to_string();
+        assert!(text.contains("ssh handshake") && text.contains(&format!("127.0.0.1:{port}")), "{text}");
+        hold.abort();
     }
 
     fn password_server(reply: ScriptedReply) -> TestServerConfig {

@@ -485,6 +485,16 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### FerroGate: a machine-bound session no longer expires before the user's own
+
+- **A sign-in that binds a user to a machine now lasts as long as the user's own token had left, instead of the machine's shorter approval TTL** (T564, S89)
+  -- The combined token used the machine's `ttl_seconds` (1 hour by default in the approve form) and dropped the user's longer session, so a machine-enforcing server kept asking you to sign in again to bind the machine. Machine-only logins keep the machine's TTL.
+
+#### MCP brokered sessions: explain a direct route and a connect timeout
+
+- **An MCP SSH command that times out while connecting now names the step that was stuck and the address it dialed, and the route decision is logged** (T563, S119)
+  -- The `mcp_session_timeout` text read "connecting and authenticating took longer than the connect budget" whether the TCP connect never completed (a dropped SYN to an unreachable host), the SSH handshake stalled, or the login was slow, which sent operators to the SSH role. It now ends with ``still in `tcp connect` dialing 10.0.0.5:22`` (or `ssh handshake` / `authentication`), for the direct and the bastion-listener leg alike, and the vault logs the same line on the `security` target. Every agent session also logs `connect.agent route:` with the transport, where it came from, whether bastions are pinned, how many asset groups the lookup found and whether it went `direct` or `bastion` — a session that went direct used to leave no trace of why. The routing rule itself is unchanged.
+
 #### AI-assistant server: survive a re-login
 
 - **The local MCP server no longer stays stopped while the GUI is still signed in after a re-login in the same vault** (T562)

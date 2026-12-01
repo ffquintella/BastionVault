@@ -527,6 +527,11 @@ mod executor {
         if !mounted {
             // No Rustion engine mounted: direct is the only transport there
             // is, unless the profile itself names a bastion.
+            log::info!(
+                target: "security",
+                "connect.agent route: resource={resource} rustion_mounted=false profile_is_rustion={profile_is_rustion} \
+                 route=direct"
+            );
             return match decide_route(profile_is_rustion, false, None, false).map_err(bastion)? {
                 None => Ok(TransportRoute::Direct),
                 Some(_) => Err(bastion("no Rustion engine is mounted to route this session through".into())),
@@ -564,7 +569,25 @@ mod executor {
             .unwrap_or_default();
         let transport = data.get("transport").and_then(Value::as_str);
         let has_bastion = data.get("bastions").and_then(Value::as_array).is_some_and(|b| !b.is_empty());
-        Ok(match decide_route(profile_is_rustion, true, transport, has_bastion).map_err(bastion)? {
+        let decision = decide_route(profile_is_rustion, true, transport, has_bastion).map_err(bastion)?;
+        // The route is the one security-relevant choice made here and it was
+        // invisible: a session that went direct left no trace of why. Log the
+        // inputs, never a credential. `asset_groups` being 0 for a resource a
+        // group-tier policy is meant to cover is the thing to look for.
+        log::info!(
+            target: "security",
+            "connect.agent route: resource={resource} rustion_mounted=true profile_is_rustion={profile_is_rustion} \
+             transport={} transport_source={} bastions_pinned={} bastions_source={} asset_groups={} \
+             resource_type={} route={}",
+            transport.unwrap_or("-"),
+            data.get("transport_source").and_then(Value::as_str).unwrap_or("-"),
+            has_bastion,
+            data.get("bastions_source").and_then(Value::as_str).unwrap_or("-"),
+            groups.len(),
+            resource_type.as_deref().unwrap_or("-"),
+            if decision.is_some() { "bastion" } else { "direct" },
+        );
+        Ok(match decision {
             None => TransportRoute::Direct,
             Some(why) => TransportRoute::Bastion(BastionRoute { why, resource_type, asset_group_ids: groups }),
         })
