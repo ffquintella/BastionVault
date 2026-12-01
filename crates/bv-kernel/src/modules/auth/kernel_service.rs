@@ -33,6 +33,10 @@ impl TokenService for AuthModule {
             return Ok(None);
         };
         Ok(store.lookup(token).await?.map(|te| TokenInfo {
+            // Remaining, not configured: age is already deducted.
+            remaining_ttl: (te.creation_time + std::time::Duration::from_secs(te.ttl))
+                .duration_since(std::time::SystemTime::now())
+                .unwrap_or_default(),
             display_name: te.display_name,
             policies: te.policies,
             meta: te.meta,

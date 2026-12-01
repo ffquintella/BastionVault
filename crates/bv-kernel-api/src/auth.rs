@@ -43,6 +43,11 @@ pub struct TokenInfo {
     pub meta: HashMap<String, String>,
     /// Auth mount path the token was issued from, e.g. `"auth/userpass/"`.
     pub path: String,
+    /// How long the token has left to live, computed at lookup. Zero when it
+    /// has no TTL (root) or is already due. Read-only: it exists so a caller
+    /// that replaces a token with a successor can size the successor, not so
+    /// it can act on the token's lifecycle.
+    pub remaining_ttl: Duration,
 }
 
 impl TokenInfo {

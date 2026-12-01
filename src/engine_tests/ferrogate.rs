@@ -162,7 +162,7 @@ mod test {
     /// Mint a userpass user with `policies` and log in, returning its token.
     #[maybe_async::maybe_async]
     async fn make_user_token(core: &dyn VaultCtx, root_token: &str, user: &str, policies: &str) -> String {
-        let body = json!({ "password": "pw", "policies": policies }).as_object().cloned();
+        let body = json!({ "password": "pw", "policies": policies, "ttl": 7200 }).as_object().cloned();
         test_write_api(core, root_token, &format!("auth/userpass/users/{user}"), true, body).await.unwrap();
         let mut req = Request::new(format!("auth/userpass/login/{user}"));
         req.operation = Operation::Write;
@@ -208,6 +208,9 @@ mod test {
         // A user whose policies overlap the machine's only on "shared".
         let user_token = make_user_token(&core, &root_token, "alice", "shared,useronly").await;
 
+        // `make_user_token` gives users a 2h session, well above the machine's 600s.
+        let user_ttl: i64 = 7200;
+
         // Bind: the minted token's named policies = intersection ("shared"),
         // never the machine-only or user-only ones. "default" is baseline.
         let mut req = Request::new("auth/ferrogate/login");
@@ -218,6 +221,16 @@ mod test {
         assert!(auth.policies.contains(&"shared".to_string()), "policies = {:?}", auth.policies);
         assert!(!auth.policies.contains(&"machineonly".to_string()), "machine-only must be dropped");
         assert!(!auth.policies.contains(&"useronly".to_string()), "user-only must be dropped");
+
+        // Regression: the combined session replaces the user token, so it must
+        // not be cut short by the machine's own (shorter) approval TTL — that
+        // logged operators out of a machine-bound server long before their
+        // user session was due to end.
+        let combined_ttl = auth.lease.ttl.as_secs() as i64;
+        assert!(
+            combined_ttl > 600 && combined_ttl <= user_ttl,
+            "combined ttl {combined_ttl}s must follow the user's {user_ttl}s, not the machine's 600s"
+        );
 
         // The intermediate user token is revoked — a self-lookup with it fails.
         let mut lk = Request::new("auth/token/lookup-self");

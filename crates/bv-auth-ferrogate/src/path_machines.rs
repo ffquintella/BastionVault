@@ -45,6 +45,9 @@ struct BoundUser {
     policies: Vec<String>,
     entity_id: String,
     username: String,
+    /// Time the user's own session had left when it was bound. The combined
+    /// token replaces that session, so it inherits this lifetime.
+    user_ttl_remaining: Duration,
 }
 
 fn machine_key(id: &str) -> String {
@@ -659,7 +662,11 @@ impl FerroGateBackendInner {
             log::warn!(target: "security", "ferrogate: failed to revoke bound user token: {e}");
         }
 
-        Ok(Some(BoundUser { policies, entity_id, username }))
+        // Remaining, not configured, lifetime: never grant the combined
+        // session longer than the user's own token had left.
+        let user_ttl_remaining = te.remaining_ttl;
+
+        Ok(Some(BoundUser { policies, entity_id, username, user_ttl_remaining }))
     }
 
     /// Count machines currently in the `approved` state.
@@ -916,7 +923,16 @@ impl FerroGateBackendInner {
                     None => m.policies.clone(),
                 };
 
-                let ttl = if m.ttl_seconds > 0 { m.ttl_seconds } else { config.default_token_ttl };
+                // A bound user token means this is the user's session on an
+                // attested machine, so its length follows the user's token. The
+                // machine's approval TTL only sizes machine-only sessions; applying
+                // it here cut the session short of the user's own (the "this
+                // server now requires machine identity" re-login loop).
+                let ttl = match bound.as_ref().map(|b| b.user_ttl_remaining.as_secs()).filter(|t| *t > 0) {
+                    Some(user_ttl) => user_ttl,
+                    None if m.ttl_seconds > 0 => m.ttl_seconds,
+                    None => config.default_token_ttl,
+                };
                 let mut auth = Auth {
                     lease: Lease { ttl: Duration::from_secs(ttl), renewable: ttl > 0, ..Default::default() },
                     display_name: spiffe_id.clone(),
