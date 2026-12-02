@@ -488,7 +488,7 @@ EXAMPLE ENTRY:
 #### Sharing: an owner or administrator can grant on a namespaced KV secret
 
 - **The Share dialog on a KV secret now offers Grant access and Transfer to an `administrator` and to the secret's owner when the secret was stamped in another namespace** (T565, S89)
-  -- The dialog compared the secret's owner entity id with the session's, but entity ids are namespace-scoped, so the same login never matched across namespaces; it now also matches the owner's login alias in the active namespace. The KV admin check accepted only the exact names `root` and `admin`; it now takes the same delegated-admin set as the rest of the GUI. The API authorized every request throughout.
+  -- The dialog compared the secret's owner entity id with the session's, but entity ids are namespace-scoped, so the same login never matched across namespaces; it now also matches the owner's login alias in the active namespace, in the Share dialog, the secrets list badge ("you" instead of "owned") and the entity label. The KV admin check accepted only the exact names `root` and `admin`; it now takes the same delegated-admin set as the rest of the GUI. The API authorized every request throughout.
 
 #### FerroGate: a machine-bound session no longer expires before the user's own
 

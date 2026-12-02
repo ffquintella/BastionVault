@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { Layout } from "../components/Layout";
+import { useIsCallerEntity } from "../hooks/useIsCallerEntity";
 import { ObjectSharingCard } from "../components/ObjectSharingCard";
 import {
   Badge,
@@ -27,7 +28,6 @@ import { TransferToNamespaceModal } from "../components/TransferToNamespaceModal
 import * as api from "../lib/api";
 import { extractError } from "../lib/error";
 
-import { useAuthStore } from "../stores/authStore";
 import { useNamespaceStore } from "../stores/namespaceStore";
 import { useAssetGroupMap } from "../hooks/useAssetGroupMap";
 
@@ -230,7 +230,7 @@ export function SecretsPage() {
   // to render an owner badge next to each secret in the listing.
   // Folder entries are not present.
   const [ownerByKey, setOwnerByKey] = useState<Record<string, string>>({});
-  const callerEntityId = useAuthStore((s) => s.entityId);
+  const isCaller = useIsCallerEntity();
 
   const loadKeys = useCallback(async () => {
     setLoading(true);
@@ -661,11 +661,7 @@ export function SecretsPage() {
                     const isFolder = key.endsWith("/");
                     const ownerId = isFolder ? undefined : ownerByKey[key];
                     const ownerKnown = ownerId !== undefined;
-                    const ownerSelf =
-                      ownerKnown &&
-                      ownerId !== "" &&
-                      callerEntityId !== "" &&
-                      ownerId === callerEntityId;
+                    const ownerSelf = ownerKnown && isCaller(ownerId);
                     return (
                       <div key={key}>
                         <button

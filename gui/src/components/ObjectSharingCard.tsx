@@ -32,7 +32,7 @@ import {
 } from "../lib/sqlPrivileges";
 import { isAdminUser } from "../lib/access";
 import { useAuthStore } from "../stores/authStore";
-import { useEntityDirectoryStore } from "../stores/entityDirectoryStore";
+import { useIsCallerEntity } from "../hooks/useIsCallerEntity";
 import * as api from "../lib/api";
 import { extractError } from "../lib/error";
 
@@ -248,23 +248,8 @@ export function ObjectSharingCard({
   const policies = useAuthStore((s) => s.policies);
   const entityId = useAuthStore((s) => s.entityId);
   const isAdmin = isAdminPolicy(policies);
-  const primaryMount = useAuthStore((s) => s.primaryMount);
-  const primaryName = useAuthStore((s) => s.primaryName);
-  const lookupAlias = useEntityDirectoryStore((s) => s.lookup);
-  useEntityDirectoryStore((s) => s.loaded);
-  // An entity id is namespace-scoped: the same login is a different entity
-  // in each namespace, so an object stamped in `dti/esi` carries that
-  // namespace's id while the session (bound to root) carries root's. When
-  // the ids differ, the owner is still the caller if the owner entity's
-  // alias in the active namespace is the caller's own login.
-  const ownerAlias = owner?.owned ? lookupAlias(owner.entity_id) : null;
-  const isOwner =
-    owner?.owned === true &&
-    ((entityId !== "" && owner.entity_id === entityId) ||
-      (primaryMount !== "" &&
-        primaryName !== "" &&
-        ownerAlias?.mount === primaryMount &&
-        ownerAlias?.name === primaryName));
+  const isCaller = useIsCallerEntity();
+  const isOwner = owner?.owned === true && isCaller(owner.entity_id);
   const canGrant = isOwner || isAdmin;
   // A dedicated claim endpoint is open to everyone (the server rejects
   // an already-owned target); a transfer-to-self is admin-only.
@@ -283,7 +268,6 @@ export function ObjectSharingCard({
   const [newOwner, setNewOwner] = useState("");
 
   useEffect(() => {
-    void useEntityDirectoryStore.getState().ensureLoaded();
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kind, target]);

@@ -1,3 +1,4 @@
+import { useIsCallerEntity } from "../../hooks/useIsCallerEntity";
 import { useEffect } from "react";
 import { useEntityDirectoryStore } from "../../stores/entityDirectoryStore";
 
@@ -28,6 +29,7 @@ export function EntityLabel({
   className,
   showUuid,
 }: EntityLabelProps) {
+  const isCaller = useIsCallerEntity();
   const ensureLoaded = useEntityDirectoryStore((s) => s.ensureLoaded);
   const lookup = useEntityDirectoryStore((s) => s.lookup);
   // Subscribe to loaded so re-renders happen once the cache fills.
@@ -46,7 +48,9 @@ export function EntityLabel({
   }
 
   const alias = lookup(entityId);
-  const isSelf = callerEntityId !== undefined && callerEntityId === entityId;
+  const isSelf =
+    callerEntityId !== undefined &&
+    (callerEntityId === entityId || isCaller(entityId));
 
   if (!alias) {
     // Unknown entity — show the raw UUID (mono, truncated), tooltip
