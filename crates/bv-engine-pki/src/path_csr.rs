@@ -58,6 +58,7 @@ impl PkiBackend {
                 "common_name": { field_type: FieldType::Str, required: true, description: "Subject CN to put on the CSR." },
                 "alt_names": { field_type: FieldType::Str, default: "", description: "Comma-separated DNS / IP SANs to request." },
                 "ip_sans": { field_type: FieldType::Str, default: "", description: "Comma-separated IP SANs (in addition to anything in `alt_names`)." },
+                "organization": { field_type: FieldType::Str, default: "", description: "Subject Organization. Only accepted when the role leaves `organization` empty; a role that sets it locks it." },
                 "email_sans": { field_type: FieldType::Str, default: "", description: "Comma-separated email addresses to request as rfc822Name SANs (S/MIME). Requires role.allow_email_sans=true." },
                 "key_ref": { field_type: FieldType::Str, default: "", description: "Optional: pin to an existing managed key (UUID or name) instead of generating a fresh one. Subject to the role's `allow_key_reuse` / `allowed_key_refs`." },
                 "exported": { field_type: FieldType::Bool, default: false, description: "When `true`, return the freshly generated PKCS#8 PEM in the response. Ignored when `key_ref` is set (the key already lives in the managed-key store)." },
@@ -161,6 +162,8 @@ impl PkiBackendInner {
         let email_raw = req.get_data_or_default("email_sans")?.as_str().unwrap_or("").to_string();
         let email_sans = super::email_san::resolve_email_sans(&role, &email_raw)?;
 
+        let role =
+            x509::with_requested_organization(role, req.get_data_or_default("organization")?.as_str().unwrap_or(""))?;
         let role_alg = role.algorithm()?;
 
         // Optional `key_ref` reuses an existing managed key. Same

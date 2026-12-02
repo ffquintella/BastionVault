@@ -67,6 +67,40 @@ pub struct SubjectInput {
     pub ad_sid: Option<String>,
 }
 
+/// Longest `organization` value accepted: X.520 `ub-organization-name`.
+const MAX_ORGANIZATION_LEN: usize = 64;
+
+/// Resolve the subject Organization for one issuance.
+///
+/// A role's `organization` is optional. When the role sets it, the value is
+/// locked and goes on every certificate / CSR the role produces; a request
+/// that names a different one is refused rather than silently overridden.
+/// When the role leaves it empty, the requester may supply one, and it is
+/// applied to a copy of the role so every subject builder (classical, ML-DSA,
+/// composite, CSR) picks it up unchanged. An empty request leaves the
+/// Organization out of the subject.
+pub(super) fn with_requested_organization(mut role: RoleEntry, requested: &str) -> Result<RoleEntry, RvError> {
+    let requested = requested.trim();
+    if requested.is_empty() {
+        return Ok(role);
+    }
+    if !role.organization.is_empty() {
+        if role.organization == requested {
+            return Ok(role);
+        }
+        return Err(RvError::ErrString(
+            "pki: this role fixes the subject organization; the requested `organization` does not match it".into(),
+        ));
+    }
+    if requested.chars().count() > MAX_ORGANIZATION_LEN || requested.chars().any(char::is_control) {
+        return Err(RvError::ErrString(format!(
+            "pki: `organization` must be at most {MAX_ORGANIZATION_LEN} characters with no control characters"
+        )));
+    }
+    role.organization = requested.to_string();
+    Ok(role)
+}
+
 /// Mount-level URLs from `pki/config/urls` that get embedded in issued
 /// leaves.
 ///
@@ -1224,6 +1258,22 @@ pub(crate) mod tests {
             organization: "FGV".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn requested_organization_fills_an_empty_role_and_never_overrides_a_set_one() {
+        let empty = RoleEntry::default();
+        assert_eq!(with_requested_organization(empty.clone(), "  Acme  ").unwrap().organization, "Acme");
+        assert_eq!(with_requested_organization(empty, "").unwrap().organization, "", "no organization stays out");
+
+        let locked = RoleEntry { organization: "FGV".into(), ..Default::default() };
+        assert_eq!(with_requested_organization(locked.clone(), "").unwrap().organization, "FGV");
+        assert_eq!(with_requested_organization(locked.clone(), "FGV").unwrap().organization, "FGV");
+        assert!(with_requested_organization(locked, "Other").is_err(), "a locked role refuses a different value");
+
+        let too_long = "x".repeat(MAX_ORGANIZATION_LEN + 1);
+        assert!(with_requested_organization(RoleEntry::default(), &too_long).is_err());
+        assert!(with_requested_organization(RoleEntry::default(), "Ac\nme").is_err());
     }
 
     pub(crate) fn leaf_subject(cn: &str) -> SubjectInput {

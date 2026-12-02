@@ -2803,6 +2803,32 @@ function ImportKeyModal({
   );
 }
 
+/**
+ * Whether the picked role leaves the subject Organization to the requester.
+ * A role's `organization` is optional: set, it is locked onto every
+ * certificate / CSR; empty, the issue and CSR forms ask for one. Returns
+ * `false` until the role has loaded (and when it cannot be read), so the field
+ * never flashes for a role that fixes the value.
+ */
+function useRoleAsksForOrganization(mount: string, role: string): boolean {
+  const [asks, setAsks] = useState(false);
+  useEffect(() => {
+    setAsks(false);
+    if (!role) return;
+    let live = true;
+    api
+      .pkiReadRole(mount, role)
+      .then((cfg) => {
+        if (live) setAsks(!(cfg.organization ?? "").trim());
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [mount, role]);
+  return asks;
+}
+
 function IssueTab({ mount }: { mount: string }) {
   const { toast } = useToast();
   const [roles, setRoles] = useState<string[]>([]);
@@ -2814,6 +2840,8 @@ function IssueTab({ mount }: { mount: string }) {
   const [ttl, setTtl] = useState("");
   const [issuerRef, setIssuerRef] = useState("");
   const [keyRef, setKeyRef] = useState("");
+  const [organization, setOrganization] = useState("");
+  const asksOrganization = useRoleAsksForOrganization(mount, role);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<PkiIssueResult | null>(null);
 
@@ -2839,6 +2867,7 @@ function IssueTab({ mount }: { mount: string }) {
         alt_names: altNames.trim() || undefined,
         ip_sans: ipSans.trim() || undefined,
         email_sans: emailSans.trim() || undefined,
+        organization: asksOrganization ? organization.trim() || undefined : undefined,
         ttl: ttl.trim() || undefined,
         issuer_ref: issuerRef.trim() || undefined,
         key_ref: keyRef.trim() || undefined,
@@ -2902,6 +2931,14 @@ function IssueTab({ mount }: { mount: string }) {
           onChange={(e) => setEmailSans(e.target.value)}
           placeholder="user@example.com — needs allow_email_sans on the role"
         />
+        {asksOrganization && (
+          <Input
+            label="Organization (optional)"
+            value={organization}
+            onChange={(e) => setOrganization(e.target.value)}
+            placeholder="This role does not fix an organization"
+          />
+        )}
         <Input
           label="TTL (optional)"
           value={ttl}
@@ -5504,6 +5541,8 @@ function ExternalCsrTab({ mount }: { mount: string }) {
   const [genIpSans, setGenIpSans] = useState("");
   const [genEmailSans, setGenEmailSans] = useState("");
   const [genKeyRef, setGenKeyRef] = useState("");
+  const [genOrganization, setGenOrganization] = useState("");
+  const genAsksOrganization = useRoleAsksForOrganization(mount, genRole);
   const [genExported, setGenExported] = useState(false);
   const [generated, setGenerated] = useState<api.PkiCsrGenerateResult | null>(null);
   // Set-signed state, keyed by csr_id
@@ -5579,6 +5618,7 @@ function ExternalCsrTab({ mount }: { mount: string }) {
         alt_names: genAltNames.trim() || undefined,
         ip_sans: genIpSans.trim() || undefined,
         email_sans: genEmailSans.trim() || undefined,
+        organization: genAsksOrganization ? genOrganization.trim() || undefined : undefined,
         key_ref: genKeyRef.trim() || undefined,
         exported: genExported,
       });
@@ -5589,6 +5629,7 @@ function ExternalCsrTab({ mount }: { mount: string }) {
       setGenAltNames("");
       setGenIpSans("");
       setGenEmailSans("");
+      setGenOrganization("");
       setGenKeyRef("");
       setGenExported(false);
       await loadPending();
@@ -5727,6 +5768,14 @@ function ExternalCsrTab({ mount }: { mount: string }) {
               onChange={(e) => setGenEmailSans(e.target.value)}
               placeholder="user@example.com — needs allow_email_sans"
             />
+            {genAsksOrganization && (
+              <Input
+                label="Organization (optional)"
+                value={genOrganization}
+                onChange={(e) => setGenOrganization(e.target.value)}
+                placeholder="This role does not fix an organization"
+              />
+            )}
             <Input
               label="Reuse managed key (optional)"
               value={genKeyRef}

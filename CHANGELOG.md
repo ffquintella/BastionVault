@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### PKI: ask for the organization when the role does not fix one
+
+- **A PKI role's Organization is optional; when it is empty, issuing, signing a CSR and generating a CSR accept an `organization` and put it in the subject** (T566, S38)
+  -- The Issue and CSR forms in the desktop app show an Organization field only for roles that leave it empty. A role that sets an Organization still locks it: a request naming a different one is refused. It is not accepted on verbatim signing, where the subject is the CSR's own.
+
 #### FerroGate: add a machine by hand
 
 - **Add a machine from the Approved tab by typing its SPIFFE ID, then pick its policies and approve it in one flow** (T562, S89)

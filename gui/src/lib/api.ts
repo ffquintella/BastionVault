@@ -2880,6 +2880,8 @@ export interface PkiCsrGenerateRequest {
   ip_sans?: string;
   /** rfc822Name SANs to request. Requires `role.allow_email_sans`. */
   email_sans?: string;
+  /** Subject Organization, for roles that leave `organization` empty. */
+  organization?: string;
   key_ref?: string;
   exported?: boolean;
 }

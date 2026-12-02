@@ -1764,6 +1764,8 @@ export interface PkiIssueRequest {
   ip_sans?: string;
   /** rfc822Name SANs for S/MIME. Requires `role.allow_email_sans`. */
   email_sans?: string;
+  /** Subject Organization, for roles that leave `organization` empty. */
+  organization?: string;
   ttl?: string;
   issuer_ref?: string;
   /** Phase L2: pin issuance to a managed key. Requires `role.allow_key_reuse`. */
@@ -1793,6 +1795,8 @@ export interface PkiSignCsrRequest {
   /** rfc822Name SAN override, honoured only when the role sets
    *  `use_csr_sans = false`. Otherwise the CSR's own rfc822Names apply. */
   email_sans?: string;
+  /** Subject Organization, for roles that leave `organization` empty. */
+  organization?: string;
   ttl?: string;
   issuer_ref?: string;
   /** Phase L2: assert the CSR's SubjectPublicKeyInfo matches a managed key. */

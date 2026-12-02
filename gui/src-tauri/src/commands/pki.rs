@@ -545,6 +545,8 @@ pub struct PkiCsrGenerateRequest {
     pub ip_sans: Option<String>,
     /// rfc822Name SANs to request. Gated by the role's `allow_email_sans`.
     pub email_sans: Option<String>,
+    /// Subject Organization, for roles that leave `organization` empty.
+    pub organization: Option<String>,
     pub key_ref: Option<String>,
     pub exported: Option<bool>,
 }
@@ -577,6 +579,9 @@ pub async fn pki_csr_generate(
     }
     if let Some(s) = request.email_sans.filter(|s| !s.is_empty()) {
         body.insert("email_sans".into(), json!(s));
+    }
+    if let Some(o) = request.organization.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        body.insert("organization".into(), json!(o));
     }
     if let Some(k) = request.key_ref.filter(|s| !s.is_empty()) {
         body.insert("key_ref".into(), json!(k));
@@ -1310,6 +1315,8 @@ pub struct PkiIssueRequest {
     pub ip_sans: Option<String>,
     /// rfc822Name SANs for S/MIME. Gated by the role's `allow_email_sans`.
     pub email_sans: Option<String>,
+    /// Subject Organization, for roles that leave `organization` empty.
+    pub organization: Option<String>,
     pub ttl: Option<String>,
     pub issuer_ref: Option<String>,
     /// Phase L2: pin issuance to a managed key from `pki/keys/*`.
@@ -1347,6 +1354,9 @@ pub async fn pki_issue_cert(state: State<'_, AppState>, request: PkiIssueRequest
     if let Some(e) = request.email_sans.filter(|s| !s.is_empty()) {
         body.insert("email_sans".into(), json!(e));
     }
+    if let Some(o) = request.organization.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        body.insert("organization".into(), json!(o));
+    }
     if let Some(t) = request.ttl {
         body.insert("ttl".into(), json!(t));
     }
@@ -1380,6 +1390,8 @@ pub struct PkiSignCsrRequest {
     /// rfc822Name SAN override, honoured only when the role sets
     /// `use_csr_sans = false`.
     pub email_sans: Option<String>,
+    /// Subject Organization, for roles that leave `organization` empty.
+    pub organization: Option<String>,
     pub ttl: Option<String>,
     pub issuer_ref: Option<String>,
     /// Phase L2: assert the CSR's SPKI matches a managed key.
@@ -1411,6 +1423,9 @@ pub async fn pki_sign_csr(state: State<'_, AppState>, request: PkiSignCsrRequest
     }
     if let Some(e) = request.email_sans.filter(|s| !s.is_empty()) {
         body.insert("email_sans".into(), json!(e));
+    }
+    if let Some(o) = request.organization.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        body.insert("organization".into(), json!(o));
     }
     if let Some(t) = request.ttl {
         body.insert("ttl".into(), json!(t));

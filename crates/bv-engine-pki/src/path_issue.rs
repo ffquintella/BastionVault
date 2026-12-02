@@ -41,6 +41,7 @@ impl PkiBackend {
                 "issuer_ref": { field_type: FieldType::Str, default: "", description: "Issuer ID or name to sign with; empty = role pin or mount default." },
                 "key_ref": { field_type: FieldType::Str, default: "", description: "Managed key ID or name to pin (Phase L2). Requires role.allow_key_reuse=true." },
                 "upn_sans": { field_type: FieldType::Str, default: "", description: "Comma-separated UPNs emitted as otherName SANs for AD smart-card logon. Requires role.allow_upn_sans=true." },
+                "organization": { field_type: FieldType::Str, default: "", description: "Subject Organization. Only accepted when the role leaves `organization` empty; a role that sets it locks it." },
                 "email_sans": { field_type: FieldType::Str, default: "", description: "Comma-separated email addresses emitted as rfc822Name SANs (S/MIME). Requires role.allow_email_sans=true." },
                 "ad_sid": { field_type: FieldType::Str, default: "", description: "AD account SID for the strong-mapping extension (KB5014754). Empty = role default. Requires role.allow_ad_sid=true." }
             },
@@ -62,6 +63,7 @@ impl PkiBackend {
                 "issuer_ref": { field_type: FieldType::Str, default: "", description: "Issuer ID or name to sign with; empty = role pin or mount default." },
                 "key_ref": { field_type: FieldType::Str, default: "", description: "Managed key ID or name the CSR's SPKI must match (Phase L2). Requires role.allow_key_reuse=true." },
                 "upn_sans": { field_type: FieldType::Str, default: "", description: "Comma-separated UPNs emitted as otherName SANs for AD smart-card logon. Requires role.allow_upn_sans=true." },
+                "organization": { field_type: FieldType::Str, default: "", description: "Subject Organization. Only accepted when the role leaves `organization` empty; a role that sets it locks it." },
                 "email_sans": { field_type: FieldType::Str, default: "", description: "rfc822Name SAN override, for roles with use_csr_sans=false. Requires role.allow_email_sans=true." },
                 "ad_sid": { field_type: FieldType::Str, default: "", description: "AD account SID for the strong-mapping extension (KB5014754). Empty = role default. Requires role.allow_ad_sid=true." }
             },
@@ -93,6 +95,8 @@ impl PkiBackendInner {
         // Fail closed before anything is signed if the stored role is
         // contradictory (write_role refuses it; this covers other routes in).
         role.check_key_management()?;
+        let role =
+            x509::with_requested_organization(role, req.get_data_or_default("organization")?.as_str().unwrap_or(""))?;
 
         let common_name = req.get_data("common_name")?.as_str().ok_or(RvError::ErrRequestFieldInvalid)?.to_string();
         x509::validate_common_name(&role, &common_name)?;
@@ -488,6 +492,7 @@ fn sign_args_from_request(req: &Request) -> Result<SignArgs, RvError> {
         upn_sans: optional_str_field(req, "upn_sans")?,
         email_sans: optional_str_field(req, "email_sans")?,
         ad_sid: optional_str_field(req, "ad_sid")?,
+        organization: optional_str_field(req, "organization")?,
     })
 }
 

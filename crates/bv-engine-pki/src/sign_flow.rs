@@ -96,6 +96,9 @@ pub struct SignArgs {
     /// own rfc822Names carry through instead).
     pub email_sans: String,
     pub ad_sid: String,
+    /// Subject Organization, for roles that leave `organization` empty.
+    /// Refused when the role fixes a different one; not accepted on verbatim.
+    pub organization: String,
 }
 
 /// A fully decided, not-yet-executed signing request.
@@ -170,6 +173,7 @@ impl PkiBackendInner {
 
     async fn plan_sign_role(&self, req: &Request, role_name: &str, args: &SignArgs) -> Result<SignPlan, RvError> {
         let role = self.get_role(req, role_name).await?.ok_or(RvError::ErrPkiRoleNotFound)?;
+        let role = x509::with_requested_organization(role, &args.organization)?;
         if args.csr.trim().is_empty() {
             return Err(RvError::ErrRequestFieldNotFound);
         }
@@ -324,6 +328,13 @@ impl PkiBackendInner {
             return Err(RvError::ErrResponseStatus(
                 400,
                 "sign: `upn_sans` / `ad_sid` need a role to authorise them; they are not accepted in verbatim mode"
+                    .into(),
+            ));
+        }
+        if !args.organization.trim().is_empty() {
+            return Err(RvError::ErrResponseStatus(
+                400,
+                "sign: `organization` needs a role; it is not accepted in verbatim mode — the subject is the CSR's own"
                     .into(),
             ));
         }

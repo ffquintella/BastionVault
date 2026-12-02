@@ -148,6 +148,7 @@ impl PkiBackend {
                 "issuer_ref": { field_type: FieldType::Str, default: "", description: "Issuer ID or name to sign with; empty = role pin or mount default." },
                 "key_ref": { field_type: FieldType::Str, default: "", description: "Managed key the CSR's SPKI must match. Requires role.allow_key_reuse." },
                 "upn_sans": { field_type: FieldType::Str, default: "", description: "UPN otherName SANs. Requires role.allow_upn_sans." },
+                "organization": { field_type: FieldType::Str, default: "", description: "Subject Organization. Only accepted when the role leaves `organization` empty; a role that sets it locks it." },
                 "email_sans": { field_type: FieldType::Str, default: "", description: "rfc822Name SAN override, for roles with use_csr_sans=false. Requires role.allow_email_sans." },
                 "ad_sid": { field_type: FieldType::Str, default: "", description: "AD account SID for the strong-mapping extension. Requires role.allow_ad_sid." }
             },
@@ -169,6 +170,7 @@ impl PkiBackend {
                 "issuer_ref": { field_type: FieldType::Str, default: "", description: "Issuer ID or name to sign with; empty = role pin or mount default." },
                 "key_ref": { field_type: FieldType::Str, default: "", description: "Managed key the CSR's SPKI must match. Requires role.allow_key_reuse." },
                 "upn_sans": { field_type: FieldType::Str, default: "", description: "UPN otherName SANs. Requires role.allow_upn_sans." },
+                "organization": { field_type: FieldType::Str, default: "", description: "Subject Organization. Only accepted when the role leaves `organization` empty; a role that sets it locks it." },
                 "email_sans": { field_type: FieldType::Str, default: "", description: "rfc822Name SAN override, for roles with use_csr_sans=false. Requires role.allow_email_sans." },
                 "ad_sid": { field_type: FieldType::Str, default: "", description: "AD account SID for the strong-mapping extension. Requires role.allow_ad_sid." }
             },
@@ -698,6 +700,7 @@ fn args_from_request(req: &Request, csr_pem: &str) -> Result<SignArgs, RvError> 
         upn_sans: field(req, "upn_sans")?,
         email_sans: field(req, "email_sans")?,
         ad_sid: field(req, "ad_sid")?,
+        organization: field(req, "organization")?,
     })
 }
 
