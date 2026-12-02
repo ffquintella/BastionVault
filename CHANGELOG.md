@@ -485,6 +485,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### Namespace picker: sibling tenants of an administrator are listed
+
+- **The sidebar namespace picker now lists every namespace an administrator can manage, not only the ones their token is assigned to** (T565)
+  -- The picker widened the token's own namespace list with the namespace tree only when that list had fewer than two entries, so a token assigned to `dti` and `dti/esi` never offered `imp` or `imp/…` although the Namespaces page listed them. The tree is now always merged in; a caller who may not walk namespaces still gets exactly the list their token reports.
+
 #### Sharing: an owner or administrator can grant on a namespaced KV secret
 
 - **The Share dialog on a KV secret now offers Grant access and Transfer to an `administrator` and to the secret's owner when the secret was stamped in another namespace** (T565, S89)

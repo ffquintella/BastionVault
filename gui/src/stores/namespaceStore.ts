@@ -57,7 +57,10 @@ function persist(namespaces: string[] | null, active: string | null) {
  *
  * 1. **The route may be absent.** It shipped with the per-principal namespace
  *    work, so a desktop app talking to an older server 404s on it.
- * 2. **The answer can be degenerate.** Operability is the token's binding plus
+ * 2. **The answer can be partial.** A token assigned to some tenants only
+ *    lists those, hiding sibling tenants an admin can manage (the walk is
+ *    therefore applied unconditionally, not just when the list is short).
+ * 3. **The answer can be degenerate.** Operability is the token's binding plus
  *    any explicit namespace *assignment*: a root-bound token that is not
  *    child-visible and carries no assignment record is operable only at root,
  *    so the list collapses to one entry and the switcher hides itself — even
@@ -82,7 +85,11 @@ async function widenWithAdminWalk(
   fromSelf: string[] | null,
   active: string,
 ): Promise<string[] | null> {
-  if (fromSelf && fromSelf.length > 1) return fromSelf;
+  // Always union with the walk, even when `namespaces-self` already returned
+  // several entries: an admin whose token is assigned to some tenants (say
+  // `dti`, `dti/esi`) would otherwise never see sibling tenants (`imp`,
+  // `imp/…`) that the Namespaces page lists. The walk is sudo-gated, so a
+  // tenant principal gets a 403 here, which `.catch` turns into "no addition".
   const walked = await api
     .listNamespaces()
     .then((r) => r.namespaces)
