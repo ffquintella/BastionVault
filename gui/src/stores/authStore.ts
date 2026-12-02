@@ -66,6 +66,14 @@ interface AuthState {
   /** Principal username (UserPass) or role name (AppID); for display only. */
   principal: string;
   /**
+   * The login alias (`userpass/` + `felipe`) the entity was created from. An
+   * entity id is namespace-scoped, so the same login has a different id in
+   * every namespace; ownership checks fall back to this pair when the ids
+   * differ. Empty until `loadEntity` resolves.
+   */
+  primaryMount: string;
+  primaryName: string;
+  /**
    * Per-vault-id session cache. When the operator flips between
    * saved vaults via the sidebar's Switch button, we stash the
    * current session under the source vault's id and try to restore
@@ -117,6 +125,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   bootstrapping: true,
   entityId: "",
   principal: "",
+  primaryMount: "",
+  primaryName: "",
   sessionExpired: false,
   sessionEndReason: null,
   sessions: {},
@@ -148,6 +158,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       sessionEndReason: null,
       entityId: "",
       principal: "",
+      primaryMount: "",
+      primaryName: "",
     });
   },
   expireSession: (reason: SessionEndReason = "expired") => {
@@ -168,6 +180,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       sessionEndReason: reason,
       entityId: "",
       principal: "",
+      primaryMount: "",
+      primaryName: "",
     });
   },
   bootstrapAuth: async () => {
@@ -208,6 +222,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set({
         entityId: self.entity_id ?? "",
         principal: self.username || self.role_name || "",
+        primaryMount: self.primary_mount ?? "",
+        primaryName: self.primary_name ?? "",
       });
     } catch {
       // Best-effort: leave entityId empty. Owner-aware UI will show

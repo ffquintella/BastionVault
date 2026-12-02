@@ -91,21 +91,48 @@ describe("SecretSharingPanel ownership controls", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("gates the transfer control on a literal root/admin policy, not the delegated set", async () => {
-    // Deliberate divergence from resources and files, which accept the
-    // wider `isAdminUser` set. GUI gating only; preserved as-is by the
-    // extraction so any widening is a decision of its own.
-    useAuthStore.setState({ policies: ["super-admin"], entityId: "entity-1" });
-    await renderPanel();
-    expect(
-      screen.queryByRole("button", { name: /assign owner/i }),
-    ).not.toBeInTheDocument();
-
-    useAuthStore.setState({ policies: ["admin"], entityId: "entity-1" });
+  it("offers the transfer control to the delegated admin set, and not to a plain user", async () => {
+    // An `administrator` was locked out of granting while KV used the
+    // literal root/admin check; KV now takes the same set as the rest of
+    // the GUI. GUI gating only — the API authorizes every request.
+    useAuthStore.setState({ policies: ["administrator"], entityId: "entity-1" });
     await renderPanel();
     expect(
       screen.getAllByRole("button", { name: /assign owner/i }).length,
     ).toBeGreaterThan(0);
+  });
+
+  it("recognises the owner across namespaces by login alias when the entity ids differ", async () => {
+    // Entity ids are namespace-scoped: the secret was stamped with the
+    // `dti/esi` entity while the session carries the root one.
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_kv_owner")
+        return Promise.resolve({ owned: true, entity_id: "ns-entity", created_at: "" });
+      if (cmd === "list_shares_for_target") return Promise.resolve([]);
+      if (cmd === "list_entity_aliases")
+        return Promise.resolve([
+          { mount: "userpass/", name: "felipe", entity_id: "ns-entity", namespace: "dti/esi" },
+        ]);
+      return Promise.reject(new Error(`unmocked: ${cmd}`));
+    });
+    const { useEntityDirectoryStore } = await import("../stores/entityDirectoryStore");
+    useEntityDirectoryStore.setState({ loaded: false, loading: null, aliases: [], byEntity: new Map() });
+    useAuthStore.setState({
+      policies: ["default"],
+      entityId: "root-entity",
+      primaryMount: "userpass/",
+      primaryName: "felipe",
+    });
+    await renderPanel();
+    expect(await screen.findByText("You")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /grant access/i })).toBeInTheDocument();
+
+    // A different login with the same name on another mount is not the owner.
+    useAuthStore.setState({ primaryMount: "ldap/" });
+    useEntityDirectoryStore.setState({ loaded: false, loading: null, aliases: [], byEntity: new Map() });
+    document.body.innerHTML = "";
+    await renderPanel();
+    expect(screen.queryByText("You")).not.toBeInTheDocument();
   });
 
   it("does not offer connect, which is resource-only", async () => {

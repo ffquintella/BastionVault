@@ -26,7 +26,7 @@ import { DynamicSecretsSection } from "../components/DynamicSecretsSection";
 import { TransferToNamespaceModal } from "../components/TransferToNamespaceModal";
 import * as api from "../lib/api";
 import { extractError } from "../lib/error";
-import { hasLiteralAdminPolicy } from "../lib/access";
+
 import { useAuthStore } from "../stores/authStore";
 import { useNamespaceStore } from "../stores/namespaceStore";
 import { useAssetGroupMap } from "../hooks/useAssetGroupMap";
@@ -1040,10 +1040,9 @@ export function SecretSharingPanel({
         }}
         capabilities={["read", "list", "update", "delete", "create"]}
         toast={toast}
-        // Long-standing KV behavior: only a literal `root`/`admin`
-        // policy sees the ownership controls here, not the wider
-        // delegated-admin set the other kinds accept. GUI gating only.
-        isAdminPolicy={hasLiteralAdminPolicy}
+        // The default delegated-admin set (`root`, `admin`,
+        // `administrator`, `super-admin`, ...) so an administrator is not
+        // locked out of granting. GUI gating only; the API authorizes.
         transferInput="entity-picker"
       />
     </div>
