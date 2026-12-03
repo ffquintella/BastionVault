@@ -252,6 +252,16 @@ function validateDurationField(label: string, value: string): string | null {
   return null;
 }
 
+// Mirrors the engine's route grammar for `roles/<name>`, `issue/<role>` and
+// `sign/<role>` (`\w[\w-]*\w` in bv-engine-pki). A name outside it matches
+// no route, so the server answers a bare 404 instead of a validation error.
+const ROLE_NAME_RE = /^[\p{L}\p{N}_][\p{L}\p{N}_-]*[\p{L}\p{N}_]$/u;
+
+function validateRoleName(name: string): string | null {
+  if (!name || ROLE_NAME_RE.test(name)) return null;
+  return "Use at least two characters: letters, digits, '_' and '-' only, not starting or ending with '-'. No spaces.";
+}
+
 function fmtUnix(t: number | null | undefined): string {
   if (!t || t === 0) return "—";
   return new Date(t * 1000).toISOString().replace("T", " ").slice(0, 19) + " UTC";
@@ -1638,7 +1648,7 @@ function RolesTab({ mount }: { mount: string }) {
   }
 
   async function handleCreate() {
-    if (!newName.trim()) return;
+    if (!newName.trim() || validateRoleName(newName.trim())) return;
     const ttlError = validateDurationField("TTL", draft.ttl);
     if (ttlError) {
       toast("error", ttlError);
@@ -1761,7 +1771,10 @@ function RolesTab({ mount }: { mount: string }) {
             <Button variant="ghost" onClick={() => setShowCreate(false)}>
               Cancel
             </Button>
-            <Button onClick={handleCreate} disabled={!newName.trim()}>
+            <Button
+              onClick={handleCreate}
+              disabled={!newName.trim() || validateRoleName(newName.trim()) !== null}
+            >
               Create
             </Button>
           </>
@@ -1773,6 +1786,7 @@ function RolesTab({ mount }: { mount: string }) {
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             placeholder="web-server"
+            error={validateRoleName(newName.trim()) ?? undefined}
             autoFocus
           />
           <RoleEditor config={draft} editing={true} onChange={setDraft} compact />

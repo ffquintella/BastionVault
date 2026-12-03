@@ -168,3 +168,47 @@ describe("PKI role — manage_private_key", () => {
     });
   });
 });
+
+// The engine routes `roles/<name>` only for names made of letters, digits,
+// `_` and `-` that start and end with a letter, digit or `_`. Anything else
+// matches no route and the server answers a bare 404, so the form has to
+// refuse the name itself and say why.
+describe("PKI role — name grammar", () => {
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    useAuthStore.setState({ token: "t", policies: ["root"], isAuthenticated: true });
+    useNamespaceStore.setState({ active: "", namespaces: [], loaded: true });
+  });
+
+  it.each(["E-CNPJ - RJ", "web server", "-web", "web-", "a", "web/tls"])(
+    "refuses the role name %j without calling the server",
+    async (name) => {
+      installMocks([]);
+      const user = userEvent.setup();
+      await openRolesTab(user);
+
+      await user.click(await screen.findByRole("button", { name: "+ Create role" }));
+      await user.type(await screen.findByLabelText("Role name"), name);
+
+      expect(await screen.findByText(/letters, digits, '_' and '-'/)).toBeTruthy();
+      expect((screen.getByRole("button", { name: "Create" }) as HTMLButtonElement).disabled).toBe(true);
+      expect(mockInvoke.mock.calls.some((c) => c[0] === "pki_write_role")).toBe(false);
+    },
+  );
+
+  it("accepts a name the engine routes", async () => {
+    installMocks([]);
+    const user = userEvent.setup();
+    await openRolesTab(user);
+
+    await user.click(await screen.findByRole("button", { name: "+ Create role" }));
+    await user.type(await screen.findByLabelText("Role name"), "E-CNPJ-RJ");
+    expect(screen.queryByText(/letters, digits, '_' and '-'/)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Create" }));
+
+    await waitFor(() => {
+      const call = mockInvoke.mock.calls.find((c) => c[0] === "pki_write_role");
+      expect(call![1]).toMatchObject({ name: "E-CNPJ-RJ" });
+    });
+  });
+});

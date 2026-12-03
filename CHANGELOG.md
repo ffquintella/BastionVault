@@ -490,6 +490,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### PKI: a role name with spaces no longer fails with a 404
+
+- **Explain on the Create role form that a PKI role name takes only letters, digits, `_` and `-`, instead of failing with "HTTP 404: Logical backend path not supported"** (T567, S38)
+  -- A name such as `E-CNPJ - RJ` matched no server route. The form now flags it under the field and keeps Create disabled; use `E-CNPJ-RJ`. The accepted names are unchanged.
+
 #### Namespace picker: sibling tenants of an administrator are listed
 
 - **The sidebar namespace picker now lists every namespace an administrator can manage, not only the ones their token is assigned to** (T565)
