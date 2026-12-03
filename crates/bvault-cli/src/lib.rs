@@ -136,6 +136,7 @@ pub struct Cli {
 pub enum Commands {
     Server(command::server::Server),
     Status(command::status::Status),
+    Health(command::health::Health),
     Operator(command::operator::Operator),
     Cluster(command::cluster::Cluster),
     Read(command::read::Read),
@@ -161,6 +162,7 @@ impl Commands {
         match self {
             Commands::Server(server) => server.execute(),
             Commands::Status(status) => status.execute(),
+            Commands::Health(health) => health.execute(),
             Commands::Operator(operator) => operator.execute(),
             Commands::Cluster(cluster) => cluster.execute(),
             Commands::Read(read) => read.execute(),

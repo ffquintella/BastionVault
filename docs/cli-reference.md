@@ -98,6 +98,105 @@ Servers up to and including 0.41.18 reported `Cluster Mode single` /
 cluster fields were compiled out of the shipped binary. Read those fields
 from 0.41.19 onward, or from the storage engine's own logs.
 
+## health
+
+Check one node: initialized, unsealed and able to serve.
+
+~~~bash
+bvault health
+bvault health --address https://vault-2.example:8200 --format=json
+~~~
+
+Asks the node at `--address` for `sys/health` (no token is sent), prints the
+address, `status`, `healthy`, `initialized`, `sealed`, `standby`,
+`cluster_healthy` and `http_status`, and exits non-zero unless the node is
+healthy. The status is `active`, `standby` (both healthy), `degraded` (the
+cluster reports it is not healthy), `sealed`, `uninitialized` or `unknown` (the
+answer was not a health body). A bare cluster name goes through cluster
+discovery first and the node it picks is checked.
+
+It also verifies the node's Raft state from `sys/cluster-status`, asked with
+your token (`--token`, `VAULT_TOKEN` or `bvault login`) unless the request comes
+from a cluster node. The `raft` field is `ok`, `failed` (no leader known, the
+node is a Candidate or shut down, it is not in its own membership, or its
+`is_leader` disagrees with its Raft state), `not clustered` or `unverified`; the
+report also carries `raft_state`, `raft_term`, `raft_leader`,
+`raft_last_log_index` and `raft_last_applied`. Problems are listed on stderr
+and `failed` exits non-zero. `unverified` (HTTP 403 without a token, a
+transport error, no `raft_metrics`) is shown with its reason on stderr and does
+not fail the command, so a tokenless container or load-balancer check works
+from `sys/health` alone.
+
+## cluster status
+
+Show the cluster summary and a table of the Raft members.
+
+~~~bash
+bvault cluster status
+bvault cluster status --format=json
+~~~
+
+The table format prints the storage type, whether clustering is active, this
+node's id, whether it is the leader, cluster health and the leader id, then one
+row per member: `Node ID`, `API Address`, `Raft Address`, `Role` (`voter` or
+`learner`), `State` (`leader`, `follower` or `learner`) and `This Node` (`*` for
+the node that answered). `API Address` is the storage engine's internal port,
+not the vault HTTP port. A cluster whose Raft metrics cannot be read prints the
+summary and a note on stderr saying why the member table is absent; a
+non-clustered backend prints the summary and `Clustering is not active.`.
+`json`, `yaml` and `raw` print the server's payload unchanged. The command
+exits non-zero when the server cannot be reached or answers with an error
+(earlier versions exited 0).
+
+## cluster health
+
+Probe `sys/health` on every node of the cluster and print one row per node.
+
+~~~bash
+bvault cluster health --address https://vault-1.example:8200
+bvault cluster health --node https://vault-1.example:8200 --node https://vault-2.example:8200
+bvault cluster health --address vault.corp.example --max-raft-lag 50
+bvault cluster health --address https://vault-1.example:8200 --no-raft
+~~~
+
+| Option | Description |
+|--------|-------------|
+| `--node <url>` | A node to probe, repeatable. When given, the list replaces discovery and the membership lookup |
+| `--no-raft` | Skip the Raft verification: only the anonymous `sys/health` probes are made and the token is sent to no node |
+| `--max-raft-lag <entries>` | The most log entries a node's last applied index may trail the highest one (default 100) |
+
+The nodes are, in order: the `--node` URLs; the SRV records of a bare cluster
+`--address` (unless discovery is off); or, for a URL `--address`, the members
+that node reports in `sys/cluster-status`. A member's URL is the host of its
+storage API address with the scheme and port of `--address`, so every node is
+assumed to serve the vault API on the same port; use `--node` where that does
+not hold. A node that is not clustered is checked alone; if the membership
+cannot be read (HTTP 403, a transport error) a warning on stderr names the
+reason and only `--address` is checked.
+
+Columns: `Node ID` (`-` when not known), `Address`, `Status` (the `bvault health`
+statuses, or `unreachable`), `Initialized`, `Sealed`, `Standby`,
+`Cluster Healthy`, `RTT(ms)`, then `Raft`, `State`, `Term`, `Leader` and
+`Applied`. The last line is `N/M nodes healthy`; an unreachable node's error is
+printed on stderr. `json` and `yaml` print an array of objects with the same
+fields plus `healthy`, `http_status`, `error`, `raft_problems` and `raft_reason`.
+
+Raft verification asks each node for `sys/cluster-status` after its health probe
+and checks each node (a leader known, not a Candidate or shut down, a member of
+its own membership, `is_leader` consistent) and the nodes against each other:
+exactly one reports Leader, all name the same leader, term and voter set, every
+member of the membership was reached, and no node is more than `--max-raft-lag`
+entries behind. Problems are printed as `Raft: <problem>` lines, or
+`Raft: verified (leader <id>, term <n>, <k> voters)` when clean. A node whose
+Raft view cannot be read is `unverified`, reported with its reason on stderr and
+left out of the cross-checks; if no node can be verified the output says so.
+That alone does not fail the command.
+
+The `sys/health` probes never carry the token. **The Raft request does: it
+sends your token to every node checked, including hosts derived from the
+membership.** Use `--no-raft` to send it nowhere. The command exits non-zero
+when any node is unhealthy or unreachable, or any Raft problem is found.
+
 ## operator init
 
 Initialize a new vault. With the default Shamir seal, generates the root key and splits it

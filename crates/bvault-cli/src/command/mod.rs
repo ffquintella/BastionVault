@@ -22,6 +22,7 @@ pub mod auth_move;
 pub mod cluster;
 pub mod cluster_discover;
 pub mod cluster_failover;
+pub mod cluster_health;
 pub mod cluster_leader;
 pub mod cluster_leave;
 pub mod cluster_members;
@@ -31,6 +32,7 @@ pub mod delete;
 #[cfg(any(unix, windows))]
 pub mod ferrogate;
 pub mod format;
+pub mod health;
 pub mod hsm_gateway;
 pub mod list;
 pub mod login;
@@ -38,6 +40,7 @@ pub mod login_handlers;
 pub mod mcp;
 pub mod mcp_serve;
 pub mod namespace_transfer;
+pub mod node_health;
 pub mod operator;
 #[cfg(not(feature = "sync_handler"))]
 pub mod operator_backup;
@@ -49,6 +52,7 @@ pub mod operator_ferrogate;
 pub mod operator_hsm;
 pub mod operator_import;
 pub mod operator_init;
+pub mod raft_check;
 /// The MIA helper-socket client moved to `bv-auth-ferrogate` in Phase 4 — it
 /// is not command-line code, and the Tauri host needs it too. Re-exported
 /// under its original name so the `bvault ferrogate` call sites are unchanged.
@@ -338,6 +342,28 @@ impl HttpOptions {
     /// [`Self::client`] after discovery resolves the cluster name,
     /// and by `cluster discover` for the diagnostics-only path.
     pub fn client_at(&self, url: &str) -> Result<Client, RvError> {
+        // Token resolution order: explicit --client-token / VAULT_TOKEN (both
+        // populated into self.token by clap), else the on-disk token helper
+        // ($BVAULT_TOKEN_FILE or ~/.vault-token) written by `bvault login`.
+        let token: String = if self.token.is_empty() {
+            crate::util::read_persisted_token().unwrap_or_default()
+        } else {
+            self.token.clone()
+        };
+        self.build_client_at(url, &token)
+    }
+
+    /// Like [`Self::client_at`] but carrying no token at all: not the
+    /// `--token` / `VAULT_TOKEN` value and not the persisted one. For
+    /// unauthenticated endpoints (`sys/health`) aimed at a URL that was not
+    /// typed by the operator, such as a host read from a cluster payload,
+    /// where a credential must never be sent. TLS, CA, client-certificate
+    /// and `--header` handling are identical to [`Self::client_at`].
+    pub fn anonymous_client_at(&self, url: &str) -> Result<Client, RvError> {
+        self.build_client_at(url, "")
+    }
+
+    fn build_client_at(&self, url: &str, token: &str) -> Result<Client, RvError> {
         let headers = parse_headers(&self.header)?;
         // --tls-server-name rewrites the URL host to the supplied name so
         // rustls uses it as SNI, while a static resolver attached to the
@@ -354,18 +380,7 @@ impl HttpOptions {
                 self.tls_server_name, override_addr
             );
         }
-        // Token resolution order: explicit --client-token / VAULT_TOKEN (both
-        // populated into self.token by clap), else the on-disk token helper
-        // ($BVAULT_TOKEN_FILE or ~/.vault-token) written by `bvault login`.
-        let token: std::borrow::Cow<'_, str> = if self.token.is_empty() {
-            match crate::util::read_persisted_token() {
-                Some(t) => std::borrow::Cow::Owned(t),
-                None => std::borrow::Cow::Borrowed(""),
-            }
-        } else {
-            std::borrow::Cow::Borrowed(self.token.as_str())
-        };
-        let mut client = Client::new().with_addr(&effective_url).with_token(&token);
+        let mut client = Client::new().with_addr(&effective_url).with_token(token);
         for (name, value) in &headers {
             client = client.add_header(name, value);
         }
@@ -646,6 +661,23 @@ mod header_tests {
         assert!(head.contains("\r\nx-team: blue\r\n"), "{head}");
         assert!(head.contains("\r\nx-trace: a=b\r\n"), "{head}");
         assert!(head.contains("\r\nx-bastionvault-token: the-real-token\r\n"), "{head}");
+    }
+
+    /// `anonymous_client_at` never sends the `--token` value, but keeps the
+    /// `--header` options, so a probe of a host read from a server payload
+    /// cannot leak the credential.
+    #[test]
+    fn an_anonymous_client_sends_no_token_but_keeps_the_headers() {
+        let (addr, seen) = fake_vault(200, json!({ "initialized": true }));
+        let client = options(&addr, &["X-Team=blue"]).anonymous_client_at(&addr).unwrap();
+        assert_eq!(client.sys().health().unwrap().response_status, 200);
+        let head = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!head.contains("the-real-token"), "{head}");
+        assert!(!head.contains("authorization:"), "{head}");
+        assert!(head.starts_with("get /v1/sys/health "), "{head}");
+        assert!(head.contains("\r\nx-team: blue\r\n"), "{head}");
+        let token_line = head.lines().find(|l| l.starts_with("x-bastionvault-token:"));
+        assert!(token_line.map_or(true, |l| l.trim() == "x-bastionvault-token:"), "{head}");
     }
 
     /// A command's own header wins over a `--header` of the same name, once,

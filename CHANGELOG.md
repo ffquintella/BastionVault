@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### CLI: check node and cluster health, with Raft verification
+
+- **Add `bvault health` and `bvault cluster health`, which check a node or every node of a cluster and exit non-zero when one is unhealthy, and verify the Raft state of each** (T568, S66)
+  -- `bvault health` asks `sys/health` (no token) and reports `active`, `standby`, `degraded`, `sealed`, `uninitialized` or `unknown`; only active and standby exit 0, so it works as a container or load-balancer check. `bvault cluster health` prints one row per node (`--node` for an explicit list, else the SRV records or the membership `--address` reports), with the status, flags, round-trip time and Raft columns, and `N/M nodes healthy`. Both then read `sys/cluster-status` to verify Raft: a leader known, a sound state, membership, and across nodes one leader, one term and voter set, every member reached and no applied index more than `--max-raft-lag` entries (default 100) behind. A Raft problem exits non-zero; a Raft view that cannot be read (no token) is shown as unverified and does not. The Raft request sends your token to every node checked, including hosts derived from the membership; `--no-raft` sends it nowhere, and the `sys/health` probes never carry it.
+
 #### PKI: ask for the organization when the role does not fix one
 
 - **A PKI role's Organization is optional; when it is empty, issuing, signing a CSR and generating a CSR accept an `organization` and put it in the subject** (T566, S38)
@@ -405,6 +410,11 @@ EXAMPLE ENTRY:
 - Run `bvault hsm-gateway --config gateway.hcl` on a host with a YubiHSM 2 to expose its localhost `yubihsm-connector` to vault nodes over mutual TLS: only TLS 1.3 clients whose certificate chains to `client_ca_file` and carries a DNS SAN exactly equal to one of `allowed_clients` get through; each client may have one request in flight and `max_rps_per_client` requests per second (default 50); only `POST /connector/api` (3–3139-byte body) and `GET /connector/status` are forwarded, bodies verbatim and client headers dropped, with a 5 s connector timeout; chunked, duplicated-length, pipelined and other malformed requests are refused before reaching the connector; a non-loopback `connector`, an empty or invalid `allowed_clients` or an unknown field stops the command at startup; logs name the peer and client and never contain a request or response body. The node-side loopback relay ships in the new `bv-hsm-link` crate but is not used by the HSM seal yet, so a `yubihsm2` pool is still refused (T454, S114)
 
 ### Changed
+
+#### CLI: `bvault cluster status` shows the members
+
+- **`bvault cluster status` prints a summary and a table of the Raft members (role, state, which node answered) instead of the raw JSON, and exits non-zero when the server is unreachable or answers with an error** (T568, S66)
+  -- `--format json`, `yaml` and `raw` still print the server's payload unchanged. Until now a failed request printed its error and exited 0.
 
 #### SQL browser opens on a login narrower than the grant
 

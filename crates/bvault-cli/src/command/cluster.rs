@@ -2,8 +2,8 @@ use clap::{Parser, Subcommand};
 use sysexits::ExitCode;
 
 use super::{
-    cluster_discover, cluster_failover, cluster_leader, cluster_leave, cluster_members, cluster_remove_node,
-    cluster_status,
+    cluster_discover, cluster_failover, cluster_health, cluster_leader, cluster_leave, cluster_members,
+    cluster_remove_node, cluster_status,
 };
 use crate::{command::CommandExecutor, EXIT_CODE_INSUFFICIENT_PARAMS};
 
@@ -15,9 +15,21 @@ use crate::{command::CommandExecutor, EXIT_CODE_INSUFFICIENT_PARAMS};
     long_about = r#"This command groups subcommands for inspecting and managing a BastionVault
 cluster running with the hiqlite storage backend.
 
-Show cluster health and Raft state:
+Show the cluster summary and a table of the Raft members (role, state and
+which one answered); json and yaml print the server's payload unchanged. The
+command exits non-zero when the server cannot be reached or answers with an
+error:
 
   $ bvault cluster status
+
+Probe /sys/health on every node (no token is sent) and print one row per node;
+the command exits non-zero when any node is unhealthy or unreachable:
+
+  $ bvault cluster health --address https://vault-1.example:8200
+
+Check a single node (exit status usable as a container or load-balancer probe):
+
+  $ bvault health
 
 Show which node is the current leader:
 
@@ -50,6 +62,7 @@ pub enum Commands {
     #[command(name = "remove-node")]
     RemoveNode(cluster_remove_node::ClusterRemoveNode),
     Discover(cluster_discover::ClusterDiscover),
+    Health(cluster_health::ClusterHealth),
 }
 
 impl Commands {
@@ -62,6 +75,7 @@ impl Commands {
             Commands::Failover(failover) => failover.execute(),
             Commands::RemoveNode(remove_node) => remove_node.execute(),
             Commands::Discover(discover) => discover.execute(),
+            Commands::Health(health) => health.execute(),
         }
     }
 }
