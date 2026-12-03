@@ -500,6 +500,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### Raft: a node's cache log reader no longer reads a deleted WAL file
+
+- **Stop a cluster node's cache Raft from failing for good with "Integrity: Attempt to read non-existent data of length 0" after a full log purge** (T569, S16)
+  -- A node that fell far behind and received a snapshot purged every cache WAL file; the reader kept reading the deleted file instead of the new one, so replication to that node stopped, the leader logged the error several times a second, and the node stayed broken until its `logs_cache` directory was moved aside. The reader now notices the file was replaced and maps the new one. Picked up from the hiqlite fork (`hiqlite-wal` 01faa7e).
+
 #### PKI: a role name with spaces no longer fails with a 404
 
 - **Explain on the Create role form that a PKI role name takes only letters, digits, `_` and `-`, instead of failing with "HTTP 404: Logical backend path not supported"** (T567, S38)

@@ -5741,7 +5741,7 @@ dependencies = [
 [[package]]
 name = "hiqlite"
 version = "0.16.0"
-source = "git+https://github.com/ffquintella/hiqlite?branch=main-local#6bcb940041c6bf55a511fd49b0730e2141bccab3"
+source = "git+https://github.com/ffquintella/hiqlite?branch=main-local#01faa7e6f292ff519a7467c2eb3fd27b853b3dd9"
 dependencies = [
  "axum",
  "axum-server",
@@ -5789,7 +5789,7 @@ dependencies = [
 [[package]]
 name = "hiqlite-wal"
 version = "0.16.0"
-source = "git+https://github.com/ffquintella/hiqlite?branch=main-local#6bcb940041c6bf55a511fd49b0730e2141bccab3"
+source = "git+https://github.com/ffquintella/hiqlite?branch=main-local#01faa7e6f292ff519a7467c2eb3fd27b853b3dd9"
 dependencies = [
  "bincode-next",
  "byteorder",
