@@ -718,6 +718,9 @@ export const setMfaConfig = (mountPath: string, enabled: boolean, defaultMount: 
 
 // Policies
 export const listPolicies = () => invoke<PolicyListResult>("list_policies");
+/** Policies of one namespace (`""` = root), regardless of the active namespace. */
+export const listPoliciesIn = (namespace: string) =>
+  invoke<PolicyListResult>("list_policies_in", { namespace });
 export const readPolicy = (name: string) => invoke<PolicyContent>("read_policy", { name });
 export const writePolicy = (name: string, policy: string) =>
   invoke<void>("write_policy", { name, policy });

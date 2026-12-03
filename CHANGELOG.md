@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### FerroGate machines: policies from any namespace
+
+- **Pick tenant-namespace policies when approving or editing a FerroGate machine; the picker now groups policies by namespace** (T572)
+  -- Machines live at root, so the list used to show only root policies and a machine could not carry `esi-*` names, which left the combined login with `default` only. The grant is still the plain policy name: it applies in a namespace only when the user's token may operate there (namespace assignment).
+
 #### SSO users: extra policies per user
 
 - **Give an SSO user extra policies from Users → SSO Users → Edit; each OIDC or SAML sign-in then gets the role's policies plus these** (T571, S123)

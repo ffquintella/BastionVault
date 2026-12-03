@@ -6,7 +6,7 @@ use tauri::State;
 use crate::error::CmdResult;
 use crate::state::AppState;
 
-use super::make_request;
+use super::{dispatch_with_token_ns, make_request};
 
 #[derive(Serialize)]
 pub struct PolicyListResult {
@@ -53,6 +53,30 @@ pub async fn list_policies(state: State<'_, AppState>) -> CmdResult<PolicyListRe
         }
         None => Ok(PolicyListResult { policies: vec![] }),
     }
+}
+
+/// List the ACL policies of one namespace, independent of the session's active
+/// namespace. `""` is the root. Used by the FerroGate machine editor: machines
+/// live at root, but their policy ceiling can name policies that exist only in
+/// a tenant namespace (resolved there at request time), so the picker needs to
+/// see every namespace the caller may read. A namespace the token may not
+/// operate in surfaces as an error the caller treats as "not listable".
+#[tauri::command]
+pub async fn list_policies_in(state: State<'_, AppState>, namespace: String) -> CmdResult<PolicyListResult> {
+    let token = state.token.lock().await.clone().unwrap_or_default();
+    let ns = namespace.trim().trim_matches('/');
+    let ns = if ns.is_empty() { None } else { Some(ns) };
+    let resp =
+        dispatch_with_token_ns(&state, Operation::Read, "sys/policies/acl".to_string(), None, &token, ns).await?;
+    let policies = resp
+        .and_then(|r| r.data)
+        .and_then(|d| d.get("keys").cloned())
+        .and_then(|k| match k {
+            Value::Array(keys) => Some(keys.iter().filter_map(|v| v.as_str().map(String::from)).collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    Ok(PolicyListResult { policies })
 }
 
 #[tauri::command]

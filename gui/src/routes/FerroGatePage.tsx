@@ -97,6 +97,12 @@ export function FerroGatePage() {
   // Named ACL policies that exist on the vault, for the selector. Excludes
   // `root` (never grantable to a machine) and `default` (baseline, always on).
   const [availablePolicies, setAvailablePolicies] = useState<string[]>([]);
+  // Which namespaces each grantable policy name exists in (`""` = root). A
+  // machine lives at root but its policy ceiling may name tenant-namespace
+  // policies: the token is root-bound and those names are resolved in the
+  // request's namespace at call time, so the picker lists every namespace the
+  // caller can read and stores the plain policy name.
+  const [policyNamespaces, setPolicyNamespaces] = useState<Record<string, string[]>>({});
   // False when listing policies failed (no admin on the policies path) — the
   // selectors then fall back to free-text so the editor still works.
   const [policiesListable, setPoliciesListable] = useState(true);
@@ -111,6 +117,13 @@ export function FerroGatePage() {
   const seedSelectedEnv = useMiaEnvStore((s) => s.seedEnvironment);
   const [approveTtl, setApproveTtl] = useState("3600");
   const [approveComment, setApproveComment] = useState("");
+
+  /** `name` for a root policy, `name · ns` when it exists only in tenant namespaces. */
+  function policyLabel(policy: string): string {
+    const where = policyNamespaces[policy];
+    if (!where || where.includes("")) return policy;
+    return `${policy} · ${where.join(", ")}`;
+  }
 
   function toggleApprovePolicy(policy: string) {
     setApproveSelectedPolicies((prev) =>
@@ -192,13 +205,32 @@ export function FerroGatePage() {
         })(),
         (async () => {
           try {
-            const pol = await api.listPolicies();
-            setAvailablePolicies(pol.policies.filter((p) => p !== "root" && p !== "default"));
+            const grantable = (names: string[]) => names.filter((p) => p !== "root" && p !== "default");
+            // Root is mandatory: if it cannot be listed the selectors fall back
+            // to free text. Tenant namespaces are best-effort — one the token
+            // may not operate in is simply left out.
+            const rootPol = await api.listPoliciesIn("");
+            const byName: Record<string, string[]> = {};
+            for (const p of grantable(rootPol.policies)) byName[p] = [""];
+            const tenants = useNamespaceStore.getState().namespaces.filter((n) => n !== "");
+            await Promise.all(
+              tenants.map(async (ns) => {
+                try {
+                  const r = await api.listPoliciesIn(ns);
+                  for (const p of grantable(r.policies)) (byName[p] ??= []).push(ns);
+                } catch {
+                  /* not operable / not readable there */
+                }
+              }),
+            );
+            setPolicyNamespaces(byName);
+            setAvailablePolicies(Object.keys(byName).sort());
             setPoliciesListable(true);
           } catch {
             // Listing policies needs admin; if it fails the selectors fall back to a
             // free-text field so the editor still works.
             setAvailablePolicies([]);
+            setPolicyNamespaces({});
             setPoliciesListable(false);
           }
         })(),
@@ -418,7 +450,7 @@ export function FerroGatePage() {
                       render: (m: FerroGateMachine) => (
                         <div className="flex flex-wrap gap-1">
                           {m.policies.map((p) => (
-                            <Badge key={p} variant="info" label={p} />
+                            <Badge key={p} variant="info" label={policyLabel(p)} />
                           ))}
                         </div>
                       ),
@@ -552,35 +584,52 @@ export function FerroGatePage() {
                   />
                 ) : (
                   <>
-                    <div className="flex flex-wrap gap-2">
-                      {[
-                        ...availablePolicies,
-                        ...approveSelectedPolicies.filter((p) => !availablePolicies.includes(p)),
-                      ].map((policy) => {
-                        const selected = approveSelectedPolicies.includes(policy);
-                        const unknown = !availablePolicies.includes(policy);
-                        return (
-                          <button
-                            key={policy}
-                            type="button"
-                            onClick={() => toggleApprovePolicy(policy)}
-                            title={unknown ? "Not a known policy — click to remove" : undefined}
-                            className={`px-3 py-1.5 rounded-lg text-sm border transition-colors ${
-                              selected
-                                ? unknown
-                                  ? "bg-amber-500 border-amber-500 text-white"
-                                  : "bg-[var(--color-primary)] border-[var(--color-primary)] text-white"
-                                : "bg-[var(--color-bg)] border-[var(--color-border)] text-[var(--color-text-muted)] hover:border-[var(--color-text-muted)]"
-                            }`}
-                          >
-                            {unknown ? `${policy} ⚠` : policy}
-                          </button>
-                        );
-                      })}
-                    </div>
+                    {[
+                      ...Array.from(new Set(Object.values(policyNamespaces).flat())).sort(
+                        (a, b) => (a === "" ? -1 : b === "" ? 1 : a.localeCompare(b)),
+                      ).map((ns) => ({
+                        ns,
+                        names: availablePolicies.filter((p) => policyNamespaces[p]?.includes(ns)),
+                      })),
+                      {
+                        ns: null as string | null,
+                        names: approveSelectedPolicies.filter((p) => !availablePolicies.includes(p)),
+                      },
+                    ]
+                      .filter((g) => g.names.length > 0)
+                      .map((g) => (
+                        <div key={g.ns ?? "__unknown"} className="mb-2">
+                          <div className="text-xs text-[var(--color-text-muted)] mb-1">
+                            {g.ns === null ? "Not found in any namespace" : g.ns === "" ? "Root" : `Namespace ${g.ns}`}
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {g.names.map((policy) => {
+                              const selected = approveSelectedPolicies.includes(policy);
+                              const unknown = g.ns === null;
+                              return (
+                                <button
+                                  key={policy}
+                                  type="button"
+                                  onClick={() => toggleApprovePolicy(policy)}
+                                  title={unknown ? "Not a known policy — click to remove" : undefined}
+                                  className={`px-3 py-1.5 rounded-lg text-sm border transition-colors ${
+                                    selected
+                                      ? unknown
+                                        ? "bg-amber-500 border-amber-500 text-white"
+                                        : "bg-[var(--color-primary)] border-[var(--color-primary)] text-white"
+                                      : "bg-[var(--color-bg)] border-[var(--color-border)] text-[var(--color-text-muted)] hover:border-[var(--color-text-muted)]"
+                                  }`}
+                                >
+                                  {unknown ? `${policy} ⚠` : policy}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
                     <p className="text-xs text-[var(--color-text-muted)] mt-1.5">
                       {approveSelectedPolicies.length > 0
-                        ? `Selected: ${approveSelectedPolicies.join(", ")} — default is always included`
+                        ? `Selected: ${approveSelectedPolicies.map(policyLabel).join(", ")} — default is always included. Namespace policies apply only where the user's token may operate (namespace assignment).`
                         : "No named policies selected — the machine gets only the default baseline."}
                     </p>
                   </>

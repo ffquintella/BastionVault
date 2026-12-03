@@ -436,6 +436,7 @@ pub fn run() {
             commands::profile::set_my_default_account,
             // Policies
             commands::policies::list_policies,
+            commands::policies::list_policies_in,
             commands::policies::read_policy,
             commands::policies::write_policy,
             commands::policies::delete_policy,
