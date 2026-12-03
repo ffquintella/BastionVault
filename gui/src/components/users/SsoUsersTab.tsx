@@ -7,6 +7,7 @@ import {
   EmptyState,
   Input,
   Modal,
+  PolicyPicker,
   Table,
   useToast,
 } from "../ui";
@@ -41,10 +42,14 @@ type LoadState =
   | { kind: "unsupported" }
   | { kind: "error"; message: string };
 
+/** A record's assigned policies; a server that predates them sends none. */
+const assignedPolicies = (u: SsoUserInfo) => u.policies ?? [];
+
 /**
  * The Users page's "SSO Users" tab: people who signed in through an OIDC or
  * SAML provider (`v2/sys/sso/users`). Records are created by the sign-in
- * itself; here an admin sets the namespaces each may reach and an e-mail.
+ * itself; here an admin sets the namespaces each may reach, an e-mail, and
+ * policies added to the SSO role's at the next sign-in (T571).
  */
 export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: string[] }) {
   const { toast } = useToast();
@@ -52,6 +57,8 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [editing, setEditing] = useState<SsoUserInfo | null>(null);
   const [email, setEmail] = useState("");
+  const [policies, setPolicies] = useState<string[]>([]);
+  const [policiesValid, setPoliciesValid] = useState(true);
   const [namespaces, setNamespaces] = useState<string[]>([]);
   // `null`: the assignment could not be read, so saving must not write one
   // (an empty write clears it, which would widen where the user may log in).
@@ -82,6 +89,8 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
       toast("error", `Could not read namespace access: ${extractError(e)}`);
     }
     setEmail(u.email);
+    setPolicies(assignedPolicies(u));
+    setPoliciesValid(true);
     setNamespaces(assigned ?? []);
     setLoadedNamespaces(assigned);
     setEditing(u);
@@ -92,11 +101,15 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
   }
 
   async function handleSave() {
-    if (!editing) return;
+    if (!editing || !policiesValid) return;
     setSaving(true);
     try {
-      if (email.trim() !== editing.email) {
-        await api.updateSsoUser(editing.mount, editing.username, email.trim());
+      // Only what changed, so a policies-only edit never rewrites the e-mail.
+      const changes: { email?: string; policies?: string[] } = {};
+      if (email.trim() !== editing.email) changes.email = email.trim();
+      if (!sameSet(policies, assignedPolicies(editing))) changes.policies = policies;
+      if (changes.email !== undefined || changes.policies !== undefined) {
+        await api.updateSsoUser(editing.mount, editing.username, changes);
       }
       if (loadedNamespaces !== null && !sameSet(namespaces, loadedNamespaces)) {
         await api.setNsAssignment(editing.mount, editing.username, namespaces);
@@ -152,6 +165,18 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
       ),
     },
     {
+      key: "policies",
+      header: "Extra policies",
+      render: (u: SsoUserInfo) => {
+        const extra = assignedPolicies(u).join(", ");
+        return (
+          <span className="block truncate text-[var(--color-text-muted)]" title={extra}>
+            {extra || "—"}
+          </span>
+        );
+      },
+    },
+    {
       key: "last_login",
       header: "Last login",
       render: (u: SsoUserInfo) => (
@@ -184,7 +209,7 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
           <p className="text-sm text-[var(--color-text-muted)] min-w-0">
             People who signed in through an SSO provider (OIDC or SAML). A record is
             created by the first successful sign-in; it holds no password, and access
-            still comes from the provider and the SSO role.
+            still comes from the provider and the SSO role, plus any extra policies set here.
           </p>
           <Button size="sm" variant="ghost" onClick={() => void load()}>
             Refresh
@@ -220,7 +245,7 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
             <Button variant="ghost" onClick={() => setEditing(null)}>
               Cancel
             </Button>
-            <Button onClick={handleSave} loading={saving}>
+            <Button onClick={handleSave} loading={saving} disabled={!policiesValid}>
               Save
             </Button>
           </>
@@ -253,9 +278,19 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
             </div>
 
             <p className="text-xs text-[var(--color-text-muted)]">
-              SSO users have no password here. Their policies come from the SSO role;
-              this dialog sets where they may sign in and how to reach them.
+              SSO users have no password here. Their policies come from the SSO role
+              ({editing.role || "unknown"}) plus any extra policies set below; this dialog
+              also sets where they may sign in and how to reach them.
             </p>
+
+            <PolicyPicker
+              label="Extra policies"
+              selected={policies}
+              saved={assignedPolicies(editing)}
+              onChange={setPolicies}
+              onValidityChange={setPoliciesValid}
+              helpText="Added to the SSO role's policies at this user's next sign-in. Tokens already issued keep their policies, and stop renewing once these change."
+            />
 
             {loadedNamespaces === null ? (
               <p className="text-xs text-[var(--color-danger)]">

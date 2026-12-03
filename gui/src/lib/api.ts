@@ -681,8 +681,18 @@ export const unlockUser = (mountPath: string, username: string) =>
 
 // SSO user directory (T555): principals that signed in through OIDC / SAML.
 export const listSsoUsers = () => invoke<SsoUserInfo[]>("list_sso_users");
-export const updateSsoUser = (mount: string, username: string, email: string) =>
-  invoke<SsoUserInfo>("update_sso_user", { mount, username, email });
+/** Send only the fields that change: `email` ("" clears), `policies` ([] clears; T571). */
+export const updateSsoUser = (
+  mount: string,
+  username: string,
+  changes: { email?: string; policies?: string[] },
+) =>
+  invoke<SsoUserInfo>("update_sso_user", {
+    mount,
+    username,
+    email: changes.email,
+    policies: changes.policies,
+  });
 export const deleteSsoUser = (mount: string, username: string) =>
   invoke<void>("delete_sso_user", { mount, username });
 

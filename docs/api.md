@@ -3765,13 +3765,14 @@ Every successful OIDC or SAML login upserts one passwordless record for the
 principal it was decided for (T555, `features/sso-user-directory.md`), so the
 GUI's **Users → SSO Users** tab can list the people who have signed in through
 an identity provider. The record is not a credential: no password, no IdP
-token, and no login reads it. A userpass login under the same name does not
-authenticate.
+token, and it never decides whether a login succeeds. A userpass login under
+the same name does not authenticate. Since T571 it can carry extra policies
+that each OIDC/SAML login adds to the role's (see **Assigned policies**).
 
 ~~~
 LIST|GET  /v2/sys/sso/users                    # { keys, records, total }
 GET       /v2/sys/sso/users/{mount}/{name}     # one record; 404 if none
-POST|PUT  /v2/sys/sso/users/{mount}/{name}     # { "email": "..." }; "" clears
+POST|PUT  /v2/sys/sso/users/{mount}/{name}     # { "email"?: "...", "policies"?: [...] }
 DELETE    /v2/sys/sso/users/{mount}/{name}     # remove the record; 404 if none
 ~~~
 
@@ -3784,24 +3785,52 @@ by default; SAML: the NameID or the role's `username` mapping), e.g.
 A record carries `username`, `mount`, `auth_method`, `role` and `subject` of
 the latest login, `email` with `email_source` (`idp`: refreshed by each login
 that carries an `email` claim or attribute; `admin`: set here and kept across
-logins; `none`), `first_login`, `last_login` (RFC 3339) and `login_count`.
-A write takes only `email` and edits only a record that exists. `DELETE`
-removes the directory record alone: the principal's namespace assignment
-(removing it would widen where it may log in) and identity entity (shares stay
-attached) are kept, and its next login recreates the record.
+logins; `none`), `first_login`, `last_login` (RFC 3339), `login_count` and
+`policies` (assigned policies; `[]` when none). A write takes `email`,
+`policies` or both — at least one, each optional — validates every field
+before writing any, and edits only a record that exists (`404` otherwise).
+`DELETE` removes the directory record, and with it the assigned policies: the
+principal's namespace assignment (removing it would widen where it may log
+in) and identity entity (shares stay attached) are kept, and its next login
+recreates the record without extra policies.
+
+**Assigned policies (T571).** `policies` is a JSON array of names or one
+comma-separated string; `[]` or `""` clears them. Names are trimmed,
+lowercased, sorted and deduplicated; the write is refused with `400`, and
+nothing is written, for an empty entry, a name outside `[a-z0-9_.-]` or longer
+than 128 bytes, more than 64 names, a non-string entry, or `root` (an SSO user
+can never be granted `root` this way). Whether a policy exists is not checked:
+like a role's policies, a name resolves in the namespace the token is bound
+to, and an unknown name grants nothing (the ACL resolution logs it).
+
+At each OIDC/SAML login the token gets the role's policies plus the assigned
+ones (`role ∪ assigned`, deduplicated). Changes take effect at the next
+login: tokens already issued keep the policies they were minted with, and
+their renewal is refused once the role's or the user's assigned policies no
+longer match them, so the holder signs in again. If the record cannot be read
+(storage error, undecodable record) the login and the renewal are refused
+rather than issued without the assignment; removing the record with `DELETE`
+clears that state.
 
 **Gating.** Plain ACL, like `auth/<mount>/users-info`: `read`/`list` on
-`sys/sso/users`, `update` and `delete` on `sys/sso/users/*`. The directory
-spans every tenant, so a request carrying an `X-BastionVault-Namespace` other
-than root is refused with `400`. Which namespaces an SSO user may sign in to is
-set with the existing `sys/identity/ns-assignment/{oidc|saml}/{name}` route.
+`sys/sso/users`, `update` and `delete` on `sys/sso/users/*`. Because `update`
+now also assigns policies, treat it like `update` on an auth role:
+whoever holds it can grant any non-root policy to an SSO user, themselves
+included. The directory spans every tenant, so a request carrying an
+`X-BastionVault-Namespace` other than root is refused with `400`. Which
+namespaces an SSO user may sign in to is set with the existing
+`sys/identity/ns-assignment/{oidc|saml}/{name}` route. Edits are written to
+the user-audit trail (`sso user: email`, `sso user: policies=a,b`; the e-mail
+value is not recorded).
 
 **Login side effects.** Besides the record, a successful OIDC or SAML login now
 resolves the principal's identity entity and stamps its `entity_id` on the
 token (as userpass and AppRole do), so shares and `scopes = ["owner"]` rules
 apply to SSO users. Neither step can refuse the login: a storage failure is
 logged at `ERROR` (target `sso`, mount and error only) and an exhausted
-namespace `max_entities` quota issues the token without `entity_id`.
+namespace `max_entities` quota issues the token without `entity_id`. Reading
+the assigned policies is the one directory step that can refuse a login, as
+described above.
 
 ## MCP Endpoints
 

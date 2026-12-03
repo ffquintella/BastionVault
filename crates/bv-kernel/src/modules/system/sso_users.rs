@@ -1,6 +1,9 @@
 //! `sys/sso/users[/<mount>/<name>]` (T555): the SSO user directory the OIDC
 //! and SAML callbacks fill (store: `bv_auth_audit::sso_users`). ACL-gated like
 //! `auth/<mount>/users-info`, root namespace only. HTTP: `/v2/sys` only.
+//! Since T571 a write also sets the policies the callbacks add to the role's,
+//! so `update` on `sys/sso/users/*` grants policies, like `update` on an auth
+//! role does.
 
 use serde_json::{json, Value};
 
@@ -10,7 +13,9 @@ use crate::{
     errors::RvError,
     logical::{Backend, Request, Response},
     modules::{
-        credential::login_audit_store::sso_users::{normalize_email, SsoUserRecord, SsoUserStore},
+        credential::login_audit_store::sso_users::{
+            normalize_email, normalize_sso_policies, SsoUserEdit, SsoUserRecord, SsoUserStore,
+        },
         identity::{IdentityModule, UserAuditEntry},
         namespace::router::namespace_header_from_map,
     },
@@ -29,7 +34,37 @@ fn record_json(r: &SsoUserRecord) -> Value {
         "first_login": r.first_login,
         "last_login": r.last_login,
         "login_count": r.login_count,
+        "policies": r.policies,
     })
+}
+
+/// A body field, `None` when the request does not carry it. Present but of
+/// the wrong type is a `400`, never read as absent.
+fn optional_field(req: &Request, key: &str) -> Result<Option<Value>, RvError> {
+    match req.get_data(key) {
+        Ok(v) => Ok(Some(v)),
+        Err(RvError::ErrRequestFieldNotFound) | Err(RvError::ErrRequestNoData) => Ok(None),
+        Err(_) => Err(bv_error_response_status!(400, &format!("{key}: wrong type"))),
+    }
+}
+
+/// `policies` as sent: a JSON array of strings or one comma-separated string
+/// (`""` and `[]` clear). Each entry is kept as typed, so an empty one
+/// reaches `normalize_sso_policies` and is refused rather than skipped.
+fn requested_policies(v: &Value) -> Result<Vec<String>, RvError> {
+    match v {
+        Value::Array(items) => items
+            .iter()
+            .map(|i| {
+                i.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| bv_error_response_status!(400, "policies: every entry must be a string"))
+            })
+            .collect(),
+        Value::String(s) if s.trim().is_empty() => Ok(Vec::new()),
+        Value::String(s) => Ok(s.split(',').map(str::to_string).collect()),
+        _ => Err(bv_error_response_status!(400, "policies: expected a list of policy names")),
+    }
 }
 
 /// The directory spans every tenant, so a namespace-scoped request (which a
@@ -107,8 +142,12 @@ impl SystemBackend {
         }
     }
 
-    /// `WRITE sys/sso/users/<mount>/<name>` `{email}`: set (or, empty, clear)
-    /// the e-mail. Only for a principal that has logged in: 404 otherwise.
+    /// `WRITE sys/sso/users/<mount>/<name>` `{email?, policies?}`: set (or,
+    /// empty, clear) the e-mail and/or the assigned policies (T571). At least
+    /// one is required; both are validated before anything is written. Only
+    /// for a principal that has logged in: 404 otherwise. New policies apply
+    /// from the next login; a token already issued keeps its policies, and
+    /// its renewal is refused once they no longer match (see the callbacks).
     pub async fn handle_sso_user_write(
         &self,
         _backend: &dyn Backend,
@@ -117,22 +156,46 @@ impl SystemBackend {
         require_root_namespace(req)?;
         let (mount, name) = Self::sso_user_target(req)?;
         // Not `get_data_as_str`: it refuses the empty string that clears.
-        let Ok(Value::String(email)) = req.get_data("email") else {
-            return Err(bv_error_response_status!(400, "email is required (send \"\" to clear it)"));
+        let email = match optional_field(req, "email")? {
+            None => None,
+            Some(Value::String(email)) => {
+                if !email.trim().is_empty() && normalize_email(&email).is_none() {
+                    return Err(bv_error_response_status!(400, "email: not a valid e-mail address"));
+                }
+                Some(email)
+            }
+            Some(_) => return Err(bv_error_response_status!(400, "email: expected a string")),
         };
-        if !email.trim().is_empty() && normalize_email(&email).is_none() {
-            return Err(bv_error_response_status!(400, "email: not a valid e-mail address"));
+        let policies = match optional_field(req, "policies")? {
+            None => None,
+            Some(v) => {
+                Some(normalize_sso_policies(&requested_policies(&v)?).map_err(|e| bv_error_response_status!(400, &e))?)
+            }
+        };
+        if email.is_none() && policies.is_none() {
+            return Err(bv_error_response_status!(400, "email or policies is required (send \"\" or [] to clear one)"));
         }
-        let Some(record) = self.sso_user_store()?.set_email(&mount, &name, &email).await? else {
+        let mut changed: Vec<String> = Vec::new();
+        if email.is_some() {
+            changed.push("email".to_string());
+        }
+        if let Some(p) = &policies {
+            // Policy names are not secret; the e-mail value is never logged.
+            changed.push(format!("policies={}", p.join(",")));
+        }
+        let edit = SsoUserEdit { email, policies };
+        let Some(record) = self.sso_user_store()?.apply_edit(&mount, &name, &edit).await? else {
             return Err(bv_error_response_status!(404, "no SSO user with that mount and name"));
         };
-        self.record_sso_user_audit(req, "update", &record.mount, &record.username, "sso user: email").await;
+        let details = format!("sso user: {}", changed.join("; "));
+        self.record_sso_user_audit(req, "update", &record.mount, &record.username, &details).await;
         Ok(Some(Response::data_response(record_json(&record).as_object().cloned())))
     }
 
-    /// `DELETE sys/sso/users/<mount>/<name>`: drop the directory record only.
-    /// The namespace assignment (removing it would widen where the principal
-    /// may log in) and the identity entity stay. 404 when there is no record.
+    /// `DELETE sys/sso/users/<mount>/<name>`: drop the directory record and,
+    /// with it, the assigned policies. The namespace assignment (removing it
+    /// would widen where the principal may log in) and the identity entity
+    /// stay. 404 when there is no record.
     pub async fn handle_sso_user_delete(
         &self,
         _backend: &dyn Backend,

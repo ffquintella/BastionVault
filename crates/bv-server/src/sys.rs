@@ -853,7 +853,8 @@ async fn sys_sso_users_list_request_handler(
 }
 
 /// GET / POST|PUT / DELETE `/v2/sys/sso/users/{mount}/{name}` — read, edit the
-/// e-mail of, or remove one SSO user directory record (T555).
+/// e-mail or assigned policies of (T571), or remove one SSO user directory
+/// record (T555).
 async fn sys_sso_user_path_request_handler(
     req: HttpRequest,
     mut body: web::Bytes,

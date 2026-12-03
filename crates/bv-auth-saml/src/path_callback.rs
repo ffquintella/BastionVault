@@ -201,6 +201,13 @@ impl SamlBackendInner {
         // No record ⇒ unrestricted; fails closed otherwise.
         crate::kernel_api::namespace::enforce_login_assignment(&self.core, "saml/", &principal, &ns_path).await?;
 
+        // The role's policies plus any an admin assigned to this principal in
+        // the SSO user directory (T571). Read before any side effect: an
+        // assignment that cannot be read refuses the login rather than issue
+        // a token without it.
+        let policies =
+            bv_auth_audit::sso_users::sso_token_policies(&self.core, "saml/", &principal, &role.policies).await?;
+
         // The login is decided. Give the principal an identity entity so shares
         // and owner-scoped rules apply to it (T555); never refuses the login.
         if let Some(entity_id) =
@@ -220,7 +227,7 @@ impl SamlBackendInner {
         // Build the Auth response. TTL handling mirrors OIDC: 0
         // means "use the token store's default."
         let mut auth = Auth::default();
-        auth.policies = role.policies.clone();
+        auth.policies = policies;
         auth.metadata = metadata;
         auth.display_name = assertion.name_id.clone();
         // `child_visible` follows the namespace's `child_visible_default` and
@@ -242,8 +249,9 @@ impl SamlBackendInner {
 
     pub async fn login_renew(&self, _backend: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
         // Re-load the role that minted the original token and reject
-        // renewal if it disappeared or its policies drifted — same
-        // semantics as the OIDC `login_renew` handler.
+        // renewal if it disappeared or the token's policies no longer equal
+        // what a login would issue now (the role's plus the principal's
+        // assigned ones, T571) — same semantics as the OIDC `login_renew`.
         let role_name = req
             .auth
             .as_ref()
@@ -252,12 +260,20 @@ impl SamlBackendInner {
         let role = SamlRoleEntry::load(req, &role_name).await?.ok_or_else(|| {
             RvError::ErrString(format!("saml: role `{role_name}` no longer exists, rejecting renewal"))
         })?;
+        // The directory key the callback used; a token without it (minted
+        // before the mount_path/username stamping) expects the role's alone.
+        let username = req.auth.as_ref().and_then(|a| a.metadata.get("username").cloned()).unwrap_or_default();
+        let expected =
+            bv_auth_audit::sso_users::sso_token_policies(&self.core, "saml/", &username, &role.policies).await?;
 
-        let want_policies: std::collections::BTreeSet<&str> = role.policies.iter().map(|s| s.as_str()).collect();
+        let want_policies: std::collections::BTreeSet<&str> = expected.iter().map(|s| s.as_str()).collect();
         let have_policies: std::collections::BTreeSet<&str> =
             req.auth.as_ref().map(|a| a.policies.iter().map(|s| s.as_str()).collect()).unwrap_or_default();
         if want_policies != have_policies {
-            return Err(RvError::ErrString("saml: role policies changed since token mint, refusing renewal".into()));
+            return Err(RvError::ErrString(
+                "saml: the role's or the SSO user's assigned policies changed since token mint, refusing renewal"
+                    .into(),
+            ));
         }
 
         let mut resp = Response::default();

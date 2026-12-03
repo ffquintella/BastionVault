@@ -37,6 +37,7 @@ const FELIPE = {
   first_login: "2026-11-24T10:00:00Z",
   last_login: "2026-11-24T12:00:00Z",
   login_count: 3,
+  policies: [] as string[],
 };
 
 function renderWithProviders(node: React.ReactNode) {
@@ -127,6 +128,83 @@ describe("SsoUsersTab", () => {
       email: "felipe@corp.example",
     });
     expect(calls("set_ns_assignment")).toHaveLength(0);
+  });
+
+  it("shows a user's extra policies in the list and the dialog", async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case "list_sso_users":
+          return Promise.resolve([{ ...FELIPE, policies: ["kv-read", "ops"] }]);
+        case "get_ns_assignment":
+          return Promise.resolve({ namespaces: [] });
+        case "list_policies":
+          return Promise.resolve({ policies: ["default", "kv-read", "ops", "root"] });
+        default:
+          return Promise.resolve(null);
+      }
+    });
+    renderWithProviders(<SsoUsersTab availableNamespaces={[]} />);
+
+    expect(await screen.findByText("kv-read, ops")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(await screen.findByTestId("policy-chip-kv-read")).toHaveAttribute("data-status", "ok");
+    expect(screen.getByTestId("policy-chip-ops")).toBeInTheDocument();
+    expect(screen.getByLabelText("Extra policies")).toBeInTheDocument();
+  });
+
+  it("saves added extra policies alone, without rewriting the email", async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case "list_sso_users":
+          return Promise.resolve([{ ...FELIPE, policies: ["ops"] }]);
+        case "get_ns_assignment":
+          return Promise.resolve({ namespaces: [] });
+        case "list_policies":
+          return Promise.resolve({ policies: ["default", "kv-read", "ops"] });
+        default:
+          return Promise.resolve(null);
+      }
+    });
+    renderWithProviders(<SsoUsersTab availableNamespaces={[]} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const picker = await screen.findByLabelText("Extra policies");
+    await waitFor(() => expect(picker).toBeEnabled());
+    await userEvent.type(picker, "kv");
+    await userEvent.click(screen.getByRole("option", { name: "kv-read" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(calls("update_sso_user")).toHaveLength(1));
+    expect(calls("update_sso_user")[0][1]).toEqual({
+      mount: "oidc/",
+      username: FELIPE.username,
+      policies: ["ops", "kv-read"],
+    });
+    expect(calls("update_sso_user")[0][1]).not.toHaveProperty("email", expect.anything());
+  });
+
+  it("blocks Save while a typed policy name does not exist", async () => {
+    mockInvoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case "list_sso_users":
+          return Promise.resolve([FELIPE]);
+        case "get_ns_assignment":
+          return Promise.resolve({ namespaces: [] });
+        case "list_policies":
+          return Promise.resolve({ policies: ["default", "ops"] });
+        default:
+          return Promise.resolve(null);
+      }
+    });
+    renderWithProviders(<SsoUsersTab availableNamespaces={[]} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+    const picker = await screen.findByLabelText("Extra policies");
+    await waitFor(() => expect(picker).toBeEnabled());
+    await userEvent.type(picker, "no-such-policy{Enter}");
+    expect(screen.getByText("“no-such-policy” is not an existing policy.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    expect(calls("update_sso_user")).toHaveLength(0);
   });
 
   it("removes a record by mount and name", async () => {

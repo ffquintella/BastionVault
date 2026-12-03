@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 
-use crate::modules::credential::login_audit_store::sso_users::{SsoLogin, SsoUserStore};
+use crate::logical::{Auth, Request};
+use crate::modules::credential::login_audit_store::sso_users::{sso_token_policies, SsoLogin, SsoUserStore};
 use crate::test_utils::TestHttpServer;
 
 /// What a successful OIDC/SAML callback writes, without an IdP.
@@ -125,6 +128,13 @@ async fn test_sso_user_directory_gating_and_no_userpass_login() {
     assert_eq!(s, 403, "read grant does not cover edits: {r:?}");
     let (s, r) = server.delete("v2/sys/sso/users/oidc/ssobob", None, Some(&reader)).unwrap();
     assert_eq!(s, 403, "read grant does not cover removal: {r:?}");
+    // T571: assigning policies is the same `update` as the e-mail edit.
+    let (s, r) = server
+        .write("v2/sys/sso/users/oidc/ssobob", body(json!({ "policies": ["sso-dir-reader"] })), Some(&reader))
+        .unwrap();
+    assert_eq!(s, 403, "read grant does not cover assigning policies: {r:?}");
+    let (_, r) = server.read("v2/sys/sso/users/oidc/ssobob", Some(&root)).unwrap();
+    assert_eq!(data(&r)["policies"], json!([]), "the refused write changed nothing: {r:?}");
 
     // Regression: the SSO record is passwordless and lives outside the
     // userpass mount, so no password authenticates `ssobob` there. (A
@@ -139,4 +149,159 @@ async fn test_sso_user_directory_gating_and_no_userpass_login() {
     let (_, r) = server.list("v1/auth/userpass/users", Some(&root)).unwrap();
     let keys = data(&r)["keys"].as_array().cloned().unwrap_or_default();
     assert!(!keys.contains(&json!("ssobob")), "the SSO record is not a userpass user: {r:?}");
+}
+
+/// T571: `policies` on the same write as `email` — normalized, validated
+/// before anything is written, shown on read and list, and refused for
+/// `root` and malformed input.
+#[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+async fn test_sso_user_policy_assignment_route() {
+    let mut server = TestHttpServer::new("test_sso_user_policy_assignment_route", true).await;
+    let root = server.root_token.clone();
+    server.token = root.clone();
+    server.url_prefix = server.url_prefix.trim_end_matches("/v1").to_string();
+    seed(&server, "oidc/", "alice", Some("alice@idp.example")).await;
+    let one = "v2/sys/sso/users/oidc/alice";
+
+    let (s, r) =
+        server.write(one, body(json!({ "policies": ["Ops-Extra", "kv.read", "ops-extra"] })), Some(&root)).unwrap();
+    assert_eq!(s, 200, "{r:?}");
+    assert_eq!(data(&r)["policies"], json!(["kv.read", "ops-extra"]));
+    assert_eq!(data(&r)["email"], json!("alice@idp.example"), "a policies-only write leaves the e-mail alone");
+    assert_eq!(data(&r)["email_source"], json!("idp"));
+
+    // Comma-separated form, and e-mail plus policies in one write.
+    let (s, r) = server
+        .write(one, body(json!({ "policies": "dev, kv.read", "email": "alice@corp.example" })), Some(&root))
+        .unwrap();
+    assert_eq!(s, 200, "{r:?}");
+    assert_eq!(data(&r)["policies"], json!(["dev", "kv.read"]));
+    assert_eq!(data(&r)["email_source"], json!("admin"));
+
+    // Malformed or forbidden input: 400, and nothing is written — not even a
+    // valid e-mail sent alongside.
+    for bad in [
+        json!({ "policies": ["root"] }),
+        json!({ "policies": ["ok", "ROOT"] }),
+        json!({ "policies": [""] }),
+        json!({ "policies": "ok,,dev" }),
+        json!({ "policies": ["has space"] }),
+        json!({ "policies": ["ns/child"] }),
+        json!({ "policies": [1] }),
+        json!({ "policies": { "a": "b" } }),
+        json!({ "policies": ["x".repeat(129)] }),
+        json!({ "policies": (0..65).map(|i| format!("p{i}")).collect::<Vec<_>>() }),
+        json!({ "policies": ["root"], "email": "changed@corp.example" }),
+        json!({ "policies": ["ops"], "email": "not-an-address" }),
+        json!({ "email": 5 }),
+        json!({}),
+    ] {
+        let (s, r) = server.write(one, body(bad.clone()), Some(&root)).unwrap();
+        assert_eq!(s, 400, "{bad} must be refused: {r:?}");
+    }
+    let (s, r) = server.read(one, Some(&root)).unwrap();
+    assert_eq!(s, 200, "{r:?}");
+    assert_eq!(data(&r)["policies"], json!(["dev", "kv.read"]), "unchanged by the refused writes");
+    assert_eq!(data(&r)["email"], json!("alice@corp.example"));
+
+    let (_, r) = server.read("v2/sys/sso/users", Some(&root)).unwrap();
+    assert_eq!(data(&r)["records"][0]["policies"], json!(["dev", "kv.read"]));
+
+    // Only principals that have logged in.
+    let (s, r) =
+        server.write("v2/sys/sso/users/oidc/nobody", body(json!({ "policies": ["dev"] })), Some(&root)).unwrap();
+    assert_eq!(s, 404, "{r:?}");
+
+    // `[]` clears.
+    let (s, r) = server.write(one, body(json!({ "policies": [] })), Some(&root)).unwrap();
+    assert_eq!(s, 200, "{r:?}");
+    assert_eq!(data(&r)["policies"], json!([]));
+}
+
+/// What an OIDC/SAML token carries in `auth`, as the callback builds it.
+fn sso_auth(role: &str, username: &str, mount: &str, policies: &[&str]) -> Auth {
+    let mut auth = Auth::default();
+    auth.policies = policies.iter().map(|p| p.to_string()).collect();
+    auth.metadata = HashMap::from([
+        ("role".to_string(), role.to_string()),
+        ("username".to_string(), username.to_string()),
+        ("mount_path".to_string(), mount.to_string()),
+    ]);
+    auth
+}
+
+/// Drive the backend's renew handler the way the expiration manager does.
+#[maybe_async::maybe_async]
+async fn renew(server: &TestHttpServer, path: &str, auth: Auth) -> Result<Vec<String>, String> {
+    let mut req = Request::new_renew_auth_request(path, Some(auth), None);
+    match server.core.router.handle_request(&mut req).await {
+        Ok(Some(resp)) => Ok(resp.auth.map(|a| a.policies).unwrap_or_default()),
+        Ok(None) => Err("no response".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// T571: the OIDC and SAML backends issue `role ∪ assigned` and renew a
+/// token only while its policies still equal that — so a token minted before
+/// an assignment change keeps its policies until it expires, but is not
+/// renewed past the change.
+#[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+async fn test_sso_assigned_policies_reach_login_and_gate_renewal() {
+    let mut server = TestHttpServer::new("test_sso_assigned_policies_renewal", true).await;
+    let root = server.root_token.clone();
+    server.token = root.clone();
+    server.url_prefix = server.url_prefix.trim_end_matches("/v1").to_string();
+
+    for kind in ["oidc", "saml"] {
+        let (s, r) = server.write(&format!("v1/sys/auth/{kind}"), body(json!({ "type": kind })), Some(&root)).unwrap();
+        assert!((200..300).contains(&s), "mount {kind}: {s} {r:?}");
+        let (s, r) = server
+            .write(&format!("v1/auth/{kind}/role/dev"), body(json!({ "policies": "default,dev" })), Some(&root))
+            .unwrap();
+        assert!((200..300).contains(&s), "{kind} role: {s} {r:?}");
+    }
+    seed(&server, "oidc/", "alice", None).await;
+    seed(&server, "saml/", "bob", None).await;
+
+    let role: Vec<String> = vec!["default".into(), "dev".into()];
+    for (kind, user) in [("oidc", "alice"), ("saml", "bob")] {
+        let mount = format!("{kind}/");
+        let path = format!("auth/{kind}/callback");
+
+        // No assignment: the role's policies, and a role-only token renews.
+        let login = sso_token_policies(server.core.as_ref(), &mount, user, &role).await.unwrap();
+        assert_eq!(login, role, "{kind}");
+        let before: Vec<&str> = vec!["default", "dev"];
+        let renewed = renew(&server, &path, sso_auth("dev", user, &mount, &before)).await;
+        assert_eq!(renewed.unwrap(), role, "{kind}: an unassigned principal renews as before");
+
+        // Assign: the login half issues role ∪ assigned, and that token renews.
+        let (s, r) = server
+            .write(&format!("v2/sys/sso/users/{kind}/{user}"), body(json!({ "policies": ["ops-extra"] })), Some(&root))
+            .unwrap();
+        assert_eq!(s, 200, "{r:?}");
+        let login = sso_token_policies(server.core.as_ref(), &mount, user, &role).await.unwrap();
+        assert_eq!(login, vec!["default", "dev", "ops-extra"], "{kind}");
+        let minted: Vec<&str> = login.iter().map(String::as_str).collect();
+        let renewed = renew(&server, &path, sso_auth("dev", user, &mount, &minted)).await;
+        assert_eq!(renewed.unwrap(), login, "{kind}: a token with the assigned policies renews");
+
+        // The token minted before the assignment is not renewed past it.
+        let err = renew(&server, &path, sso_auth("dev", user, &mount, &before)).await.unwrap_err();
+        assert!(err.contains("assigned policies changed"), "{kind}: {err}");
+
+        // Another principal's assignment never leaks: same mount, other name.
+        let other = renew(&server, &path, sso_auth("dev", "someone-else", &mount, &before)).await;
+        assert_eq!(other.unwrap(), role, "{kind}");
+        // A token claiming extras its principal lacks is not renewed.
+        let forged = renew(&server, &path, sso_auth("dev", "someone-else", &mount, &minted)).await;
+        assert!(forged.is_err(), "{kind}: {forged:?}");
+
+        // Revoking the assignment (or removing the record) stops renewal of
+        // the token that carried it.
+        let (s, r) = server.delete(&format!("v2/sys/sso/users/{kind}/{user}"), None, Some(&root)).unwrap();
+        assert!((200..300).contains(&s), "{r:?}");
+        let err = renew(&server, &path, sso_auth("dev", user, &mount, &minted)).await.unwrap_err();
+        assert!(err.contains("assigned policies changed"), "{kind}: {err}");
+    }
 }

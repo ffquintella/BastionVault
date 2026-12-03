@@ -21,6 +21,7 @@ export { PolicyHistoryPanel } from "./PolicyHistoryPanel";
 export { Textarea } from "./Textarea";
 export { Select } from "./Select";
 export { PolicySelect, unknownPolicies } from "./PolicySelect";
+export { PolicyPicker, policyPickerProblems, policyPickerValid } from "./PolicyPicker";
 export { Card } from "./Card";
 export { Modal, ConfirmModal } from "./Modal";
 export { ContextMenu, type ContextMenuItem } from "./ContextMenu";

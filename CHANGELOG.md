@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### SSO users: extra policies per user
+
+- **Give an SSO user extra policies from Users → SSO Users → Edit; each OIDC or SAML sign-in then gets the role's policies plus these** (T571, S123)
+  -- Set them in the new Extra policies picker or with `policies` on `POST /v2/sys/sso/users/{oidc|saml}/{name}` (same `update` permission as the e-mail edit, which now lets the holder grant any non-root policy to SSO users). `root`, empty or malformed names and more than 64 are refused. Changes apply at the user's next sign-in: tokens already issued keep their policies and are no longer renewed once the assignment or the role's policies change. If the user's record cannot be read, the sign-in is refused instead of issuing a token without the assignment; removing the record clears it. The Edit SSO Provider dialog's Policies field uses the same picker instead of comma-separated text: it suggests existing policies, refuses a name that does not exist, flags a saved one that was deleted since, and still requires at least one.
+
 #### CLI: check node and cluster health, with Raft verification
 
 - **Add `bvault health` and `bvault cluster health`, which check a node or every node of a cluster and exit non-zero when one is unhealthy, and verify the Raft state of each** (T568, S66)

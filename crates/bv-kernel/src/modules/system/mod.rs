@@ -1096,6 +1096,11 @@ impl SystemBackend {
                             field_type: FieldType::Str,
                             required: false,
                             description: "Contact e-mail; an admin-set address is kept across logins. Empty clears it."
+                        },
+                        "policies": {
+                            field_type: FieldType::CommaStringSlice,
+                            required: false,
+                            description: "Policies added to the SSO role's at each login (T571). Never root. Empty clears them."
                         }
                     },
                     operations: [
@@ -1103,7 +1108,7 @@ impl SystemBackend {
                         {op: Operation::Write,  handler: sys_backend_sso_user_write.handle_sso_user_write},
                         {op: Operation::Delete, handler: sys_backend_sso_user_delete.handle_sso_user_delete}
                     ],
-                    help: "Read, edit the e-mail of, or remove one SSO user directory record."
+                    help: "Read, edit the e-mail or assigned policies of, or remove one SSO user directory record."
                 },
                 {
                     // Multi-tenancy: operate on the caller's *own* namespace —

@@ -1,6 +1,9 @@
 //! SSO user directory (T555): one passwordless record per principal that
 //! completed an OIDC or SAML login. Not a credential — nothing reads it while
-//! deciding a login. Design and storage layout: features/sso-user-directory.md.
+//! deciding *whether* a login succeeds. Since T571 it carries admin-assigned
+//! policies that the callbacks add to the role's when they build the token
+//! ([`sso_token_policies`]). Design and storage layout:
+//! features/sso-user-directory.md.
 
 use std::sync::Arc;
 
@@ -17,7 +20,15 @@ use crate::{
 pub const SSO_USERS_SUB_PATH: &str = "sso-users/";
 
 /// Version this build writes. A newer record is read but never overwritten.
-pub const SSO_USER_RECORD_VERSION: u32 = 1;
+/// 1: T555. 2: T571 added `policies`; a version-1 record reads with none, and
+/// a version-1 build refuses to overwrite (and so drop) a version-2 record's.
+pub const SSO_USER_RECORD_VERSION: u32 = 2;
+
+/// Most admin-assigned policies one SSO user may carry (T571).
+pub const MAX_SSO_USER_POLICIES: usize = 64;
+
+/// Longest admin-assigned policy name, in bytes (T571).
+pub const MAX_SSO_POLICY_NAME_LEN: usize = 128;
 
 /// Longest principal name stored, in bytes. Refused, never truncated.
 pub const MAX_SSO_USERNAME_LEN: usize = 512;
@@ -67,6 +78,20 @@ pub struct SsoUserRecord {
     pub last_login: String,
     #[serde(default)]
     pub login_count: u64,
+    /// Admin-assigned policies (T571), added to the role's at each login.
+    /// Normalized by [`normalize_sso_policies`]; never `root`. Logins never
+    /// change it.
+    #[serde(default)]
+    pub policies: Vec<String>,
+}
+
+/// An admin edit of one record. `None` leaves that field as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SsoUserEdit {
+    /// `Some("")` clears the e-mail and lets the next login supply one.
+    pub email: Option<String>,
+    /// `Some(vec![])` clears the assigned policies.
+    pub policies: Option<Vec<String>>,
 }
 
 /// What a successful SSO login contributes. Built only by [`SsoLogin::new`].
@@ -151,6 +176,52 @@ pub fn normalize_email(email: &str) -> Option<String> {
         return None;
     }
     Some(email.to_string())
+}
+
+/// Admin-assigned policy names as stored (T571): trimmed, ASCII-lowercased
+/// (the token store lowercases policy names the same way), sorted and
+/// deduplicated. Refuses rather than drops: an empty entry, a name outside
+/// `[a-z0-9_.-]` (Vault's policy-name grammar) or longer than
+/// [`MAX_SSO_POLICY_NAME_LEN`], `root`, or more than [`MAX_SSO_USER_POLICIES`]
+/// names. Whether each policy exists is not checked here: like a role's
+/// policies, a name resolves in the token's namespace when it is used.
+pub fn normalize_sso_policies<S: AsRef<str>>(raw: &[S]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let name = entry.as_ref().trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err("policies: an entry is empty".into());
+        }
+        if name.len() > MAX_SSO_POLICY_NAME_LEN {
+            return Err(format!("policies: a name is longer than {MAX_SSO_POLICY_NAME_LEN} bytes"));
+        }
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+            return Err("policies: a name may contain only letters, digits, '-', '_' and '.'".into());
+        }
+        if name == "root" {
+            return Err("policies: the root policy cannot be assigned to an SSO user".into());
+        }
+        out.push(name);
+    }
+    out.sort();
+    out.dedup();
+    if out.len() > MAX_SSO_USER_POLICIES {
+        return Err(format!("policies: at most {MAX_SSO_USER_POLICIES} may be assigned"));
+    }
+    Ok(out)
+}
+
+/// The token's policies: the role's in their order, then each assigned one
+/// the role does not already name. Pure, so a login and a later renewal of
+/// the same token compute the same list from the same inputs.
+pub fn merge_sso_policies(role_policies: &[String], assigned: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = role_policies.to_vec();
+    for p in assigned {
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+    }
+    out
 }
 
 fn hex(s: &str) -> String {
@@ -282,6 +353,41 @@ impl SsoUserStore {
     /// Admin edit of the e-mail; `None` when no such record exists. An empty
     /// `email` clears it and lets the next login supply one again.
     pub async fn set_email(&self, mount: &str, username: &str, email: &str) -> Result<Option<SsoUserRecord>, RvError> {
+        self.apply_edit(mount, username, &SsoUserEdit { email: Some(email.to_string()), policies: None }).await
+    }
+
+    /// Admin edit of the assigned policies (T571); `None` when no such record
+    /// exists. An empty list clears them.
+    pub async fn set_policies(
+        &self,
+        mount: &str,
+        username: &str,
+        policies: &[String],
+    ) -> Result<Option<SsoUserRecord>, RvError> {
+        self.apply_edit(mount, username, &SsoUserEdit { email: None, policies: Some(policies.to_vec()) }).await
+    }
+
+    /// Apply every field `edit` sets, in one write; `None` when no such record
+    /// exists. Every field is validated before anything is read or written,
+    /// so a bad one leaves the record untouched.
+    pub async fn apply_edit(
+        &self,
+        mount: &str,
+        username: &str,
+        edit: &SsoUserEdit,
+    ) -> Result<Option<SsoUserRecord>, RvError> {
+        let email = match edit.email.as_deref().map(str::trim) {
+            None => None,
+            Some("") => Some(None),
+            Some(raw) => match normalize_email(raw) {
+                Some(email) => Some(Some(email)),
+                None => return Err(RvError::ErrString("email: not a valid e-mail address".into())),
+            },
+        };
+        let policies = match &edit.policies {
+            None => None,
+            Some(raw) => Some(normalize_sso_policies(raw).map_err(RvError::ErrString)?),
+        };
         let (Some(mount), Some(username)) = (normalize_mount(mount), validate_username(username)) else {
             return Ok(None);
         };
@@ -291,25 +397,72 @@ impl SsoUserStore {
         if record.version > SSO_USER_RECORD_VERSION {
             return Err(newer_version_error(record.version));
         }
-        let trimmed = email.trim();
-        if trimmed.is_empty() {
-            record.email = String::new();
-            record.email_source = EmailSource::None;
-        } else {
-            let Some(email) = normalize_email(trimmed) else {
-                return Err(RvError::ErrString("email: not a valid e-mail address".into()));
-            };
-            record.email = email;
-            record.email_source = EmailSource::Admin;
+        match email {
+            None => {}
+            Some(None) => {
+                record.email = String::new();
+                record.email_source = EmailSource::None;
+            }
+            Some(Some(email)) => {
+                record.email = email;
+                record.email_source = EmailSource::Admin;
+            }
+        }
+        if let Some(policies) = policies {
+            record.policies = policies;
         }
         record.version = SSO_USER_RECORD_VERSION;
         self.put(&record).await?;
         Ok(Some(record))
     }
 
-    /// Remove a record; `true` when one existed. Leaves the namespace
-    /// assignment (removing it would *widen* where the principal may log in)
-    /// and the identity entity (shares stay attached).
+    /// The policies an admin assigned to `(mount, username)` (T571): empty
+    /// when there is no record, or the name cannot have one. A record that
+    /// cannot be read or decoded, or whose stored names no longer validate,
+    /// is an error, never "none": the caller refuses the login instead of
+    /// issuing a token that silently differs from what the admin set. A
+    /// record from a newer build is read too; its `policies` keep their
+    /// meaning.
+    pub async fn assigned_policies(&self, mount: &str, username: &str) -> Result<Vec<String>, RvError> {
+        let Some(record) = self.get(mount, username).await? else {
+            return Ok(Vec::new());
+        };
+        if record.policies.is_empty() {
+            return Ok(Vec::new());
+        }
+        normalize_sso_policies(&record.policies)
+            .map_err(|e| RvError::ErrString(format!("the stored SSO user record is invalid: {e}")))
+    }
+
+    /// [`merge_sso_policies`] of the role's and the assigned policies, with
+    /// the refusal [`assigned_policies`](Self::assigned_policies) documents.
+    /// The error names the mount only, never the principal.
+    pub async fn token_policies(
+        &self,
+        mount: &str,
+        username: &str,
+        role_policies: &[String],
+    ) -> Result<Vec<String>, RvError> {
+        match self.assigned_policies(mount, username).await {
+            Ok(assigned) => Ok(merge_sso_policies(role_policies, &assigned)),
+            Err(e) => {
+                log::error!(
+                    target: "sso",
+                    "sso user directory: the assigned policies of a {mount} principal could not be read; \
+                     refusing to issue or renew its token without them: {e}"
+                );
+                Err(RvError::ErrString(format!(
+                    "{mount}: the SSO user's assigned policies could not be read, so no token is issued; \
+                     an administrator can remove the user's directory record (sys/sso/users) to clear them: {e}"
+                )))
+            }
+        }
+    }
+
+    /// Remove a record; `true` when one existed. Its assigned policies go
+    /// with it (T571). Leaves the namespace assignment (removing it would
+    /// *widen* where the principal may log in) and the identity entity
+    /// (shares stay attached). Works on a record that no longer decodes.
     pub async fn delete(&self, mount: &str, username: &str) -> Result<bool, RvError> {
         let (Some(mount), Some(username)) = (normalize_mount(mount), validate_username(username)) else {
             return Ok(false);
@@ -340,6 +493,20 @@ pub async fn record_sso_login(core: &dyn VaultCtx, login: &SsoLogin) {
             log::error!(target: "sso", "sso user directory: store unavailable, {} login not recorded: {e}", login.mount)
         }
     }
+}
+
+/// The policies an OIDC/SAML token is issued (or renewed) with (T571): the
+/// role's, plus those an admin assigned to `(mount, username)`. Unlike
+/// [`record_sso_login`] this can refuse: a directory that cannot be read
+/// fails the login or renewal rather than silently dropping the assignment.
+#[maybe_async::maybe_async]
+pub async fn sso_token_policies(
+    core: &dyn VaultCtx,
+    mount: &str,
+    username: &str,
+    role_policies: &[String],
+) -> Result<Vec<String>, RvError> {
+    SsoUserStore::from_core(core)?.token_policies(mount, username, role_policies).await
 }
 
 /// Resolve or create the SSO principal's identity entity, so the token carries

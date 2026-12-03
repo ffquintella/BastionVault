@@ -1,7 +1,18 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router";
 import { Layout } from "../components/Layout";
-import { Button, Card, Badge, Input, Select, Modal, ConfirmModal, Tabs, useToast } from "../components/ui";
+import {
+  Button,
+  Card,
+  Badge,
+  Input,
+  Select,
+  Modal,
+  ConfirmModal,
+  PolicyPicker,
+  Tabs,
+  useToast,
+} from "../components/ui";
 import { useVaultStore } from "../stores/vaultStore";
 import { useAuthStore } from "../stores/authStore";
 import { useNamespaceStore } from "../stores/namespaceStore";
@@ -1270,10 +1281,11 @@ export function SsoProviderModal({
     samlRole?.groups_attribute ?? "",
   );
 
-  // Shared role fields.
-  const [policies, setPolicies] = useState(
-    (provider?.role?.policies ?? ["default"]).join(", "),
-  );
+  // Shared role fields. The role's stored policies are the picker's "saved"
+  // set: one that has since been deleted stays (flagged) until removed.
+  const savedPolicies = provider?.role?.policies ?? [];
+  const [policies, setPolicies] = useState<string[]>(provider?.role?.policies ?? ["default"]);
+  const [policiesValid, setPoliciesValid] = useState(true);
   const [tokenTtlSecs, setTokenTtlSecs] = useState(
     String(provider?.role?.token_ttl_secs ?? 3600),
   );
@@ -1326,6 +1338,7 @@ export function SsoProviderModal({
   }
 
   async function handleSubmit() {
+    if (!policiesValid) return;
     const common = {
       mount: mount.trim(),
       display_name: displayName.trim(),
@@ -1361,7 +1374,7 @@ export function SsoProviderModal({
               groups_claim: groupsClaim.trim(),
               bound_audiences: splitList(boundAudiences),
               bound_claims_json: boundClaimsJson.trim(),
-              policies: splitList(policies),
+              policies,
               token_ttl_secs: ttl,
             },
           }
@@ -1387,7 +1400,7 @@ export function SsoProviderModal({
               bound_attributes_json: samlBoundAttributesJson.trim(),
               attribute_mappings_json: samlAttributeMappingsJson.trim(),
               groups_attribute: samlGroupsAttribute.trim(),
-              policies: splitList(policies),
+              policies,
               token_ttl_secs: ttl,
             },
           };
@@ -1410,7 +1423,7 @@ export function SsoProviderModal({
           <Button variant="ghost" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
-          <Button onClick={handleSubmit} loading={saving}>
+          <Button onClick={handleSubmit} loading={saving} disabled={!policiesValid}>
             {isEdit ? "Save Changes" : "Create Provider"}
           </Button>
         </>
@@ -1874,12 +1887,15 @@ export function SsoProviderModal({
             </>
           )}
 
-          <Input
+          <PolicyPicker
             label="Policies"
-            value={policies}
-            onChange={(e) => setPolicies(e.target.value)}
+            selected={policies}
+            saved={savedPolicies}
+            onChange={setPolicies}
+            onValidityChange={setPoliciesValid}
+            required
             placeholder="default, readonly"
-            hint="Comma-separated. At least one is required."
+            helpText="Attached to every token this role issues. At least one is required."
           />
         </section>
       </div>

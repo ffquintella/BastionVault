@@ -99,6 +99,15 @@ describe("SsoProviderModal legacy TLS toggle", () => {
     });
   });
 
+  it("still saves when the policy list cannot be loaded, keeping the role's policies", async () => {
+    const onSave = vi.fn();
+    render(<SsoProviderModal provider={provider(false)} onSave={onSave} onClose={() => undefined} />);
+    expect(await screen.findByText(/Could not load the policy list/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Policies")).toBeDisabled();
+    await userEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(lastSaved(onSave).role.policies).toEqual(["default"]));
+  });
+
   it("shows the compiled-out state from the vault's read and from a refused save", () => {
     const { unmount } = render(
       <SsoProviderModal provider={provider(false, false)} onSave={vi.fn()} onClose={() => undefined} />,
@@ -117,5 +126,67 @@ describe("SsoProviderModal legacy TLS toggle", () => {
     );
     expect(screen.getByRole("alert")).toBeInTheDocument();
     expect(screen.getByRole("switch")).toBeEnabled();
+  });
+});
+
+describe("SsoProviderModal policies picker (T571)", () => {
+  function listing(policies: string[]) {
+    mockInvoke.mockReset();
+    mockInvoke.mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "list_policies" ? { policies } : null),
+    );
+  }
+
+  function withPolicies(policies: string[]): SsoAdminProviderOidc {
+    const p = provider(false);
+    return { ...p, role: { ...p.role!, policies } };
+  }
+
+  it("adds an existing policy from the suggestions and sends the list", async () => {
+    listing(["default", "readonly", "root"]);
+    const onSave = vi.fn();
+    render(<SsoProviderModal provider={provider(false)} onSave={onSave} onClose={() => undefined} />);
+    const picker = screen.getByLabelText("Policies");
+    await waitFor(() => expect(picker).toBeEnabled());
+    await userEvent.type(picker, "read");
+    await userEvent.click(screen.getByRole("option", { name: "readonly" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(lastSaved(onSave).role.policies).toEqual(["default", "readonly"]));
+  });
+
+  it("keeps the at-least-one rule: removing every policy disables saving", async () => {
+    listing(["default", "readonly"]);
+    const onSave = vi.fn();
+    render(<SsoProviderModal provider={provider(false)} onSave={onSave} onClose={() => undefined} />);
+    await waitFor(() => expect(screen.getByLabelText("Policies")).toBeEnabled());
+    await userEvent.click(screen.getByRole("button", { name: "Remove default" }));
+    expect(screen.getByText("At least one policy is required.")).toBeInTheDocument();
+    const save = screen.getByRole("button", { name: "Save Changes" });
+    expect(save).toBeDisabled();
+    await userEvent.click(save);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("refuses a typed name that is not a policy", async () => {
+    listing(["default", "readonly"]);
+    const onSave = vi.fn();
+    render(<SsoProviderModal provider={null} onSave={onSave} onClose={() => undefined} />);
+    const picker = screen.getByLabelText("Policies");
+    await waitFor(() => expect(picker).toBeEnabled());
+    await userEvent.type(picker, "readonyl{Enter}");
+    expect(screen.getByText("“readonyl” is not an existing policy.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create Provider" })).toBeDisabled();
+  });
+
+  it("keeps a saved policy that was deleted since, flagged, and saves it unchanged", async () => {
+    listing(["default"]);
+    const onSave = vi.fn();
+    render(
+      <SsoProviderModal provider={withPolicies(["default", "gone"])} onSave={onSave} onClose={() => undefined} />,
+    );
+    await waitFor(() => expect(screen.getByLabelText("Policies")).toBeEnabled());
+    expect(screen.getByTestId("policy-chip-gone")).toHaveAttribute("data-status", "stale");
+    await userEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(lastSaved(onSave).role.policies).toEqual(["default", "gone"]));
   });
 });

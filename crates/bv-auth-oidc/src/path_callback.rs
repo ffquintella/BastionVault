@@ -215,6 +215,13 @@ impl OidcBackendInner {
         // No record ⇒ unrestricted; fails closed otherwise.
         crate::kernel_api::namespace::enforce_login_assignment(&self.core, "oidc/", &display_name, &ns_path).await?;
 
+        // The role's policies plus any an admin assigned to this principal in
+        // the SSO user directory (T571). Read before any side effect: an
+        // assignment that cannot be read refuses the login rather than issue
+        // a token without it.
+        let policies =
+            bv_auth_audit::sso_users::sso_token_policies(&self.core, "oidc/", &display_name, &role.policies).await?;
+
         // The login is decided. Give the principal an identity entity so shares
         // and owner-scoped rules apply to it (T555); never refuses the login.
         let entity_id = bv_auth_audit::sso_users::ensure_sso_entity(&self.core, "oidc/", &display_name, &ns_path).await;
@@ -246,7 +253,7 @@ impl OidcBackendInner {
 
         let mut auth = Auth::default();
         auth.display_name = display_name;
-        auth.policies = role.policies.clone();
+        auth.policies = policies;
         auth.metadata = metadata;
         // Stamp the namespace binding. `child_visible` follows the namespace's
         // `child_visible_default` and fails safe to false.
@@ -270,9 +277,10 @@ impl OidcBackendInner {
 
     /// Renewal path — the token store calls this when a client
     /// tries to extend a token lifetime. We re-load the role to
-    /// make sure it still exists and its policies haven't drifted;
-    /// if they have, renewal fails and the client gets a fresh
-    /// token by running the consent flow again.
+    /// make sure it still exists and that the token's policies still
+    /// equal what a login would issue now (the role's plus the principal's
+    /// assigned ones, T571); if they have drifted, renewal fails and the
+    /// client gets a fresh token by running the consent flow again.
     pub async fn login_renew(&self, _backend: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
         let auth = req.auth.as_ref().ok_or_else(|| RvError::ErrString("oidc renew: missing auth on request".into()))?;
         let role_name = auth.metadata.get("role").cloned().unwrap_or_default();
@@ -282,13 +290,20 @@ impl OidcBackendInner {
         let role = OidcRoleEntry::load(req, &role_name)
             .await?
             .ok_or_else(|| RvError::ErrString(format!("oidc renew: role `{role_name}` no longer exists")))?;
-        if !equivalent_policies(&auth.policies, &role.policies) {
-            return Err(RvError::ErrString("oidc renew: role policies drifted since token was minted".into()));
+        // A token minted before T571 carries `username` too; without it the
+        // expectation is the role's alone, so extra policies cannot survive.
+        let username = auth.metadata.get("username").map(String::as_str).unwrap_or_default();
+        let expected =
+            bv_auth_audit::sso_users::sso_token_policies(&self.core, "oidc/", username, &role.policies).await?;
+        if !equivalent_policies(&auth.policies, &expected) {
+            return Err(RvError::ErrString(
+                "oidc renew: the role's or the SSO user's assigned policies changed since the token was minted".into(),
+            ));
         }
 
         let mut renewed = Auth::default();
         renewed.display_name = auth.display_name.clone();
-        renewed.policies = role.policies.clone();
+        renewed.policies = expected;
         renewed.metadata = auth.metadata.clone();
         renewed.lease = Lease::default();
         if role.token_ttl_secs > 0 {

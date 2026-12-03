@@ -338,6 +338,9 @@ pub struct SsoUserInfo {
     pub first_login: String,
     pub last_login: String,
     pub login_count: u64,
+    /// Admin-assigned policies added to the role's at each login (T571).
+    /// Empty from a server that predates them.
+    pub policies: Vec<String>,
 }
 
 fn sso_user_from_map(data: &Map<String, Value>) -> SsoUserInfo {
@@ -353,6 +356,11 @@ fn sso_user_from_map(data: &Map<String, Value>) -> SsoUserInfo {
         first_login: get_str("first_login"),
         last_login: get_str("last_login"),
         login_count: data.get("login_count").and_then(|v| v.as_u64()).unwrap_or(0),
+        policies: data
+            .get("policies")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
     }
 }
 
@@ -374,17 +382,34 @@ pub async fn list_sso_users(state: State<'_, AppState>) -> CmdResult<Vec<SsoUser
         .unwrap_or_default())
 }
 
-/// Set (or, with `""`, clear) an SSO user's contact e-mail. An admin-set
-/// address is kept across later logins.
+/// The write body of `update_sso_user`: only the fields being changed, so a
+/// policies-only edit cannot clear the e-mail and vice versa.
+fn sso_user_update_body(email: Option<String>, policies: Option<Vec<String>>) -> Result<Map<String, Value>, String> {
+    let mut body = Map::new();
+    if let Some(email) = email {
+        body.insert("email".to_string(), Value::String(email));
+    }
+    if let Some(policies) = policies {
+        body.insert("policies".to_string(), Value::Array(policies.into_iter().map(Value::String).collect()));
+    }
+    if body.is_empty() {
+        return Err("nothing to update: pass an email or policies".to_string());
+    }
+    Ok(body)
+}
+
+/// Set (or, with `""`, clear) an SSO user's contact e-mail, and/or set (or,
+/// with `[]`, clear) the policies added to the role's at their next login
+/// (T571). An admin-set address is kept across later logins.
 #[tauri::command]
 pub async fn update_sso_user(
     state: State<'_, AppState>,
     mount: String,
     username: String,
-    email: String,
+    email: Option<String>,
+    policies: Option<Vec<String>>,
 ) -> CmdResult<SsoUserInfo> {
-    let mut body = Map::new();
-    body.insert("email".to_string(), Value::String(email));
+    let body = sso_user_update_body(email, policies)?;
     let resp = make_request_root(&state, Operation::Write, sso_user_path(&mount, &username), Some(body)).await?;
     let data = resp.and_then(|r| r.data).ok_or("sys/sso/users returned no record")?;
     Ok(sso_user_from_map(&data))

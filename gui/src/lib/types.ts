@@ -291,6 +291,8 @@ export interface SsoUserInfo {
   first_login: string;
   last_login: string;
   login_count: number;
+  /** Admin-assigned policies added to the SSO role's at each login (T571). */
+  policies: string[];
 }
 
 export interface LockoutConfig {

@@ -233,6 +233,163 @@ fn an_undecodable_record_is_skipped_by_the_listing() {
     assert_eq!(names, vec!["ivan".to_string()]);
 }
 
+/// A record exactly as the T555 build (version 1) wrote it: every field but
+/// `policies`. Read-old/write-new: it reads with no policies, a login keeps
+/// every field, and the rewrite is version 2.
+const V1_RECORD: &str = r#"{"version":1,"username":"olga","mount":"oidc/","auth_method":"oidc","role":"default",
+    "subject":"sub-123","email":"olga@corp.example","email_source":"admin",
+    "first_login":"2026-11-20T10:00:00+00:00","last_login":"2026-11-21T10:00:00+00:00","login_count":4}"#;
+
+#[test]
+fn a_version_1_record_reads_with_no_policies_and_is_rewritten_as_version_2() {
+    let (mem, store) = store();
+    let key = record_key("oidc/", "olga");
+    mem.map.lock().unwrap().insert(key.clone(), V1_RECORD.as_bytes().to_vec());
+
+    let old = block_on(store.get("oidc/", "olga")).unwrap().unwrap();
+    assert_eq!(old.version, 1);
+    assert!(old.policies.is_empty());
+    assert!(block_on(store.assigned_policies("oidc/", "olga")).unwrap().is_empty());
+    assert_eq!(block_on(store.token_policies("oidc/", "olga", &["default".into()])).unwrap(), vec!["default"]);
+
+    let after = block_on(store.record_login(&login("olga", Some("olga@idp.example")))).unwrap();
+    assert_eq!(after.version, SSO_USER_RECORD_VERSION);
+    assert_eq!(after.login_count, 5);
+    assert_eq!(after.first_login, "2026-11-20T10:00:00+00:00");
+    assert_eq!((after.email.as_str(), after.email_source), ("olga@corp.example", EmailSource::Admin));
+    assert!(after.policies.is_empty());
+
+    let set = block_on(store.set_policies("oidc/", "olga", &["ops".into()])).unwrap().unwrap();
+    assert_eq!(set.policies, vec!["ops"]);
+    let raw: serde_json::Value = serde_json::from_slice(&mem.map.lock().unwrap()[&key]).unwrap();
+    assert_eq!(raw["version"], serde_json::json!(2));
+    assert_eq!(raw["policies"], serde_json::json!(["ops"]));
+}
+
+#[test]
+fn assigned_policies_are_normalized_survive_logins_and_merge_after_the_roles() {
+    let (_, store) = store();
+    block_on(store.record_login(&login("pat", None))).unwrap();
+    let raw: Vec<String> = vec![" Ops-Extra ".into(), "kv.read".into(), "ops-extra".into(), "default".into()];
+    let rec = block_on(store.set_policies("oidc", "pat", &raw)).unwrap().unwrap();
+    assert_eq!(rec.policies, vec!["default", "kv.read", "ops-extra"]);
+
+    let again = block_on(store.record_login(&login("pat", None))).unwrap();
+    assert_eq!(again.policies, rec.policies, "a login never changes the assignment");
+
+    let role: Vec<String> = vec!["default".into(), "dev".into()];
+    let effective = block_on(store.token_policies("oidc/", "pat", &role)).unwrap();
+    assert_eq!(effective, vec!["default", "dev", "kv.read", "ops-extra"]);
+    // No record, or a name that cannot have one: the role's policies alone.
+    assert_eq!(block_on(store.token_policies("oidc/", "nobody", &role)).unwrap(), role);
+    assert_eq!(block_on(store.token_policies("oidc/", "", &role)).unwrap(), role);
+    // Another mount is another principal.
+    assert_eq!(block_on(store.token_policies("saml/", "pat", &role)).unwrap(), role);
+
+    let cleared = block_on(store.set_policies("oidc/", "pat", &[])).unwrap().unwrap();
+    assert!(cleared.policies.is_empty());
+    assert_eq!(block_on(store.token_policies("oidc/", "pat", &role)).unwrap(), role);
+}
+
+#[test]
+fn policy_assignment_refuses_malformed_names_and_root() {
+    for bad in [
+        vec!["root".to_string()],
+        vec![" ROOT ".to_string()],
+        vec!["ok".to_string(), String::new()],
+        vec!["   ".to_string()],
+        vec!["has space".to_string()],
+        vec!["a,b".to_string()],
+        vec!["ns/child".to_string()],
+        vec!["tab\tname".to_string()],
+        vec!["x".repeat(MAX_SSO_POLICY_NAME_LEN + 1)],
+        (0..=MAX_SSO_USER_POLICIES).map(|i| format!("p{i}")).collect(),
+    ] {
+        assert!(normalize_sso_policies(&bad).is_err(), "{bad:?} must be refused");
+    }
+    assert_eq!(normalize_sso_policies(&["x".repeat(MAX_SSO_POLICY_NAME_LEN)]).unwrap().len(), 1);
+    let at_cap: Vec<String> = (0..MAX_SSO_USER_POLICIES).map(|i| format!("p{i}")).collect();
+    assert_eq!(normalize_sso_policies(&at_cap).unwrap().len(), MAX_SSO_USER_POLICIES);
+
+    // Through the store: refused before any write, the record untouched.
+    let (_, store) = store();
+    block_on(store.record_login(&login("quinn", None))).unwrap();
+    block_on(store.set_policies("oidc/", "quinn", &["ops".into()])).unwrap();
+    assert!(block_on(store.set_policies("oidc/", "quinn", &["root".into()])).is_err());
+    let edit = SsoUserEdit { email: Some("q@example.com".into()), policies: Some(vec!["bad name".into()]) };
+    assert!(block_on(store.apply_edit("oidc/", "quinn", &edit)).is_err());
+    let rec = block_on(store.get("oidc/", "quinn")).unwrap().unwrap();
+    assert_eq!(rec.policies, vec!["ops"]);
+    assert_eq!(rec.email, "", "a refused edit writes no field at all");
+    // An unknown principal is absent, not created.
+    assert!(block_on(store.set_policies("oidc/", "nobody", &["ops".into()])).unwrap().is_none());
+}
+
+#[test]
+fn one_edit_sets_email_and_policies_together() {
+    let (_, store) = store();
+    block_on(store.record_login(&login("rita", Some("rita@idp.example")))).unwrap();
+    let edit = SsoUserEdit { email: Some("rita@corp.example".into()), policies: Some(vec!["ops".into()]) };
+    let rec = block_on(store.apply_edit("oidc/", "rita", &edit)).unwrap().unwrap();
+    assert_eq!((rec.email.as_str(), rec.email_source), ("rita@corp.example", EmailSource::Admin));
+    assert_eq!(rec.policies, vec!["ops"]);
+    // A policies-only edit leaves the e-mail alone, and vice versa.
+    let rec = block_on(store.set_policies("oidc/", "rita", &["dev".into()])).unwrap().unwrap();
+    assert_eq!(rec.email, "rita@corp.example");
+    let rec = block_on(store.set_email("oidc/", "rita", "")).unwrap().unwrap();
+    assert_eq!(rec.policies, vec!["dev"]);
+}
+
+#[test]
+fn an_unreadable_or_tampered_assignment_refuses_instead_of_dropping() {
+    let (mem, store) = store();
+    let role: Vec<String> = vec!["default".into()];
+    // Undecodable record: an error, not "no extra policies".
+    mem.map.lock().unwrap().insert(record_key("oidc/", "sam"), b"not json".to_vec());
+    assert!(block_on(store.token_policies("oidc/", "sam", &role)).is_err());
+    // Removing the record is the way out, and works on an undecodable one.
+    assert!(block_on(store.delete("oidc/", "sam")).unwrap());
+    assert_eq!(block_on(store.token_policies("oidc/", "sam", &role)).unwrap(), role);
+
+    // A stored `root` (written by no build, so tampered or corrupt) refuses.
+    let tampered = SsoUserRecord {
+        version: SSO_USER_RECORD_VERSION,
+        username: "tess".into(),
+        mount: "oidc/".into(),
+        policies: vec!["root".into()],
+        ..Default::default()
+    };
+    mem.map.lock().unwrap().insert(record_key("oidc/", "tess"), serde_json::to_vec(&tampered).unwrap());
+    assert!(block_on(store.token_policies("oidc/", "tess", &role)).is_err());
+}
+
+#[test]
+fn a_newer_record_still_contributes_its_policies() {
+    let (mem, store) = store();
+    let future = SsoUserRecord {
+        version: SSO_USER_RECORD_VERSION + 1,
+        username: "uma".into(),
+        mount: "saml/".into(),
+        policies: vec!["ops".into()],
+        ..Default::default()
+    };
+    let mut value = serde_json::to_value(&future).unwrap();
+    value["a_field_this_build_does_not_know"] = serde_json::json!(true);
+    mem.map.lock().unwrap().insert(record_key("saml/", "uma"), serde_json::to_vec(&value).unwrap());
+    let role: Vec<String> = vec!["default".into()];
+    assert_eq!(block_on(store.token_policies("saml/", "uma", &role)).unwrap(), vec!["default", "ops"]);
+    assert!(block_on(store.set_policies("saml/", "uma", &[])).is_err(), "never overwritten");
+}
+
+#[test]
+fn merge_keeps_role_order_and_adds_only_new_names() {
+    let role: Vec<String> = vec!["dev".into(), "default".into()];
+    let assigned: Vec<String> = vec!["default".into(), "ops".into()];
+    assert_eq!(merge_sso_policies(&role, &assigned), vec!["dev", "default", "ops"]);
+    assert_eq!(merge_sso_policies(&role, &[]), role);
+    assert_eq!(merge_sso_policies(&[], &assigned), assigned);
+}
+
 #[test]
 fn email_normalization() {
     assert_eq!(normalize_email(" a@b.c ").as_deref(), Some("a@b.c"));
