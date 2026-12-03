@@ -108,6 +108,13 @@ struct PolicyRequest {
 #[maybe_async::maybe_async]
 async fn response_seal_status(core: web::Data<Arc<Core>>) -> Result<HttpResponse, HttpError> {
     let progress = core.unseal_progress();
+    // While the HSM seal provider is still opening the node is sealed, and the
+    // seal configuration is a storage read that can wait on a slow cluster for
+    // minutes: answer from memory so `bvault status` and the GUI connect screen
+    // do not hang. The share counts mean nothing for an HSM seal anyway.
+    if core.seal_bootstrap_pending() {
+        return Ok(response_json_ok(None, SealStatusResponse { sealed: true, t: 0, n: 0, progress }));
+    }
     let sealed = core.sealed();
     let seal_config = core.seal_config().await?;
 
@@ -175,6 +182,12 @@ async fn sys_init_v2_put_request_handler(
 }
 
 async fn sys_init(core: web::Data<Arc<Core>>, payload: InitRequest) -> Result<HttpResponse, HttpError> {
+    // Answer 503 before anything below reads `seal_provider()`: until the HSM
+    // provider is installed that is the Shamir default, and the 400 about
+    // missing shares would tell the caller the seal is Shamir.
+    if core.seal_bootstrap_pending() {
+        return Err(RvError::ErrHsmUnavailable.into());
+    }
     // The share parameters only mean something for a share-based (Shamir)
     // seal. An auto-unseal seal (HSM) hands the KEK to the device and returns
     // no operator shares, so a bare `operator init` must work: default to a
@@ -1748,12 +1761,19 @@ async fn sys_get_internal_ui_mount_request_handler(
 }
 
 async fn sys_health_request_handler(_req: HttpRequest, core: web::Data<Arc<Core>>) -> Result<HttpResponse, HttpError> {
+    // While the HSM seal provider is still opening, the node is sealed and not
+    // ready, and `inited()` is a storage read that can wait on a slow cluster
+    // for minutes (a failed read would also be reported as "uninitialized", 501).
+    // Answer from memory: 503, sealed, `initialized` true. An HSM-configured node
+    // that really is uninitialized reports itself correctly as soon as the
+    // provider is installed, which on a healthy cluster is seconds.
+    let bootstrapping = core.seal_bootstrap_pending();
     #[cfg(not(feature = "sync_handler"))]
-    let initialized = core.inited().await.unwrap_or(false);
+    let initialized = bootstrapping || core.inited().await.unwrap_or(false);
     #[cfg(feature = "sync_handler")]
-    let initialized = core.inited().unwrap_or(false);
+    let initialized = bootstrapping || core.inited().unwrap_or(false);
 
-    let sealed = core.sealed();
+    let sealed = bootstrapping || core.sealed();
 
     // Asked through `storage::cluster` rather than by downcasting here: a
     // load balancer routes writes on `standby`, so this must not depend on
@@ -6409,5 +6429,59 @@ mod sys_init_version_tests {
         let body = json!({ "secret_shares": 1, "secret_threshold": 1, "recovery_shares": 5 });
         let (status, resp) = server.write("v1/sys/init", body.as_object().cloned(), None).unwrap();
         assert_eq!(status, 200, "v1 does not validate a field it does not have: {resp}");
+    }
+}
+
+/// While the HSM seal provider opens, the listener already serves (a slow cluster
+/// must not make the node unreachable), so the unauthenticated endpoints a
+/// client polls must answer without waiting on storage, and `init` must refuse
+/// with 503 instead of telling the caller the seal is Shamir.
+#[cfg(all(test, not(feature = "sync_handler")))]
+mod seal_bootstrap_window_tests {
+    use actix_web::{body::to_bytes, http::StatusCode, test::TestRequest, web};
+    use bastion_vault::test_utils::new_test_bastion_vault;
+
+    use super::{sys_health_request_handler, sys_init, InitRequest};
+
+    #[tokio::test]
+    async fn health_and_seal_status_answer_sealed_while_the_provider_is_opening() {
+        let bvault = new_test_bastion_vault("seal_bootstrap_window_health");
+        let core = bvault.core.load().clone();
+
+        // Without the window an uninitialized vault is 501.
+        let normal = sys_health_request_handler(TestRequest::default().to_http_request(), web::Data::new(core.clone()))
+            .await
+            .unwrap();
+        assert_eq!(normal.status(), StatusCode::NOT_IMPLEMENTED);
+
+        core.begin_seal_bootstrap();
+        let resp = sys_health_request_handler(TestRequest::default().to_http_request(), web::Data::new(core.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body()).await.unwrap()).unwrap();
+        assert_eq!(body["sealed"], true);
+
+        let resp = super::response_seal_status(web::Data::new(core.clone())).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&to_bytes(resp.into_body()).await.unwrap()).unwrap();
+        assert_eq!(body["sealed"], true);
+    }
+
+    #[tokio::test]
+    async fn init_answers_503_before_it_mentions_the_seal_type() {
+        let bvault = new_test_bastion_vault("seal_bootstrap_window_init");
+        let core = bvault.core.load().clone();
+        core.begin_seal_bootstrap();
+
+        // A bare init would otherwise get "shares required" (400): the Shamir default.
+        let payload: InitRequest = serde_json::from_str("{}").unwrap();
+        let err = match sys_init(web::Data::new(core.clone()), payload).await {
+            Ok(resp) => panic!("init must be refused, got {}", resp.status()),
+            Err(e) => e,
+        };
+        let status = actix_web::ResponseError::error_response(&err).status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!core.inited().await.unwrap(), "a refused init must not write anything");
     }
 }

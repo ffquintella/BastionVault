@@ -161,6 +161,15 @@ pub struct Core {
     /// `hsm "..."` config block at server startup), `init` wraps the KEK under
     /// the HSM and [`Core::auto_unseal`] recovers it without operator shares.
     pub seal_provider_swap: std::sync::RwLock<Option<Arc<dyn SealProvider>>>,
+    /// `true` from startup until the configured HSM seal provider is open and
+    /// installed. The HTTP listener serves while that happens (a slow storage
+    /// layer must not make the node unreachable), but until the provider is
+    /// installed [`Core::seal_provider`] still answers with the Shamir
+    /// default, so [`Core::init_with_recovery`] refuses to run: initializing in
+    /// that window would seal the new barrier with shares instead of the HSM.
+    /// It stays `true` if the provider fails to open (the node must be fixed and
+    /// restarted), so that failure can never turn into a Shamir initialization.
+    seal_bootstrap_pending: AtomicBool,
     /// Process-local IP-based DoS / request-abuse guard. Consulted by the HTTP
     /// middleware on every request (see [`crate::dos::middleware`]). Its
     /// thresholds and manual bans are loaded from the system view at
@@ -255,6 +264,7 @@ impl Default for Core {
             approle_require_machine: Arc::new(AtomicBool::new(true)),
             stats: Arc::new(crate::stats::DashboardStats::default()),
             seal_provider_swap: std::sync::RwLock::new(None),
+            seal_bootstrap_pending: AtomicBool::new(false),
             dos_guard: Arc::new(crate::dos::DosGuard::new(crate::dos::DosConfig::default())),
             change_epochs: Arc::new(bv_kernel_api::ChangeEpochs::new()),
             mcp_brokered_sessions: crate::config::BrokeredSessionsConfig::default(),
@@ -379,6 +389,23 @@ impl Core {
         }
     }
 
+    /// Mark the HSM seal provider as not installed yet. Called at startup,
+    /// before the listener binds, when the config has an `hsm "..."` block.
+    pub fn begin_seal_bootstrap(&self) {
+        self.seal_bootstrap_pending.store(true, Ordering::SeqCst);
+    }
+
+    /// The HSM seal provider is open and installed: `init` may run again.
+    /// Not called when the provider fails to open.
+    pub fn end_seal_bootstrap(&self) {
+        self.seal_bootstrap_pending.store(false, Ordering::SeqCst);
+    }
+
+    /// `true` while the configured HSM seal provider is not installed.
+    pub fn seal_bootstrap_pending(&self) -> bool {
+        self.seal_bootstrap_pending.load(Ordering::SeqCst)
+    }
+
     pub async fn init(&self, seal_config: &SealConfig) -> Result<InitResult, RvError> {
         self.init_with_recovery(seal_config, None).await
     }
@@ -391,6 +418,16 @@ impl Core {
         seal_config: &SealConfig,
         recovery: Option<RecoverySplit>,
     ) -> Result<InitResult, RvError> {
+        // Before any storage read: with the HSM provider not installed the seal
+        // below would be the Shamir default, a silent downgrade of the seal.
+        if self.seal_bootstrap_pending() {
+            log::warn!(
+                target: "security",
+                "init refused: the HSM seal provider is not installed yet (still starting, or it failed to open)"
+            );
+            return Err(RvError::ErrHsmUnavailable);
+        }
+
         let inited = self.inited().await?;
         if inited {
             return Err(RvError::ErrBarrierAlreadyInit);

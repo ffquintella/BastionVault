@@ -335,6 +335,34 @@ mod test {
         assert!(result.is_ok());
     }
 
+    /// The listener serves while the HSM seal provider opens, so `init` must be
+    /// refused until it is installed: with the Shamir default still active it
+    /// would seal a new barrier with shares instead of the HSM. The refusal
+    /// comes before any storage access, and lifting it restores normal `init`.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn init_is_refused_while_the_hsm_seal_bootstrap_is_pending() {
+        use crate::{core::SealConfig, test_utils::new_test_bastion_vault};
+
+        let bvault = new_test_bastion_vault("init_refused_during_seal_bootstrap");
+        let core = bvault.core.load().clone();
+        let seal_config = SealConfig { secret_shares: 1, secret_threshold: 1 };
+
+        core.begin_seal_bootstrap();
+        assert!(core.seal_bootstrap_pending());
+        let refused = bvault.init(&seal_config).await;
+        assert!(matches!(refused, Err(RvError::ErrHsmUnavailable)), "init must be refused, got {refused:?}");
+        assert!(!core.inited().await.unwrap(), "a refused init must not have written anything");
+
+        // still refused on a second attempt: nothing consumed the gate
+        assert!(matches!(bvault.init(&seal_config).await, Err(RvError::ErrHsmUnavailable)));
+
+        core.end_seal_bootstrap();
+        assert!(!core.seal_bootstrap_pending());
+        let result = bvault.init(&seal_config).await.expect("init must work once the bootstrap is over");
+        assert!(!result.root_token.is_empty());
+        assert!(core.inited().await.unwrap());
+    }
+
     /// `init` lets storage reads retry transient cluster errors for its
     /// duration only: once the barrier is initialized a failed read throws the
     /// root token away, while steady-state reads must keep failing fast.

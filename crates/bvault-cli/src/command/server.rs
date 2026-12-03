@@ -258,6 +258,12 @@ impl Server {
             }
         };
         let hsm_bootstrap = hsm_cfg.map(|cfg| (cfg, core.physical().clone(), core.clone()));
+        if hsm_bootstrap.is_some() {
+            // The listener serves while the HSM provider opens (below), so `init`
+            // must not run until it is installed: until then the seal provider is
+            // the Shamir default. Set before the listener binds.
+            core.begin_seal_bootstrap();
+        }
 
         // Phase 1.5: parse BASTIONVAULT_TRUSTED_PROXIES once at start.
         // Bad CIDRs are logged at warn level but do not abort the
@@ -389,8 +395,8 @@ impl Server {
         log::info!("bastion_vault server starts, waiting for request...");
 
         server.block_on(async {
-            // HSM auto-unseal runs here, inside the Actix system runtime, and
-            // not on a short-lived bootstrap runtime: unsealing calls
+            // HSM auto-unseal runs on the Actix system runtime, and not on a
+            // short-lived bootstrap runtime: unsealing calls
             // `Core::post_unseal`, which `tokio::task::spawn`s every
             // process-lifetime background worker (scheduled exports, PKI
             // auto-tidy, LDAP auto-rotate, files sync, cert lifecycle, Rustion
@@ -399,32 +405,48 @@ impl Server {
             // never ran on auto-unsealing deployments. Keep this on the runtime
             // that lives as long as the process.
             //
+            // It runs as a task beside the HTTP server, not before it. Opening
+            // the pool and unwrapping the KEK read the cluster's storage, and a
+            // read that finds the cluster slow to answer waits up to two minutes
+            // each; with the listener bound but not yet serving, every client
+            // (`bvault status`, health checks, a load balancer) timed out for
+            // minutes after each restart. Serving meanwhile reports the node as
+            // sealed, which is what it is. `Core::init` is refused until the
+            // provider is installed (`begin_seal_bootstrap` above).
+            //
             // Fail-closed — any error leaves the vault sealed and is logged
             // loudly; the process still serves requests so the condition is
-            // diagnosable via `/sys/seal-status`.
+            // diagnosable via `/sys/seal-status`, and `init` stays refused so a
+            // provider that failed to open can never be bypassed by a Shamir
+            // initialization.
             if let Some((hsm_cfg, physical, hsm_core)) = hsm_bootstrap {
-                let opened = async {
-                    // Per node: this node's device. Pool (T454): this node's
-                    // client for each member, plus the 10 s health probe.
-                    let provider = crate::seal::hsm::HsmSealProvider::open(&hsm_cfg, physical).await?;
-                    log::info!(target: "security", "HSM seal online: {}", provider.describe());
-                    // Pool events to the audit broker once it is up, and the
-                    // 5-minute / member-up repair tick (T454 phase 4).
-                    provider.attach(&hsm_core);
-                    hsm_core.set_seal_provider(provider);
-                    Ok::<(), RvError>(())
-                }
-                .await;
-                match opened {
-                    // The init check, the unwrap and `post_unseal` in one
-                    // call, so their reads all ride out a transient cluster
-                    // error (T475); it logs its own outcome.
-                    Ok(()) => hsm_core.auto_unseal_at_startup().await,
-                    Err(e) => log::error!(
-                        target: "security",
-                        "HSM auto-unseal failed; vault remains sealed: {e}"
-                    ),
-                }
+                actix_rt::spawn(async move {
+                    let opened = async {
+                        // Per node: this node's device. Pool (T454): this node's
+                        // client for each member, plus the 10 s health probe.
+                        let provider = crate::seal::hsm::HsmSealProvider::open(&hsm_cfg, physical).await?;
+                        log::info!(target: "security", "HSM seal online: {}", provider.describe());
+                        // Pool events to the audit broker once it is up, and the
+                        // 5-minute / member-up repair tick (T454 phase 4).
+                        provider.attach(&hsm_core);
+                        hsm_core.set_seal_provider(provider);
+                        Ok::<(), RvError>(())
+                    }
+                    .await;
+                    match opened {
+                        // The init check, the unwrap and `post_unseal` in one
+                        // call, so their reads all ride out a transient cluster
+                        // error (T475); it logs its own outcome.
+                        Ok(()) => {
+                            hsm_core.auto_unseal_at_startup().await;
+                            hsm_core.end_seal_bootstrap();
+                        }
+                        Err(e) => log::error!(
+                            target: "security",
+                            "HSM auto-unseal failed; vault remains sealed and init stays refused: {e}"
+                        ),
+                    }
+                });
             }
 
             tokio::spawn(async {

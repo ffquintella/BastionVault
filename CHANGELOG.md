@@ -500,6 +500,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### HSM nodes: answer status and health checks while unsealing
+
+- **A restarting node with an HSM seal now answers `bvault status`, `sys/health` and `sys/seal-status` (as sealed) from the moment it starts, instead of timing out for minutes while it opens the HSM pool and unseals** (T570, S114)
+  -- The HTTP server used to start only after auto-unseal, which waits on the cluster's storage and could take about four minutes on a slow restart. It now starts at once and the unseal runs beside it. Until the HSM seal is installed, `operator init` answers 503 rather than initializing the vault with a Shamir seal, and it stays refused if the HSM fails to open (fix the node and restart it). The reads that make the unseal itself slow are not changed.
+
 #### Raft: a node's cache log reader no longer reads a deleted WAL file
 
 - **Stop a cluster node's cache Raft from failing for good with "Integrity: Attempt to read non-existent data of length 0" after a full log purge** (T569, S16)
