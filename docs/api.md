@@ -876,8 +876,11 @@ Response (abridged):
   `login_refused`). `global` mounts (`sys/`, `auth/`, `identity/`, ...) are
   reachable from any binding.
 - `refused` names why no login would mint the session (disabled user, machine
-  not approved, `require_user_token`, a `root` policy); it then reaches
-  nothing.
+  not approved, `require_user_token`, a `root` policy, or a namespace the
+  machine's assignment excludes); it then reaches nothing.
+- `binding_namespace` of `machine` is where a login naming no namespace lands
+  (the machine's first assigned namespace, else root); `effective` is always
+  the user's login namespace (see FerroGate below).
 - Errors: 400 (bad field, wrong mount type, FerroGate not enabled, login
   namespace not allowed), 403 (no sudo; no `read` on
   `auth/<mount>users/<name>`; no sudo on the machine preview), 404 (unknown
@@ -891,12 +894,36 @@ caller (sudo, `root_paths: v2/machines/*`):
 POST /v2/auth/ferrogate/v2/machines/{id}/login-preview
 ```
 
-Body: `username`, `user_policies`, `user_namespace`, `user_entity_id` (all
-optional; without `username` only the machine-only session is returned).
-Returns `id`, `spiffe_id`, `status`, `approved`, `require_user_token`,
-`machine_policies`, `machine_session` and, with a user, `combined_session`
-(each `{ policies, metadata }`). It verifies no token, mints nothing and
-records no login.
+Body: `username`, `user_policies`, `user_namespace`, `user_child_visible`,
+`user_entity_id` (all optional; without `username` only the machine-only
+session is returned). Returns `id`, `spiffe_id`, `status`, `approved`,
+`require_user_token`, `machine_policies`, `machine_session` and, with a user,
+`combined_session`, each `{ policies, metadata, namespace, refused }`:
+`metadata` carries the namespace binding the login would stamp, `namespace` is
+that namespace (`null` when refused) and `refused` the reason a login would be
+refused for namespace reasons (else `null`). The machine session is modelled as
+a login naming no namespace. It verifies no token, mints nothing and records no
+login.
+
+#### FerroGate logins and namespaces
+
+A FerroGate machine is a namespace-assignment principal keyed by its machine
+id under `ferrogate/` (`sys/identity/ns-assignment/ferrogate/{id}`, the same
+root/sudo route as users and AppRoles):
+
+- **Machine-only login** (`POST auth/ferrogate/login`): bound to the namespace
+  the `X-BastionVault-Namespace` header names, else the machine's first
+  assigned namespace, else root. No assignment record: unrestricted, so a
+  login naming no namespace stays root-bound as before. The token carries
+  `machine_id`, and the machine's assignment widens it at request time like a
+  user's.
+- **Combined login** (`user_token`): bound to the user session's namespace
+  (and never more child-visible than it). A header naming another namespace
+  is a 403 `namespace_mismatch`. The token carries the user's `username` and no
+  `machine_id`, so no assignment widens it.
+- Either way the machine's assignment must permit the namespace: otherwise a
+  403 `namespace_not_assigned`, an unknown namespace a 404. A refused combined
+  login leaves the user token valid.
 
 ### Server Info
 

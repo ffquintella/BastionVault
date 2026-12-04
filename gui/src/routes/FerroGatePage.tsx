@@ -98,11 +98,21 @@ export function FerroGatePage() {
   // `root` (never grantable to a machine) and `default` (baseline, always on).
   const [availablePolicies, setAvailablePolicies] = useState<string[]>([]);
   // Which namespaces each grantable policy name exists in (`""` = root). A
-  // machine lives at root but its policy ceiling may name tenant-namespace
-  // policies: the token is root-bound and those names are resolved in the
-  // request's namespace at call time, so the picker lists every namespace the
-  // caller can read and stores the plain policy name.
+  // machine is registered at root but its policy ceiling may name
+  // tenant-namespace policies: a session's policy names resolve in the
+  // namespace it is bound to (the machine's assigned namespace, or the user's
+  // for a combined login), so the picker lists every namespace the caller can
+  // read and stores the plain policy name.
   const [policyNamespaces, setPolicyNamespaces] = useState<Record<string, string[]>>({});
+  // Every namespace below root, for the machine's namespace assignment. Empty
+  // on a single-tenant vault (or when listing is refused): the control hides.
+  const [allNamespaces, setAllNamespaces] = useState<string[]>([]);
+  // The machine's namespace assignment (empty ⇒ unrestricted), keyed
+  // `(ferrogate/, machine id)`. Saved only once the current record was read
+  // (`ok`), so a failed or pending read never saves over (and clears) it.
+  const [approveNamespaces, setApproveNamespaces] = useState<string[]>([]);
+  const [approveNsState, setApproveNsState] = useState<"loading" | "ok" | "error">("loading");
+  const approveNsLoaded = approveNsState === "ok";
   // False when listing policies failed (no admin on the policies path) — the
   // selectors then fall back to free-text so the editor still works.
   const [policiesListable, setPoliciesListable] = useState(true);
@@ -146,7 +156,24 @@ export function FerroGatePage() {
     );
     setApproveTtl(String(m.ttl_seconds || 3600));
     setApproveComment(m.comment || "");
+    setApproveNamespaces([]);
+    setApproveNsState("loading");
     setApproveTarget(m);
+    api
+      .getNsAssignment(MOUNT, m.id)
+      .then((r) => {
+        if (!Array.isArray(r?.namespaces)) {
+          setApproveNsState("error");
+          return;
+        }
+        setApproveNamespaces(r.namespaces);
+        setApproveNsState("ok");
+      })
+      .catch(() => setApproveNsState("error"));
+  }
+
+  function toggleApproveNamespace(ns: string) {
+    setApproveNamespaces((prev) => (prev.includes(ns) ? prev.filter((p) => p !== ns) : [...prev, ns]));
   }
 
   // "Add machine" — manual inclusion by SPIFFE id. Registers a pending record,
@@ -242,6 +269,14 @@ export function FerroGatePage() {
             setEnvironments([]);
           }
         })(),
+        (async () => {
+          try {
+            const r = await api.listNamespaces();
+            setAllNamespaces((r?.namespaces ?? []).filter((n) => n !== ""));
+          } catch {
+            setAllNamespaces([]);
+          }
+        })(),
       ]);
     } catch (e) {
       // A missing mount surfaces as an error here.
@@ -275,6 +310,11 @@ export function FerroGatePage() {
   async function doApprove() {
     if (!approveTarget) return;
     try {
+      // Namespaces first: if the restriction cannot be saved the machine is
+      // not approved (or re-approved) without it.
+      if (allNamespaces.length > 0 && approveNsLoaded) {
+        await api.setNsAssignment(MOUNT, approveTarget.id, approveNamespaces);
+      }
       await api.ferrogateApprove(
         approveTarget.id,
         approveSelectedPolicies.join(","),
@@ -283,7 +323,7 @@ export function FerroGatePage() {
       );
       toast(
         "success",
-        `${approveEditing ? "Updated policies for" : "Approved"} ${shortId(approveTarget.spiffe_id)}`,
+        `${approveEditing ? "Updated" : "Approved"} ${shortId(approveTarget.spiffe_id)}`,
       );
       setApproveTarget(null);
       setApproveComment("");
@@ -469,7 +509,7 @@ export function FerroGatePage() {
                       render: (m: FerroGateMachine) => (
                         <div className="flex justify-end gap-2">
                           <Button size="sm" variant="secondary" onClick={() => openApprove(m, true)}>
-                            Edit policies
+                            Edit
                           </Button>
                           <Button size="sm" variant="danger" onClick={() => setRevokeTarget(m)}>
                             Revoke
@@ -561,7 +601,7 @@ export function FerroGatePage() {
       <Modal
         open={!!approveTarget}
         onClose={() => setApproveTarget(null)}
-        title={approveEditing ? "Edit machine policies" : "Approve machine"}
+        title={approveEditing ? "Edit machine" : "Approve machine"}
         size="md"
       >
         {approveTarget && (
@@ -629,7 +669,7 @@ export function FerroGatePage() {
                       ))}
                     <p className="text-xs text-[var(--color-text-muted)] mt-1.5">
                       {approveSelectedPolicies.length > 0
-                        ? `Selected: ${approveSelectedPolicies.map(policyLabel).join(", ")} — default is always included. Namespace policies apply only where the user's token may operate (namespace assignment).`
+                        ? `Selected: ${approveSelectedPolicies.map(policyLabel).join(", ")} — default is always included. A name resolves in the namespace the session is bound to: the machine's namespace below, or the user's for a combined login.`
                         : "No named policies selected — the machine gets only the default baseline."}
                     </p>
                   </>
@@ -648,12 +688,47 @@ export function FerroGatePage() {
                   onChange={(e) => setApproveComment(e.target.value)}
                 />
               </div>
+              {allNamespaces.length > 0 && (
+                <div className="col-span-2 min-w-0">
+                  <label className="block text-sm text-[var(--color-text-muted)] mb-1">Allowed namespaces</label>
+                  <div className="flex flex-wrap gap-2">
+                    {["", ...allNamespaces].map((ns) => {
+                      const selected = approveNamespaces.includes(ns);
+                      return (
+                        <button
+                          key={ns || "__root__"}
+                          type="button"
+                          disabled={!approveNsLoaded}
+                          aria-pressed={selected}
+                          onClick={() => toggleApproveNamespace(ns)}
+                          className={`max-w-full truncate px-3 py-1.5 rounded-lg text-sm border transition-colors disabled:opacity-50 ${
+                            selected
+                              ? "bg-[var(--color-primary)] border-[var(--color-primary)] text-white"
+                              : "bg-[var(--color-bg)] border-[var(--color-border)] text-[var(--color-text-muted)] hover:border-[var(--color-text-muted)]"
+                          }`}
+                        >
+                          {ns === "" ? "root" : ns}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs text-[var(--color-text-muted)] mt-1.5">
+                    {approveNsState === "loading"
+                      ? "Reading the machine's namespace assignment…"
+                      : approveNsState === "error"
+                        ? "The machine's current namespace assignment could not be read; it is left unchanged."
+                        : approveNamespaces.length === 0
+                          ? "No restriction — the machine may log in to any namespace; a login that names none lands at root."
+                          : `Login restricted to: ${approveNamespaces.map((n) => n || "root").join(", ")} (and descendants). A login that names no namespace lands in ${approveNamespaces.includes("") ? "root" : approveNamespaces[0]}; a combined machine+user login stays in the user's namespace and is refused outside these.`}
+                  </p>
+                </div>
+              )}
             </div>
             <div className="flex justify-end gap-2">
               <Button variant="secondary" onClick={() => setApproveTarget(null)}>
                 Cancel
               </Button>
-              <Button onClick={() => void doApprove()}>{approveEditing ? "Save policies" : "Approve"}</Button>
+              <Button onClick={() => void doApprove()}>{approveEditing ? "Save" : "Approve"}</Button>
             </div>
           </div>
         )}

@@ -467,10 +467,21 @@ exact-or-descendant match).
 
 Wiring sites: `bv-auth-userpass/src/path_login.rs`,
 `bv-auth-userpass/src/path_fido2_login.rs`, `bv-auth-approle/src/path_login.rs`,
-`bv-auth-ferrogate/src/path_machines.rs`, `bv-auth-oidc/src/path_callback.rs`,
+`bv-auth-ferrogate/src/path_machines.rs` (since T574; principal
+`(ferrogate/, <machine id>)`), `bv-auth-oidc/src/path_callback.rs`,
 `bv-auth-saml/src/path_callback.rs`, and standalone
 `bv-auth-fido2/src/path_login.rs`. The `cert` mount has no login path in the
 OpenSSL-free build, so there is nothing to wire.
+
+**FerroGate (T574).** A machine-only login resolves and enforces exactly like
+the others, with the machine id as the name. A combined machine+user login is
+bound to the user session's namespace instead (a header naming another one is
+a 403 `namespace_mismatch`), its `child_visible` is the user session's AND the
+namespace default, and the machine's assignment must still permit it. At
+request time `token_binding::assignment_principal` keys a `ferrogate/` token
+by its `machine_id` only, which only machine-only sessions carry: a combined
+session is never widened, and a user's name is never read under `ferrogate/`,
+so a user named like a machine id cannot reach the machine's record.
 
 #### Unscoped login → the principal's default namespace
 
@@ -664,7 +675,7 @@ Land the data model and the routing path. No identity/policy/audit scoping yet �
 | `src/modules/identity/entity_store.rs` (extension) | Per-namespace alias keyspace + `namespace` tag on each entity record (entity UUIDs stay globally unique, so `get_entity(id)` callers are unchanged); `_ns` get/create/forget/list variants. The same external principal resolves to a distinct entity per namespace. | ✅ Done |
 | `src/modules/identity/group_store.rs` (extension) | Per-namespace group + group-history keyspaces; `_ns` CRUD + history + `expand_policies_ns` so login-time group→policy expansion is namespace-scoped. | ✅ Done |
 | `src/modules/identity/mod.rs` (extension) | Group-management + entity-alias HTTP handlers scope by the `X-BastionVault-Namespace` header; `identity/` is exempted from path-rewrite so it stays header-scoped like `sys/`. | ✅ Done |
-| Per-login namespace binding (`credential/userpass`, `credential/approle`, `oidc`, `saml`, standalone `fido2`) | Login resolves the namespace header (fails closed on an unknown namespace), provisions/loads the entity and expands groups *in that namespace*, and stamps the token's namespace binding. Covers userpass password + userpass-FIDO2 + approle + ferrogate, and now `oidc/`, `saml/` and the standalone `fido2/` mount. (`cert` login: no login path exists.) | ✅ Done |
+| Per-login namespace binding (`credential/userpass`, `credential/approle`, `oidc`, `saml`, standalone `fido2`, `ferrogate`) | Login resolves the namespace header (fails closed on an unknown namespace), provisions/loads the entity and expands groups *in that namespace*, and stamps the token's namespace binding. Covers userpass password + userpass-FIDO2 + approle, `oidc/`, `saml/`, the standalone `fido2/` mount and, since T574, `ferrogate/` (machine-only sessions bind like any login with the machine as principal; combined machine+user sessions bind to the user session's namespace; FerroGate provisions no entity of its own). Before T574 FerroGate stamped no binding, so every FerroGate token was root-bound. (`cert` login: no login path exists.) | ✅ Done |
 | `src/modules/namespace/identity_link.rs` + `v2/sys/namespace-links` | Parent-visible cross-tenant identity correlation: a namespace may link entities only within its own subtree (one-way), stored partitioned by owner so siblings/children never see it. List/create/read/delete via the system backend, scoped by header. | ✅ Done |
 | Deleted principals forgotten in every namespace (T522): `EntityStore::forget_aliases`, `IdentityModule::forget_principals`, `AuthModule::disable_auth` | Deleting a userpass user or AppRole role, or disabling their mount, removes the `(mount, name)` alias from root's index and from every `identity-ns/<b64>/alias/` keyspace in storage (deleted namespaces included), so a re-created name is a new entity in every namespace. A name another mount of the type holds keeps its aliases (T500's rule). Entity, owner and share records stay; plugin data is purged once no alias anywhere names the entity. | ✅ Done |
 
@@ -699,6 +710,7 @@ decisions and rationale.
 | `gui/src-tauri/src/commands/namespaces.rs` + `gui/src/lib/api.ts` | `get/set/delete_ns_assignment` Tauri commands (root-scoped via `make_request_root`) + api wrappers. | ✅ Done |
 | `gui/src-tauri/src/commands/auth.rs::session_principal` + `gui/src/components/NamespaceGuardBanner.tsx` | **Diagnose and repair, instead of "sign in again".** The banner reads the session's `(mount, name)` off `auth/token/lookup-self`, names the allowed-namespace entry that principal lacks, and offers a one-click grant that appends the active namespace to the principal's existing assignment. The write is the same root/sudo-gated route the Users page uses, so it creates no authority the caller did not already hold, and operability is resolved per request — the grant lands on the open session with no new token. A token that stamps no principal reports `known: false` and gets the explanation only, which is exactly the case where no assignment could be matched to it. | ✅ Done |
 | `gui/src/routes/UsersPage.tsx` + `gui/src/routes/AppRolePage.tsx` | "Allowed namespaces" multi-select (empty ⇒ unrestricted), shown only when child namespaces exist. Users page edits load/save the current assignment; AppRole page sets it at create. | ✅ Done |
+| `crates/bv-auth-ferrogate/src/path_machines.rs` (`machine_session_binding`, `combined_session_binding`) + `token_binding::assignment_principal` + `gui/src/routes/FerroGatePage.tsx` (T574) | Per-machine assignment keyed `(ferrogate/, <machine id>)`: machine-only sessions land in the machine's namespace and are widened by its record; combined sessions stay in the user's namespace, need the machine assigned there, and are never widened. Machines → Approve/Edit has the "Allowed namespaces" control, saved before the approval and never written when the current record could not be read. Login preview and `sys/permission-report` use the same binding functions. | ✅ Done |
 
 ### Not In Scope
 

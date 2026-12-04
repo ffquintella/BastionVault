@@ -12,6 +12,11 @@
 //!
 //! `{id}` is the [`machine_id`] (BLAKE3 hex) of the SPIFFE ID, as returned by
 //! `register` / `LIST` — a raw SPIFFE ID can't be a single path segment.
+//!
+//! Namespaces (T574): a machine is a namespace-assignment principal keyed
+//! `(ferrogate/, <machine id>)`. A machine-only session is bound like any other
+//! login; a combined machine+user session is bound to the user session's
+//! namespace. Either way the machine's assignment must permit it.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -48,6 +53,10 @@ struct BoundUser {
     /// Time the user's own session had left when it was bound. The combined
     /// token replaces that session, so it inherits this lifetime.
     user_ttl_remaining: Duration,
+    /// The user session's namespace binding (canonical path, `child_visible`).
+    /// The combined token replaces that session, so it is bound there too.
+    namespace: String,
+    child_visible: bool,
 }
 
 fn machine_key(id: &str) -> String {
@@ -158,23 +167,215 @@ pub async fn combined_login_policies(
     intersect_policies(machine, &user_effective)
 }
 
+/// The mount every FerroGate session stamps under `mount_path`, and the mount
+/// its machines' namespace assignments are keyed under (with the machine id as
+/// the name), whatever path the mount is enabled at. The kernel's
+/// `token_binding::FERROGATE_MOUNT` is the same literal.
+pub const FERROGATE_MOUNT: &str = "ferrogate/";
+
+/// Token metadata key naming the machine of a machine-only session. Read back
+/// by the kernel's `token_binding::assignment_principal` (`MACHINE_ID_META`).
+pub const MACHINE_ID_META: &str = "machine_id";
+
+/// The namespace binding a FerroGate session is stamped with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionBinding {
+    /// Canonical namespace path, `""` for root.
+    pub ns_path: String,
+    pub ns_uuid: String,
+    pub child_visible: bool,
+}
+
+/// `""` → `(root)`, for messages.
+fn ns_label(ns: &str) -> String {
+    if ns.is_empty() {
+        "(root)".to_string()
+    } else {
+        format!("{ns:?}")
+    }
+}
+
+/// The namespace a login request names explicitly (`X-BastionVault-Namespace`,
+/// trimmed), or `None` when it names none.
+fn requested_namespace(req: &Request) -> Option<String> {
+    crate::kernel_api::namespace::namespace_header_from_map(req.headers.as_ref())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// A request carrying only `requested` as its namespace header, so the login
+/// and the preview hand the shared resolver exactly the same input.
+fn namespace_request(requested: Option<&str>) -> Request {
+    let mut req = Request::default();
+    if let Some(ns) = requested {
+        let header = crate::kernel_api::namespace::NAMESPACE_HEADER.to_string();
+        req.headers = Some(HashMap::from([(header, ns.to_string())]));
+    }
+    req
+}
+
+/// Resolve a namespace path to `(path, uuid)`; root is `("", "")`, as the
+/// login resolver returns it. Fails closed: an unknown namespace is a 404 and
+/// a tenant asked for without a namespace module is an error.
+#[maybe_async::maybe_async]
+async fn resolve_namespace(core: &dyn VaultCtx, raw: &str) -> Result<(String, String), RvError> {
+    let path = crate::kernel_api::namespace::normalize_path(raw)?;
+    if path.is_empty() {
+        return Ok((String::new(), String::new()));
+    }
+    let registry = core.namespaces().ok_or_else(|| {
+        crate::bv_error_string!("namespace binding requested but the namespace module is unavailable")
+    })?;
+    let ns = registry
+        .resolve(&path)
+        .await?
+        .ok_or_else(|| crate::bv_error_response_status!(404, &format!("no such namespace: {path:?}")))?;
+    Ok((ns.path, ns.uuid))
+}
+
+/// Refuse a login of `machine_id` into `ns_path` unless the machine's
+/// namespace assignment permits it (no record ⇒ unrestricted). The refusal is
+/// a 403 naming the namespace rather than a bare `permission denied`.
+#[maybe_async::maybe_async]
+async fn enforce_machine_assignment(core: &dyn VaultCtx, machine_id: &str, ns_path: &str) -> Result<(), RvError> {
+    match crate::kernel_api::namespace::enforce_login_assignment(core, FERROGATE_MOUNT, machine_id, ns_path).await {
+        Err(RvError::ErrPermissionDenied) => Err(crate::bv_error_response_status!(
+            403,
+            &format!("namespace_not_assigned: this machine is not assigned to namespace {}", ns_label(ns_path))
+        )),
+        other => other,
+    }
+}
+
+/// Where a machine-only login of `machine_id` is bound. The same three steps
+/// as every other login backend: the namespace `requested` names, else the
+/// machine's first assigned namespace, else root; the machine's assignment
+/// enforced there; `child_visible` from the namespace's default.
+#[maybe_async::maybe_async]
+pub async fn machine_session_binding(
+    core: &dyn VaultCtx,
+    machine_id: &str,
+    requested: Option<&str>,
+) -> Result<SessionBinding, RvError> {
+    let req = namespace_request(requested);
+    let (ns_path, ns_uuid) =
+        crate::kernel_api::namespace::login_namespace_for_principal(core, &req, FERROGATE_MOUNT, machine_id).await?;
+    enforce_machine_assignment(core, machine_id, &ns_path).await?;
+    let child_visible = crate::kernel_api::namespace::login_child_visible(core, &ns_path).await;
+    Ok(SessionBinding { ns_path, ns_uuid, child_visible })
+}
+
+/// The combined session replaces the user's session, so it is bound where the
+/// user's session is. A namespace the login names explicitly must be that same
+/// one: the combined session never reaches a namespace the user's could not.
+pub fn check_combined_namespace(user_ns: &str, requested_ns: Option<&str>) -> Result<(), RvError> {
+    match requested_ns {
+        Some(requested) if requested != user_ns => Err(crate::bv_error_response_status!(
+            403,
+            &format!(
+                "namespace_mismatch: the user session is bound to namespace {}; a combined login cannot move it to {}",
+                ns_label(user_ns),
+                ns_label(requested)
+            )
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// A combined session sees into child namespaces only when the user session
+/// did and the namespace still mints child-visible tokens.
+pub fn combined_child_visible(user_child_visible: bool, namespace_default: bool) -> bool {
+    user_child_visible && namespace_default
+}
+
+/// Where a combined machine+user login is bound: the user session's namespace
+/// (`user_ns`, canonical), which a `requested` namespace must equal
+/// ([`check_combined_namespace`]), enforced against the machine's assignment.
+#[maybe_async::maybe_async]
+pub async fn combined_session_binding(
+    core: &dyn VaultCtx,
+    machine_id: &str,
+    user_ns: &str,
+    user_child_visible: bool,
+    requested: Option<&str>,
+) -> Result<SessionBinding, RvError> {
+    let (ns_path, ns_uuid) = resolve_namespace(core, user_ns).await?;
+    if let Some(requested) = requested {
+        let (named, _) = resolve_namespace(core, requested).await?;
+        check_combined_namespace(&ns_path, Some(&named))?;
+    }
+    enforce_machine_assignment(core, machine_id, &ns_path).await?;
+    let namespace_default = crate::kernel_api::namespace::login_child_visible(core, &ns_path).await;
+    Ok(SessionBinding {
+        ns_path,
+        ns_uuid,
+        child_visible: combined_child_visible(user_child_visible, namespace_default),
+    })
+}
+
 /// Metadata a FerroGate session token carries, minus the presented token's key
 /// id. `user` is the bound user's `(entity_id, username)`; empty values are
-/// left out. The token is not namespace-stamped, so it is root-bound. Shared
-/// by the login and the login preview (T573).
-fn session_metadata(spiffe_id: &str, user: Option<(&str, &str)>) -> HashMap<String, String> {
+/// left out. Only a machine-only session names its machine ([`MACHINE_ID_META`]),
+/// which is what lets the machine's namespace assignment widen it. Shared by
+/// the login and the login preview (T573), so the two cannot drift.
+fn session_metadata(
+    spiffe_id: &str,
+    machine_id: &str,
+    user: Option<(&str, &str)>,
+    binding: &SessionBinding,
+) -> HashMap<String, String> {
     let mut meta = HashMap::new();
     meta.insert("spiffe_id".to_string(), spiffe_id.to_string());
-    meta.insert("mount_path".to_string(), "ferrogate/".to_string());
-    if let Some((entity_id, username)) = user {
-        if !entity_id.is_empty() {
-            meta.insert("entity_id".to_string(), entity_id.to_string());
+    meta.insert("mount_path".to_string(), FERROGATE_MOUNT.to_string());
+    match user {
+        Some((entity_id, username)) => {
+            if !entity_id.is_empty() {
+                meta.insert("entity_id".to_string(), entity_id.to_string());
+            }
+            if !username.is_empty() {
+                meta.insert("username".to_string(), username.to_string());
+            }
         }
-        if !username.is_empty() {
-            meta.insert("username".to_string(), username.to_string());
+        None => {
+            meta.insert(MACHINE_ID_META.to_string(), machine_id.to_string());
         }
     }
+    crate::kernel_api::namespace::stamp_binding(&mut meta, &binding.ns_path, &binding.ns_uuid, binding.child_visible);
     meta
+}
+
+/// A binding error as the preview reports it: a 4xx (unknown namespace, not
+/// assigned, mismatch) means no login would mint the session, so it becomes
+/// the session's `refused`; anything else (an unreadable store) stays an error.
+fn preview_refusal(e: RvError) -> Result<String, RvError> {
+    match e {
+        RvError::ErrResponseStatus(status, msg) if (400..500).contains(&status) => Ok(msg),
+        RvError::ErrPermissionDenied => Ok("permission denied".to_string()),
+        other => Err(other),
+    }
+}
+
+/// One session of the login preview: `{ policies, metadata, namespace,
+/// refused }`. A refused session has no binding; its metadata carries the
+/// root default and `namespace` is null, and it reaches nothing anyway.
+fn preview_session(
+    spiffe_id: &str,
+    machine_id: &str,
+    user: Option<(&str, &str)>,
+    policies: &[String],
+    binding: Result<SessionBinding, RvError>,
+) -> Result<Value, RvError> {
+    let (binding, refused) = match binding {
+        Ok(b) => (b, None),
+        Err(e) => (SessionBinding::default(), Some(preview_refusal(e)?)),
+    };
+    let namespace = if refused.is_some() { Value::Null } else { Value::String(binding.ns_path.clone()) };
+    Ok(json!({
+        "policies": policies,
+        "metadata": session_metadata(spiffe_id, machine_id, user, &binding),
+        "namespace": namespace,
+        "refused": refused,
+    }))
 }
 
 /// A string-list request field, accepting a JSON array or a comma-separated
@@ -364,7 +565,12 @@ impl FerroGateBackend {
                 "user_namespace": {
                     field_type: FieldType::Str,
                     required: false,
-                    description: "Namespace the user's session is bound to (\"\" = root); group policies are read there."
+                    description: "Namespace the user's session is bound to (\"\" = root); group policies are read there and the combined session is bound there."
+                },
+                "user_child_visible": {
+                    field_type: FieldType::Bool,
+                    required: false,
+                    description: "Whether the user's session sees into child namespaces; the combined session never does when it does not. Default false."
                 },
                 "user_entity_id": {
                     field_type: FieldType::Str,
@@ -654,9 +860,11 @@ impl FerroGateBackendInner {
 
     /// `POST v2/machines/{id}/login-preview` (T573). Writes nothing and logs no
     /// login. Reports the machine's status, whether the mount refuses a
-    /// machine-only login (`require_user_token`), and the policies + metadata
-    /// of the machine-only session and, given `username`, of the combined one,
-    /// computed by the same functions as [`Self::login`]. Unknown machine: 404.
+    /// machine-only login (`require_user_token`), and the policies, metadata
+    /// and namespace binding of the machine-only session (as a login naming no
+    /// namespace gets it) and, given `username`, of the combined one, computed
+    /// by the same functions as [`Self::login`]. A session no login would mint
+    /// for namespace reasons carries `refused`. Unknown machine: 404.
     pub async fn login_preview(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
         let id = Self::id_from(req)?;
         let Some(m) = self.get_machine(req, &id).await? else {
@@ -665,31 +873,32 @@ impl FerroGateBackendInner {
         let config = self.get_config(req).await?;
         let text = |key: &str| req.get_data(key).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
         let username = text("username");
-        let user_namespace = text("user_namespace");
+        let user_namespace = crate::kernel_api::namespace::normalize_path(&text("user_namespace"))?;
         let user_entity_id = text("user_entity_id");
+        let user_child_visible = req.get_data("user_child_visible").ok().and_then(|v| v.as_bool()).unwrap_or(false);
         let user_policies = string_list_field(req, "user_policies")?;
 
         let mut data = Map::new();
-        data.insert("id".to_string(), Value::String(id));
+        data.insert("id".to_string(), Value::String(id.clone()));
         data.insert("spiffe_id".to_string(), Value::String(m.spiffe_id.clone()));
         data.insert("status".to_string(), Value::String(m.status.clone()));
         data.insert("approved".to_string(), Value::Bool(m.status == status::APPROVED));
         data.insert("require_user_token".to_string(), Value::Bool(config.require_user_token));
         data.insert("machine_policies".to_string(), json!(m.policies));
+        let machine_binding = machine_session_binding(self.core.as_ref(), &id, None).await;
         data.insert(
             "machine_session".to_string(),
-            json!({ "policies": m.policies, "metadata": session_metadata(&m.spiffe_id, None) }),
+            preview_session(&m.spiffe_id, &id, None, &m.policies, machine_binding)?,
         );
         if !username.is_empty() {
             let combined =
                 combined_login_policies(self.core.as_ref(), &m.policies, &user_policies, &username, &user_namespace)
                     .await;
+            let combined_binding =
+                combined_session_binding(self.core.as_ref(), &id, &user_namespace, user_child_visible, None).await;
             data.insert(
                 "combined_session".to_string(),
-                json!({
-                    "policies": combined,
-                    "metadata": session_metadata(&m.spiffe_id, Some((&user_entity_id, &username))),
-                }),
+                preview_session(&m.spiffe_id, &id, Some((&user_entity_id, &username)), &combined, combined_binding)?,
             );
         }
         Ok(Some(Response::data_response(Some(data))))
@@ -730,26 +939,27 @@ impl FerroGateBackendInner {
         matches!(tokens.lookup(&req.client_token).await, Ok(Some(te)) if te.is_root())
     }
 
-    /// Bind an already-authenticated user token to this machine login.
+    /// The `user_token` a login binds, if one was supplied.
+    fn user_token_field(req: &Request) -> Option<String> {
+        req.get_data("user_token").ok().and_then(|v| v.as_str().map(str::to_string)).filter(|t| !t.trim().is_empty())
+    }
+
+    /// Read the already-authenticated user token this machine login binds.
     ///
     /// Looks the token up in the token store, computes the policy intersection
     /// (named policies present in BOTH the machine's approved set and the user
     /// token's set — `default` is excluded here and re-injected by the token
-    /// store), captures the user's `entity_id`/`username` so the combined
-    /// session carries the *user's* identity, and revokes the (broader)
-    /// intermediate user token so only the narrower combined token survives.
+    /// store), and captures the user's `entity_id`/`username` and namespace
+    /// binding so the combined session carries the *user's* identity and is
+    /// bound where the user's session is. Revokes nothing: the login revokes
+    /// the user token ([`Self::revoke_bound_user_token`]) only once every check
+    /// has passed, so a refused login leaves the user's session intact.
     ///
     /// Returns `Ok(None)` when no `user_token` was supplied. Returns
     /// `Err(reason)` (a user-facing message) when a token was supplied but is
-    /// invalid or carries `root` — never bind a root token into a machine
-    /// session.
+    /// invalid, carries `root`, or has a malformed namespace binding.
     async fn bind_user_token(&self, req: &Request, machine_policies: &[String]) -> Result<Option<BoundUser>, String> {
-        let user_token = req
-            .get_data("user_token")
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .filter(|t| !t.trim().is_empty());
-        let Some(user_token) = user_token else {
+        let Some(user_token) = Self::user_token_field(req) else {
             return Ok(None);
         };
 
@@ -764,6 +974,12 @@ impl FerroGateBackendInner {
             return Err("invalid_user_token: root tokens cannot be bound to a machine login".to_string());
         }
 
+        // The user session's namespace, canonical. A stored value that does
+        // not normalize is refused, never read as root.
+        let namespace = crate::kernel_api::namespace::bound_namespace(&te.meta)
+            .map_err(|_| "invalid_user_token: the user token's namespace binding is malformed".to_string())?;
+        let (_, child_visible) = crate::kernel_api::namespace::binding_from_metadata(&te.meta);
+
         // Intersect named policies; `default` is baseline and re-injected by the
         // token store, so exclude it from the comparison on both sides.
         // The user's EFFECTIVE policies: the token's own plus those inherited
@@ -776,25 +992,31 @@ impl FerroGateBackendInner {
             machine_policies,
             &te.policies,
             &te.meta_or_empty("username"),
-            &te.meta_or_empty(crate::kernel_api::namespace::NS_PATH_META),
+            &namespace,
         )
         .await;
 
         let entity_id = te.meta_or_empty("entity_id");
         let username = te.meta_or_empty("username");
 
-        // Drop the broader intermediate token — only the combined token should
-        // remain usable. Best-effort: a revoke failure must not block the login
-        // (the combined token is still the narrower of the two).
-        if let Err(e) = tokens.revoke(&user_token).await {
-            log::warn!(target: "security", "ferrogate: failed to revoke bound user token: {e}");
-        }
-
         // Remaining, not configured, lifetime: never grant the combined
         // session longer than the user's own token had left.
         let user_ttl_remaining = te.remaining_ttl;
 
-        Ok(Some(BoundUser { policies, entity_id, username, user_ttl_remaining }))
+        Ok(Some(BoundUser { policies, entity_id, username, user_ttl_remaining, namespace, child_visible }))
+    }
+
+    /// Drop the broader intermediate user token once the combined login is
+    /// decided — only the combined token should remain usable. Best-effort: a
+    /// revoke failure must not block the login (the combined token is still
+    /// the narrower of the two).
+    async fn revoke_bound_user_token(&self, req: &Request) {
+        let (Some(user_token), Some(tokens)) = (Self::user_token_field(req), self.core.tokens()) else {
+            return;
+        };
+        if let Err(e) = tokens.revoke(&user_token).await {
+            log::warn!(target: "security", "ferrogate: failed to revoke bound user token: {e}");
+        }
     }
 
     /// Count machines currently in the `approved` state.
@@ -1015,19 +1237,6 @@ impl FerroGateBackendInner {
 
         match machine {
             Some(mut m) if m.status == status::APPROVED => {
-                m.last_login_at = now_unix();
-                m.last_login_ip = ip;
-                if m.parent_svid.is_empty() && !parent_svid.is_empty() {
-                    m.parent_svid = parent_svid.clone();
-                }
-                if m.ek_cert_sha384.is_empty() && !ek_cert_sha384.is_empty() {
-                    m.ek_cert_sha384 = ek_cert_sha384.clone();
-                }
-                if m.policy_id.is_empty() && !policy_id.is_empty() {
-                    m.policy_id = policy_id.clone();
-                }
-                self.set_machine(req, &id, &m).await?;
-
                 // Combined machine+user auth: bind an optional user token and
                 // intersect policies. When the mount enforces it, a login with
                 // no user_token is denied outright.
@@ -1046,6 +1255,50 @@ impl FerroGateBackendInner {
                         "user_token_required: this mount requires a user token bound to the machine login",
                     )));
                 }
+
+                // Multi-tenancy, decided before anything is recorded or revoked
+                // and failing closed: a machine-only session lands where the
+                // request names, else in the machine's first assigned namespace,
+                // else root; a combined session stays in the user session's
+                // namespace. Either way the machine's assignment must permit it.
+                let requested = requested_namespace(req);
+                let binding = match &bound {
+                    Some(b) => {
+                        combined_session_binding(
+                            self.core.as_ref(),
+                            &id,
+                            &b.namespace,
+                            b.child_visible,
+                            requested.as_deref(),
+                        )
+                        .await
+                    }
+                    None => machine_session_binding(self.core.as_ref(), &id, requested.as_deref()).await,
+                };
+                let binding = binding.inspect_err(|e| {
+                    log::warn!(
+                        target: "security",
+                        "ferrogate login rejected: namespace binding refused spiffe_id={}: {e}",
+                        m.spiffe_id
+                    );
+                })?;
+
+                m.last_login_at = now_unix();
+                m.last_login_ip = ip;
+                if m.parent_svid.is_empty() && !parent_svid.is_empty() {
+                    m.parent_svid = parent_svid.clone();
+                }
+                if m.ek_cert_sha384.is_empty() && !ek_cert_sha384.is_empty() {
+                    m.ek_cert_sha384 = ek_cert_sha384.clone();
+                }
+                if m.policy_id.is_empty() && !policy_id.is_empty() {
+                    m.policy_id = policy_id.clone();
+                }
+                self.set_machine(req, &id, &m).await?;
+                if bound.is_some() {
+                    self.revoke_bound_user_token(req).await;
+                }
+
                 let policies = match &bound {
                     Some(b) => b.policies.clone(),
                     None => m.policies.clone(),
@@ -1070,18 +1323,24 @@ impl FerroGateBackendInner {
                 };
                 // Stamp the bound user's identity so the combined session is
                 // owned by the user (ownership/ACL "owner" scope) while still
-                // recording the attesting machine via spiffe_id.
-                auth.metadata =
-                    session_metadata(&spiffe_id, bound.as_ref().map(|b| (b.entity_id.as_str(), b.username.as_str())));
+                // recording the attesting machine via spiffe_id, plus the
+                // namespace binding decided above.
+                auth.metadata = session_metadata(
+                    &spiffe_id,
+                    &id,
+                    bound.as_ref().map(|b| (b.entity_id.as_str(), b.username.as_str())),
+                    &binding,
+                );
                 if !kid.is_empty() {
                     auth.metadata.insert("ferrogate_kid".to_string(), kid);
                 }
                 log::info!(
                     target: "audit",
-                    "ferrogate.machine.login spiffe_id={} ip={} bound_user={}",
+                    "ferrogate.machine.login spiffe_id={} ip={} bound_user={} namespace={}",
                     m.spiffe_id,
                     m.last_login_ip,
-                    bound.as_ref().map(|b| b.username.as_str()).filter(|u| !u.is_empty()).unwrap_or("-")
+                    bound.as_ref().map(|b| b.username.as_str()).filter(|u| !u.is_empty()).unwrap_or("-"),
+                    ns_label(&binding.ns_path)
                 );
                 ferrogate_metrics().record_login();
                 Ok(Some(Response { auth: Some(auth), ..Response::default() }))
@@ -1163,5 +1422,86 @@ impl FerroGateBackendInner {
             }
         }
         Ok(Some(Response::data_response(Some(data))))
+    }
+}
+
+/// The pure halves of the namespace binding (T574). The store-backed halves
+/// (assignment lookup, namespace resolution) are exercised end to end in
+/// `src/engine_tests/ferrogate.rs`, which stands up a whole vault.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine() -> String {
+        "ab".repeat(32)
+    }
+
+    fn binding(ns: &str, child_visible: bool) -> SessionBinding {
+        SessionBinding { ns_path: ns.to_string(), ns_uuid: format!("uuid-{ns}"), child_visible }
+    }
+
+    #[test]
+    fn machine_only_metadata_names_the_machine_and_its_binding() {
+        let meta = session_metadata("spiffe://t/host/a", &machine(), None, &binding("dti/esi", true));
+        assert_eq!(meta.get("mount_path").map(String::as_str), Some(FERROGATE_MOUNT));
+        assert_eq!(meta.get(MACHINE_ID_META), Some(&machine()));
+        assert!(!meta.contains_key("username"), "a machine-only session names no user");
+        let (ns, child_visible) = crate::kernel_api::namespace::binding_from_metadata(&meta);
+        assert_eq!((ns.as_str(), child_visible), ("dti/esi", true));
+        assert_eq!(meta.get(crate::kernel_api::namespace::NS_ID_META).map(String::as_str), Some("uuid-dti/esi"));
+    }
+
+    #[test]
+    fn combined_metadata_names_the_user_and_never_the_machine() {
+        // Without `machine_id` the kernel never widens the combined session by
+        // the machine's assignment.
+        let meta =
+            session_metadata("spiffe://t/host/a", &machine(), Some(("ent-1", "felipe")), &binding("dti/esi", false));
+        assert_eq!(meta.get("username").map(String::as_str), Some("felipe"));
+        assert_eq!(meta.get("entity_id").map(String::as_str), Some("ent-1"));
+        assert!(!meta.contains_key(MACHINE_ID_META), "a combined session must not name the machine");
+        assert_eq!(crate::kernel_api::namespace::binding_from_metadata(&meta).0, "dti/esi");
+    }
+
+    #[test]
+    fn a_combined_login_cannot_move_the_user_session() {
+        assert!(check_combined_namespace("dti/esi", None).is_ok());
+        assert!(check_combined_namespace("dti/esi", Some("dti/esi")).is_ok());
+        assert!(check_combined_namespace("", None).is_ok());
+        for (user_ns, requested) in [("dti/esi", "dti"), ("dti/esi", ""), ("", "dti/esi"), ("dti", "dti/esi")] {
+            match check_combined_namespace(user_ns, Some(requested)) {
+                Err(RvError::ErrResponseStatus(403, msg)) => assert!(msg.starts_with("namespace_mismatch"), "{msg}"),
+                other => panic!("{user_ns:?} -> {requested:?} must be refused with 403, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_combined_session_is_never_more_child_visible_than_the_user() {
+        assert!(combined_child_visible(true, true));
+        assert!(!combined_child_visible(false, true), "the namespace default must not widen the user's session");
+        assert!(!combined_child_visible(true, false), "a namespace that stopped minting child-visible tokens narrows");
+        assert!(!combined_child_visible(false, false));
+    }
+
+    #[test]
+    fn preview_refusals_are_client_errors_only() {
+        let not_assigned = crate::bv_error_response_status!(403, "namespace_not_assigned: x");
+        assert_eq!(preview_refusal(not_assigned).unwrap(), "namespace_not_assigned: x");
+        let gone = crate::bv_error_response_status!(404, "no such namespace: \"t\"");
+        assert!(preview_refusal(gone).is_ok());
+        assert!(preview_refusal(RvError::ErrPermissionDenied).is_ok());
+        // An unreadable store is an error, never a refusal.
+        assert!(preview_refusal(crate::bv_error_response_status!(500, "storage down")).is_err());
+        assert!(preview_refusal(crate::bv_error_string!("barrier sealed")).is_err());
+    }
+
+    #[test]
+    fn requested_namespace_reads_the_header_trimmed() {
+        assert_eq!(requested_namespace(&Request::default()), None);
+        let req = namespace_request(Some(" dti/esi "));
+        assert_eq!(requested_namespace(&req).as_deref(), Some("dti/esi"));
+        let blank = namespace_request(Some("  "));
+        assert_eq!(requested_namespace(&blank), None, "a blank header names no namespace");
     }
 }

@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### FerroGate machines: namespace assignment
+
+- **Restrict a FerroGate machine to namespaces from Machines (FerroGate) → Approve / Edit, and get machine and machine+user sessions bound to a namespace instead of root** (T574, S25, S27, S124)
+  -- A user signed in to a tenant namespace (e.g. `dti/esi`) now keeps that namespace when the session is bound to a FerroGate machine, so the tenant's policies (`esi-admin`) resolve there instead of at root; the machine must be allowed in that namespace, and a login naming a different namespace is refused (403 `namespace_mismatch`). A machine logging in alone lands in its first allowed namespace (or the one it names) and is refused outside its list (403 `namespace_not_assigned`); a machine with no list behaves as before and stays at root. The list is the same `sys/identity/ns-assignment` record as for users and AppIDs, keyed `ferrogate/<machine id>`; an assignment widens a machine-only session at request time, never a combined one. A refused combined login no longer revokes the user's token. The Permission Validator and the login preview report the same namespaces and refusals.
+
 #### Permission Validator
 
 - **See what a user can do on every mount of every namespace, alone, on a FerroGate machine, and on the machine by itself, from Admin → Permission Validator** (T573, S124)

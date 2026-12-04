@@ -253,6 +253,11 @@ as its own crate so it stays cleanly separable) that depends only on FerroGate's
   when `--spiffe-id` is omitted); `self_enroll_denied` metric reason. Covered by four lib tests
   (`test_ferrogate_self_enroll_*`: lifecycle→approve→attested-login, disabled-by-default, allow/block lists,
   rate limit).
+- **Phase 10 shipped — per-machine namespace assignment (T574).** FerroGate tokens were never
+  namespace-stamped, so a user bound to `dti/esi` lost access on a machine: the combined session was root-bound
+  and `esi-*` policy names resolved at root. Machines are now assignment principals keyed
+  `(ferrogate/, <machine id>)`; a machine-only session lands in the machine's namespace, a combined session in
+  the user's, and the machine's assignment must permit it (fail closed). Details in the Phases table.
 - **Fix — GUI DPoP audience derives from the server.** Both the connect-flow machine gate (`ConnectPage.tsx`
   `runMachineGate`) **and** the combined machine+user user-login step (`LoginPage.tsx` `finalizeLogin`)
   previously signed the DPoP proof with `profile.address` (the vault server URL), assuming
@@ -596,6 +601,7 @@ operator on attested host                     server
 | 6 ✅ | **Admin GUI page** | **Done.** `Machines (FerroGate)` admin page (route `/ferrogate`, sidebar nav) with Pending / Approved / History / Config tabs; approve/reject/revoke modals; enable-mount empty state; `AUTH_TYPES` entry. Seven Tauri commands (`ferrogate_read_config`/`write_config`/`list_machines`/`approve`/`reject`/`revoke`/`delete_machine`) + api.ts wrappers + types. Two vitest tests. |
 | 7 ✅ | **Direct-SVID mode + hardening + docs** | **Done.** Opt-in `accept_svid` via `verify_unrevoked` (CRL-enforced, fail-closed); per-source-IP `login` rate limit; Prometheus counters (`bvault_ferrogate_login_total` / `_login_denied_total{reason}` / `_pending_total` / `_approved_total`); operator + threat-model guide at `docs/ferrogate-machine-auth.md`. Test covers the `accept_svid` gate + CRL-enforced SVID approve→mint. |
 | 9 ✅ | **Unauthenticated machine self-enrolment** | **Done.** `POST auth/ferrogate/enroll` (unauth) records a `pending`, `self_enrolled` machine on a self-asserted SPIFFE ID for admin approval — never mints a token; existing records are returned unchanged. Gated by `self_enroll_enabled` + allow/block lists (source IP/CIDR or claimed id, block-list wins) + per-source-IP `self_enroll_rate_limit_per_min`. GUI Config toggle/list editors + queue badge; `bvault ferrogate enroll` CLI; `self_enroll_denied` metric reason. Four lib tests. |
+| 10 ✅ | **Per-machine namespace assignment (T574)** | **Done.** A machine is a namespace-assignment principal `(ferrogate/, <machine id>)`. Machine-only login: header, else first assigned namespace, else root; enforced, stamped, `machine_id` on the token so the assignment widens it at request time. Combined login: bound to the user session's namespace (header must agree; `child_visible` = user's AND the namespace default), the machine must be assigned there, never widened; the user token is revoked only once the login is decided. No record ⇒ machine-only logins stay root-bound. GUI "Allowed namespaces" in the approve/edit modal; login preview and `sys/permission-report` use the same binding functions. Tests: `bv-auth-ferrogate` unit tests, `bv-kernel` `token_binding::tests` + `permission_report::tests`, facade `engine_tests::ferrogate` + `kernel_token_binding`. See [namespaces-multitenancy.md](namespaces-multitenancy.md). |
 
 ## Open questions
 

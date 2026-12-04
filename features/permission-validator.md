@@ -50,8 +50,14 @@ refused can be traced to the user, to the machine, or to the intersection.
   It returns the machine's status, `require_user_token`, and the policies and
   metadata of both sessions, computed by `combined_login_policies`
   (= `user_effective_policies` + `intersect_policies`) and `session_metadata`,
-  the same functions `login` now uses. FerroGate tokens are not
-  namespace-stamped, so both are root-bound.
+  the same functions `login` now uses. Since T574 both sessions are
+  namespace-stamped by `machine_session_binding` / `combined_session_binding`,
+  also shared with `login`: the machine session lands where a login naming no
+  namespace would (the machine's first assigned namespace, else root), the
+  combined session in the user's login namespace with a `child_visible` no
+  wider than the user's. A namespace the machine's assignment excludes makes
+  that session `refused`. The machine session carries `machine_id`, so its
+  assignment widens it (`via: assignment`); the combined one does not.
 - **Reachability.** Per namespace, `token_operable` / `token_operable_checked`
   decide whether the session may operate there (`via`: `binding`,
   `child_visible`, `assignment`, `root_policy`, `not_operable`). A store error
@@ -73,7 +79,8 @@ refused can be traced to the user, to the machine, or to the intersection.
   qualifier. `granted_below` is a summary of those rules, not a verdict.
 - **Refusals.** A session no login would mint (disabled user, machine not
   approved, `require_user_token` for the machine-only login, a policy set holding
-  `root`) is reported with `refused` and reaches nothing.
+  `root`, a namespace the machine's assignment excludes) is reported with
+  `refused` and reaches nothing.
 
 ### Security
 
@@ -107,7 +114,8 @@ response shapes.
 
 - Rust tests: `bv-kernel` `modules::system::permission_report::tests` (user,
   group policies, deny precedence, user+machine intersection, pending and
-  unknown machine, FerroGate disabled, namespace policy and binding, unknown
+  unknown machine, FerroGate disabled, namespace policy and binding, machine
+  namespace assignment and the combined session's binding (T574), unknown
   user, sudo and read gates) and `policy::acl::rules_under_mount_tests`;
   `bv-auth-userpass` `login_token_policies_tests`.
 - GUI test: `gui/src/routes/PermissionValidatorPage.test.tsx`.
@@ -127,4 +135,6 @@ response shapes.
   would see it resolve.
 - The machine picker uses the GUI's existing FerroGate machine list, which reads
   `auth/ferrogate/` only.
+- The machine-only session is modelled as a login naming no namespace; a
+  machine login that names one explicitly is not modelled.
 - Not exercised against a live server or a real FerroGate deployment.

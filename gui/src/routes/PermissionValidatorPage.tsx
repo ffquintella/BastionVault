@@ -448,6 +448,13 @@ export function PermissionValidatorPage() {
                 options={machineOptions}
               />
             )}
+            {options?.machine_auth_available && machineId && (
+              <p className="col-span-2 text-xs text-[var(--color-text-muted)]">
+                The machine alone lands where its namespace assignment sends a login (root without one); the
+                combined session stays in the user&apos;s login namespace, and is refused when the machine is not
+                assigned there.
+              </p>
+            )}
             <div className="col-span-2 flex justify-end">
               <Button type="submit" loading={loading} disabled={!userMount || !username.trim()}>
                 Validate

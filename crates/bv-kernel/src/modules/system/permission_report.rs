@@ -332,7 +332,7 @@ impl SystemBackend {
                     &machine_id,
                     &username,
                     &user_policies,
-                    &login_ns,
+                    (&login_ns, child_visible),
                     &entity_id,
                 )
                 .await?;
@@ -365,7 +365,11 @@ impl SystemBackend {
                     .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
                     .unwrap_or_default();
                 let (policies, root_refusal) = issued_policies(strings(session.get("policies")), false);
+                // The binding FerroGate's login would stamp (T574): a machine
+                // session lands where its namespace assignment sends an
+                // unscoped login, a combined one in the user's namespace.
                 let (binding_ns, child_visible) = token_binding::binding_from_metadata(&metadata);
+                let namespace_refusal = session.get("refused").and_then(Value::as_str).map(str::to_string);
                 let auth = Auth {
                     display_name: spiffe_id.clone(),
                     policies: policies.clone(),
@@ -373,7 +377,7 @@ impl SystemBackend {
                     metadata,
                     ..Default::default()
                 };
-                let refused = not_approved.clone().or(extra_refusal).or(root_refusal);
+                let refused = not_approved.clone().or(extra_refusal).or(namespace_refusal).or(root_refusal);
                 profiles.push(Profile { name, auth, binding_ns, child_visible, refused });
             }
         }
@@ -595,6 +599,8 @@ impl SystemBackend {
 
     /// FerroGate's own answer to "what would this machine's logins carry",
     /// read as the caller so its gate (sudo on the machine routes) applies.
+    /// `user_binding` is the user session's `(namespace, child_visible)`, which
+    /// the combined session inherits.
     #[allow(clippy::too_many_arguments)]
     async fn machine_login_preview(
         &self,
@@ -603,14 +609,16 @@ impl SystemBackend {
         machine_id: &str,
         username: &str,
         user_policies: &[String],
-        user_namespace: &str,
+        user_binding: (&str, bool),
         user_entity_id: &Option<String>,
     ) -> Result<Map<String, Value>, RvError> {
         let path = format!("auth/{mount}v2/machines/{machine_id}/login-preview");
+        let (user_namespace, user_child_visible) = user_binding;
         let mut body = Map::new();
         body.insert("username".into(), Value::String(username.to_string()));
         body.insert("user_policies".into(), string_array(user_policies));
         body.insert("user_namespace".into(), Value::String(user_namespace.to_string()));
+        body.insert("user_child_visible".into(), Value::Bool(user_child_visible));
         body.insert("user_entity_id".into(), Value::String(user_entity_id.clone().unwrap_or_default()));
         let mut sub = Request::new(path.clone());
         sub.operation = Operation::Write;
@@ -955,6 +963,61 @@ mod tests {
         let r = report(&core, &root, json!({ "username": "erin", "login_namespace": "" })).await.unwrap();
         assert!(names(&namespace(&r, "")["profiles"]["user"]["missing_policies"]).contains(&"t-read".to_string()));
         assert_eq!(namespace(&r, "tenant")["profiles"]["user"]["operable"], false);
+    }
+
+    /// T574: the machine session lands where the machine's namespace
+    /// assignment sends an unscoped login, the combined one in the user's
+    /// namespace, and the combined one is never widened by the machine's
+    /// assignment.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn machine_namespace_assignment_binds_the_machine_and_the_combined_session() {
+        let (_bv, core, root) = vault("permission_report_machine_ns").await;
+        ok(&core, &root, Operation::Write, "sys/auth/ferrogate", None, json!({ "type": "ferrogate" })).await;
+        ok(&core, &root, Operation::Write, "sys/namespaces/tenant", None, json!({})).await;
+        policy(&core, &root, Some("tenant"), "t-read", r#"path "tenant/secret/*" { capabilities = ["read"] }"#).await;
+        user(&core, &root, "gina", "t-read,p-user").await;
+        let id = register_machine(&core, &root, "ns", Some("t-read,p-machine")).await;
+        let assignment = format!("sys/identity/ns-assignment/ferrogate/{id}");
+        let profile = |r: &Value, i: usize| r["profiles"][i].clone();
+
+        // No assignment: the machine alone stays at root, as before; the
+        // combined session follows the user into `tenant`, where `t-read` is.
+        let body = json!({ "username": "gina", "login_namespace": "tenant", "machine_id": id });
+        let r = report(&core, &root, body.clone()).await.unwrap();
+        assert_eq!(profile(&r, 1)["binding_namespace"], "");
+        assert_eq!(profile(&r, 2)["binding_namespace"], "tenant");
+        let combined = names(&profile(&r, 2)["policies"]);
+        assert!(combined.contains(&"t-read".to_string()), "{combined:?}");
+        assert!(!combined.iter().any(|p| p == "p-user" || p == "p-machine"), "{combined:?}");
+        let tenant = namespace(&r, "tenant");
+        assert_eq!(tenant["profiles"]["effective"]["via"], "binding");
+        assert!(caps(mount(&r, "tenant", "secret/"), "effective").contains(&"read".to_string()));
+        assert_eq!(tenant["profiles"]["machine"]["operable"], false);
+
+        // Assigned to `tenant` only: the unscoped machine login lands there.
+        ok(&core, &root, Operation::Write, &assignment, None, json!({ "namespaces": ["tenant"] })).await;
+        let r = report(&core, &root, body.clone()).await.unwrap();
+        assert_eq!(profile(&r, 1)["binding_namespace"], "tenant");
+        assert_eq!(namespace(&r, "tenant")["profiles"]["machine"]["via"], "binding");
+        assert_eq!(namespace(&r, "")["profiles"]["machine"]["operable"], false);
+        assert!(profile(&r, 2)["refused"].is_null(), "{r}");
+
+        // A user session at root cannot be combined on a machine not assigned there.
+        let at_root = json!({ "username": "gina", "login_namespace": "", "machine_id": id });
+        let r = report(&core, &root, at_root.clone()).await.unwrap();
+        let refused = profile(&r, 2)["refused"].as_str().unwrap_or_default().to_string();
+        assert!(refused.contains("namespace_not_assigned"), "{refused}");
+        assert_eq!(mount(&r, "", "secret/")["results"]["effective"]["reachable"], false);
+
+        // Assigned to root and `tenant`: the machine stays at root and reaches
+        // `tenant` through its assignment; the combined session at root does
+        // not, because only the machine (not the user) is assigned there.
+        ok(&core, &root, Operation::Write, &assignment, None, json!({ "namespaces": ["", "tenant"] })).await;
+        let r = report(&core, &root, at_root).await.unwrap();
+        assert_eq!(profile(&r, 1)["binding_namespace"], "");
+        let tenant = namespace(&r, "tenant");
+        assert_eq!(tenant["profiles"]["machine"]["via"], "assignment");
+        assert_eq!(tenant["profiles"]["effective"]["operable"], false, "{tenant}");
     }
 
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]

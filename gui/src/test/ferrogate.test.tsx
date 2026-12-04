@@ -78,7 +78,10 @@ describe("FerroGatePage", () => {
             bootstrap_root_auto_approve: true,
             bootstrap_policies: ["default"],
           });
+        // The picker reads per namespace (T572); `list_policies` kept for
+        // any caller still on the root-only command.
         case "list_policies":
+        case "list_policies_in":
           return Promise.resolve({ policies: ["administrator", "reader", "default", "root"] });
         // Catch-all for Layout / nav commands so nothing rejects.
         default:
@@ -272,6 +275,62 @@ describe("FerroGatePage", () => {
         expect.objectContaining({ id: PENDING.id, policies: "reader" }),
       );
     });
+  });
+
+  it("assigns the machine's namespaces before approving it", async () => {
+    const user = userEvent.setup();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === "list_namespaces") return Promise.resolve({ namespaces: ["dti", "dti/esi"] });
+      if (cmd === "get_ns_assignment") return Promise.resolve({ namespaces: [] });
+      return base(cmd, args);
+    });
+    const { FerroGatePage } = await import("../routes/FerroGatePage");
+    renderWithProviders(<FerroGatePage />);
+
+    await waitFor(() => screen.getByText("spiffe://ferrogate.test/host/abc"));
+    await user.click(screen.getByRole("button", { name: /^approve$/i }));
+    expect(mockInvoke).toHaveBeenCalledWith("get_ns_assignment", { mount: "ferrogate/", name: PENDING.id });
+
+    const esi = await screen.findByRole("button", { name: "dti/esi" });
+    await waitFor(() => expect(esi).toBeEnabled());
+    await user.click(esi);
+    expect(screen.getByText(/A login that names no namespace lands in dti\/esi/)).toBeInTheDocument();
+
+    const approves = screen.getAllByRole("button", { name: /^approve$/i });
+    await user.click(approves[approves.length - 1]);
+
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("ferrogate_approve", expect.anything()));
+    const cmds = mockInvoke.mock.calls.map((c) => c[0]);
+    expect(mockInvoke).toHaveBeenCalledWith("set_ns_assignment", {
+      mount: "ferrogate/",
+      name: PENDING.id,
+      namespaces: ["dti/esi"],
+    });
+    expect(cmds.indexOf("set_ns_assignment")).toBeLessThan(cmds.indexOf("ferrogate_approve"));
+  });
+
+  it("leaves the namespace assignment untouched when it cannot be read", async () => {
+    const user = userEvent.setup();
+    const base = mockInvoke.getMockImplementation()!;
+    mockInvoke.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === "list_namespaces") return Promise.resolve({ namespaces: ["dti"] });
+      if (cmd === "get_ns_assignment") return Promise.reject(new Error("permission denied"));
+      return base(cmd, args);
+    });
+    const { FerroGatePage } = await import("../routes/FerroGatePage");
+    renderWithProviders(<FerroGatePage />);
+
+    await waitFor(() => screen.getByText("spiffe://ferrogate.test/host/abc"));
+    await user.click(screen.getByRole("button", { name: /^approve$/i }));
+    expect(await screen.findByText(/could not be read; it is left unchanged/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "dti" })).toBeDisabled();
+
+    const approves = screen.getAllByRole("button", { name: /^approve$/i });
+    await user.click(approves[approves.length - 1]);
+
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("ferrogate_approve", expect.anything()));
+    expect(mockInvoke.mock.calls.some((c) => c[0] === "set_ns_assignment")).toBe(false);
   });
 
   it("saves the same-host CMIS flag from the Config tab", async () => {

@@ -234,7 +234,8 @@ async fn test_assignment_widening_covers_every_principal_mount() {
         ("oidc/", "username", "felipe@fgv.br"),
         ("saml/", "username", "felipe@fgv.br"),
         ("approle/", "role_name", "ci-deploy"),
-        ("ferrogate/", "username", "machine-1"),
+        // A machine-only FerroGate session is keyed by its machine (T574).
+        ("ferrogate/", "machine_id", "machine-1"),
     ] {
         let auth = bound(mount, name_key, name);
 
@@ -270,6 +271,62 @@ async fn test_assignment_widening_covers_every_principal_mount() {
         !token_operable_resolved(&core, &unstamped, "dti/esi").await,
         "a token without mount_path cannot be matched to an assignment"
     );
+}
+
+/// T574 regression: under `ferrogate/` assignments are keyed by machine id,
+/// so a combined machine+user session (which carries the user's `username`)
+/// is never widened — not by a record keyed by the user's name there, and not
+/// by the machine's own record, even when the user's name *is* the machine's
+/// id. A machine-only session never reaches a user's record either.
+#[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+async fn test_ferrogate_assignment_principal_isolation() {
+    use crate::logical::Auth;
+    use crate::modules::namespace::ns_assignment::NsAssignmentStore;
+    use crate::modules::namespace::store::NamespaceQuotas;
+    use crate::modules::namespace::{NamespaceModule, NAMESPACE_MODULE_NAME};
+    use crate::test_utils::new_unseal_test_bastion_vault;
+
+    const MACHINE: &str = "4f2a0c1e9b7d3a5f6e8c0b2d4a6f8e1c3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a";
+
+    let (_bvault, core, _root) = new_unseal_test_bastion_vault("test_ferrogate_assignment_isolation").await;
+    let ns_store =
+        core.module_manager().get_module::<NamespaceModule>(NAMESPACE_MODULE_NAME).and_then(|m| m.store()).unwrap();
+    ns_store.create("dti", NamespaceQuotas::default(), false).await.unwrap();
+    ns_store.create("dti/esi", NamespaceQuotas::default(), false).await.unwrap();
+    let store = NsAssignmentStore::new(&core).unwrap();
+
+    let session = |pairs: &[(&str, &str)]| {
+        let mut auth = Auth { policies: vec!["administrator".into()], ..Default::default() };
+        stamp_binding(&mut auth.metadata, "", "", false);
+        auth.metadata.insert(MOUNT_PATH_META.into(), "ferrogate/".into());
+        for (k, v) in pairs {
+            auth.metadata.insert(k.to_string(), v.to_string());
+        }
+        auth
+    };
+    let machine_only = session(&[("spiffe_id", "spiffe://t/host/a"), ("machine_id", MACHINE)]);
+    let combined = session(&[("spiffe_id", "spiffe://t/host/a"), ("username", "felipe")]);
+    let combined_as_machine = session(&[("spiffe_id", "spiffe://t/host/a"), ("username", MACHINE)]);
+
+    // A legacy record keyed by a user's name under `ferrogate/` widens nothing.
+    store.set(&ns_store, "ferrogate/", "felipe", vec!["dti/esi".into()]).await.unwrap().unwrap();
+    assert!(!token_operable_resolved(&core, &combined, "dti/esi").await, "user name under ferrogate/ must not widen");
+
+    // The machine's record widens the machine-only session...
+    store.set(&ns_store, "ferrogate/", MACHINE, vec!["dti/esi".into()]).await.unwrap().unwrap();
+    assert!(token_operable_resolved(&core, &machine_only, "dti/esi").await);
+    // ...and neither combined session, whatever the user is called.
+    assert!(!token_operable_resolved(&core, &combined, "dti/esi").await, "combined session must not be widened");
+    assert!(
+        !token_operable_resolved(&core, &combined_as_machine, "dti/esi").await,
+        "a user named like the machine must not inherit its assignment"
+    );
+
+    // A user's own record is keyed under the user's mount; the machine-only
+    // session never reaches it.
+    store.delete("ferrogate/", MACHINE).await.unwrap();
+    store.set(&ns_store, "userpass/", MACHINE, vec!["dti".into()]).await.unwrap().unwrap();
+    assert!(!token_operable_resolved(&core, &machine_only, "dti").await, "a machine must not inherit a user's record");
 }
 
 #[test]

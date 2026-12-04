@@ -73,16 +73,44 @@ pub fn token_operable(auth: &crate::logical::Auth, request_ns_path: &str) -> boo
 /// login handed to [`super::ns_assignment::enforce_login_assignment`].
 pub const MOUNT_PATH_META: &str = "mount_path";
 
+/// The mount FerroGate stamps under [`MOUNT_PATH_META`] on every session it
+/// mints. Its namespace assignments are keyed by *machine*, not by user.
+pub const FERROGATE_MOUNT: &str = "ferrogate/";
+
+/// Token metadata key naming the machine of a machine-only FerroGate session
+/// (the 64-hex id of its SPIFFE id). Reserved in
+/// `bv_logical::RESERVED_TOKEN_META_KEYS`, so it cannot be forged through
+/// `auth/token/create` or an IdP claim mapping. AppRole stamps the same key on
+/// machine-bound logins, so it is read only under [`FERROGATE_MOUNT`].
+pub const MACHINE_ID_META: &str = "machine_id";
+
 /// Recover the `(mount, principal_name)` an assignment record is keyed by from a
 /// token's metadata. `userpass`/FIDO2 stamp the principal under `username`;
 /// `approle` stamps it under `role_name`; both stamp the mount under
 /// [`MOUNT_PATH_META`]. `None` when the token lacks these keys (a legacy or
 /// non-principal token), in which case the caller keeps the strict binding
-/// verdict rather than widening access.
-fn assignment_principal(meta: &HashMap<String, String>) -> Option<(String, String)> {
+/// verdict rather than widening access. Public so the GUI host's
+/// `session_principal` gives the same answer.
+pub fn assignment_principal(meta: &HashMap<String, String>) -> Option<(String, String)> {
     let mount = meta.get(MOUNT_PATH_META)?.clone();
+    if mount == FERROGATE_MOUNT {
+        return ferrogate_assignment_principal(meta).map(|machine| (mount, machine));
+    }
     let name = meta.get("username").or_else(|| meta.get("role_name"))?.clone();
     Some((mount, name))
+}
+
+/// A FerroGate session's principal: its machine, named only by a machine-only
+/// session. A combined machine+user session carries the user's `username` and
+/// is never widened: its login bound it inside both principals' reach, and
+/// widening by either one alone could take it where the other may not go.
+/// `username` is never read here, so a user named like a machine id cannot
+/// match that machine's record.
+fn ferrogate_assignment_principal(meta: &HashMap<String, String>) -> Option<String> {
+    if meta.contains_key("username") {
+        return None;
+    }
+    meta.get(MACHINE_ID_META).filter(|id| !id.is_empty()).cloned()
 }
 
 /// Request-time operability verdict that also honors the principal's
@@ -352,4 +380,71 @@ pub async fn login_child_visible(core: &crate::core::Core, ns_path: &str) -> boo
         return false;
     };
     store.get_by_path(ns_path).await.ok().flatten().map(|ns| ns.child_visible_default).unwrap_or(false)
+}
+
+/// Which principal a token's namespace assignment is looked up under. The
+/// store-backed widening is exercised in `src/engine_tests/kernel_token_binding.rs`
+/// (it needs a whole vault); these pin the key itself.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MACHINE: &str = "4f2a0c1e9b7d3a5f6e8c0b2d4a6f8e1c3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a";
+
+    fn meta(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn principal(mount: &str, name: &str) -> Option<(String, String)> {
+        Some((mount.to_string(), name.to_string()))
+    }
+
+    #[test]
+    fn user_and_approle_principals_are_unchanged() {
+        let user = meta(&[(MOUNT_PATH_META, "userpass/"), ("username", "felipe")]);
+        assert_eq!(assignment_principal(&user), principal("userpass/", "felipe"));
+        let role = meta(&[(MOUNT_PATH_META, "approle/"), ("role_name", "ci-deploy")]);
+        assert_eq!(assignment_principal(&role), principal("approle/", "ci-deploy"));
+        // A machine-bound AppRole login also stamps `machine_id`; the role stays
+        // the principal there.
+        let bound_role = meta(&[(MOUNT_PATH_META, "approle/"), ("role_name", "ci-deploy"), (MACHINE_ID_META, MACHINE)]);
+        assert_eq!(assignment_principal(&bound_role), principal("approle/", "ci-deploy"));
+    }
+
+    #[test]
+    fn a_machine_only_ferrogate_session_is_keyed_by_its_machine() {
+        let machine =
+            meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), ("spiffe_id", "spiffe://t/host/a"), (MACHINE_ID_META, MACHINE)]);
+        assert_eq!(assignment_principal(&machine), principal(FERROGATE_MOUNT, MACHINE));
+    }
+
+    #[test]
+    fn a_combined_ferrogate_session_has_no_assignment_principal() {
+        // The combined session carries the user's name and no machine id.
+        let combined = meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), ("username", "felipe")]);
+        assert_eq!(assignment_principal(&combined), None);
+        // Even with both keys, the user's presence wins: never widened.
+        let both = meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), ("username", "felipe"), (MACHINE_ID_META, MACHINE)]);
+        assert_eq!(assignment_principal(&both), None);
+    }
+
+    #[test]
+    fn a_user_named_like_a_machine_never_reaches_the_machine_record() {
+        // A userpass user whose name equals a machine id is keyed under
+        // `userpass/`, not the machine's `ferrogate/` record.
+        let user = meta(&[(MOUNT_PATH_META, "userpass/"), ("username", MACHINE)]);
+        assert_eq!(assignment_principal(&user), principal("userpass/", MACHINE));
+        // The same user in a combined FerroGate session is not keyed at all.
+        let combined = meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), ("username", MACHINE)]);
+        assert_eq!(assignment_principal(&combined), None);
+    }
+
+    #[test]
+    fn a_ferrogate_session_without_a_machine_id_is_not_keyed() {
+        // Sessions minted before machine ids were stamped (and malformed ones)
+        // keep the strict binding verdict.
+        assert_eq!(assignment_principal(&meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT)])), None);
+        let empty = meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), (MACHINE_ID_META, "")]);
+        assert_eq!(assignment_principal(&empty), None);
+    }
 }

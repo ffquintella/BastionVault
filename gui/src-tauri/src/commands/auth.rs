@@ -229,13 +229,13 @@ pub async fn logout(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdRes
 /// principal by — the same pair a namespace assignment is keyed on.
 ///
 /// Read straight off `auth/token/lookup-self`, which every valid token may
-/// call. `userpass`/FIDO2 stamp the principal under `username`, `approle`
-/// under `role_name`; both stamp the mount under `mount_path`. A token that
-/// carries neither (a raw root token, a legacy token, or an auth backend that
-/// does not stamp them) reports `known: false` — the caller must then explain
-/// the situation rather than offer a fix that cannot be applied, because
-/// `token_operable_resolved` cannot match an assignment to such a token
-/// either.
+/// call, and keyed by the server's own `token_binding::assignment_principal`
+/// (`username` / `role_name`; a machine-only FerroGate session by its machine
+/// id). A token it cannot key (a raw root token, a legacy token, a combined
+/// FerroGate session, which is never widened) reports `known: false` — the
+/// caller must then explain the situation rather than offer a fix that cannot
+/// be applied, because `token_operable_resolved` cannot match an assignment
+/// to such a token either.
 #[derive(Serialize)]
 pub struct SessionPrincipal {
     /// Auth mount with its trailing slash (`"userpass/"`, `"approle/"`, …).
@@ -257,16 +257,10 @@ pub async fn session_principal(state: State<'_, AppState>) -> CmdResult<SessionP
             _ => None,
         })
         .unwrap_or_default();
-    let str_at = |k: &str| -> String { meta.get(k).and_then(|v| v.as_str()).unwrap_or("").trim().to_string() };
-    let mount = str_at("mount_path");
-    let name = {
-        let username = str_at("username");
-        if username.is_empty() {
-            str_at("role_name")
-        } else {
-            username
-        }
-    };
+    let meta: std::collections::HashMap<String, String> =
+        meta.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.trim().to_string()))).collect();
+    let (mount, name) =
+        bastion_vault::modules::namespace::token_binding::assignment_principal(&meta).unwrap_or_default();
     let known = !mount.is_empty() && !name.is_empty();
     Ok(SessionPrincipal { mount, name, known })
 }

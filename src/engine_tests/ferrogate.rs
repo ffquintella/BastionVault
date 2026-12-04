@@ -13,9 +13,15 @@ mod test {
     use ferro_crypto::composite::{CompositePublicKey, CompositeSecretKey};
     use serde_json::json;
 
+    use std::collections::HashMap;
+
     use crate::{
+        errors::RvError,
         logical::{Operation, Request, Response},
         modules::credential::ferrogate::{machine_id, status},
+        modules::namespace::{
+            ns_assignment::NsAssignmentStore, store::NamespaceQuotas, NamespaceModule, NAMESPACE_MODULE_NAME,
+        },
         test_utils::{new_unseal_test_bastion_vault, test_mount_auth_api, test_read_api, test_write_api},
     };
 
@@ -748,5 +754,173 @@ mod test {
         // A different source IP has its own budget.
         let r = do_enroll(&core, "spiffe://ferrogate.test/host/r4", "192.0.2.8").await;
         assert_eq!(r.data.unwrap()["status"], status::PENDING);
+    }
+
+    // ── namespaces (T574) ──────────────────────────────────────────────────
+
+    /// Configure the mount for a fresh composite key and approve machine `iss`
+    /// with `policies`; returns its child token, DPoP proof and machine id.
+    #[maybe_async::maybe_async]
+    async fn approved_machine(
+        core: &dyn VaultCtx,
+        root_token: &str,
+        iss: &str,
+        seed: u8,
+        policies: &str,
+    ) -> (String, String, String) {
+        let (sk, pk) = CompositeSecretKey::generate().unwrap();
+        let kid = format!("host-ns-{seed}");
+        let aud = "https://vault.example.com";
+        let now = now_secs();
+        let (proof, jkt) = mint_dpop(&SigningKey::from_bytes(&[seed; 32]), "POST", aud, now);
+        let jws = mint_child(&sk, &kid, iss, aud, &jkt, now, now + 3600);
+        let cfg = json!({
+            "trust_domain": "ferrogate.test",
+            "expected_audience": aud,
+            "jwks_source": "static_jwks",
+            "static_jwks": jwks_json(&kid, &pk),
+        })
+        .as_object()
+        .cloned();
+        test_write_api(core, root_token, "auth/ferrogate/config", true, cfg).await.unwrap();
+        let reg = json!({ "spiffe_id": iss }).as_object().cloned();
+        test_write_api(core, root_token, "auth/ferrogate/register", true, reg).await.unwrap();
+        let id = machine_id(iss);
+        let appr = json!({ "policies": policies, "ttl_seconds": 600 }).as_object().cloned();
+        test_write_api(core, root_token, &format!("auth/ferrogate/machines/{id}/approve"), true, appr).await.unwrap();
+        (jws, proof, id)
+    }
+
+    /// A FerroGate login naming namespace `ns` (none when `None`), optionally
+    /// binding `user_token`. The handler's error is returned, not unwrapped.
+    #[maybe_async::maybe_async]
+    async fn login_in(
+        core: &dyn VaultCtx,
+        jws: &str,
+        proof: &str,
+        ns: Option<&str>,
+        user_token: Option<&str>,
+    ) -> Result<Option<Response>, RvError> {
+        let mut req = Request::new("auth/ferrogate/login");
+        req.operation = Operation::Write;
+        let mut body = json!({ "token": jws, "dpop": proof }).as_object().cloned().unwrap();
+        if let Some(ut) = user_token {
+            body.insert("user_token".to_string(), json!(ut));
+        }
+        req.body = Some(body);
+        if let Some(ns) = ns {
+            req.headers = Some(HashMap::from([("x-bastionvault-namespace".to_string(), ns.to_string())]));
+        }
+        core.handle_request(&mut req).await
+    }
+
+    fn bound_ns(auth: &crate::logical::Auth) -> String {
+        auth.metadata.get("namespace_path").cloned().unwrap_or_default()
+    }
+
+    fn refused_with(r: Result<Option<Response>, RvError>, code: &str) {
+        match r {
+            Err(RvError::ErrResponseStatus(403, msg)) => assert!(msg.starts_with(code), "{msg}"),
+            other => panic!("expected a 403 {code}, got {:?}", other.map(|o| o.map(|r| r.data))),
+        }
+    }
+
+    /// Whether `token` still resolves (a refused combined login must not have
+    /// revoked the user's session).
+    #[maybe_async::maybe_async]
+    async fn token_is_live(core: &dyn VaultCtx, token: &str) -> bool {
+        let mut lk = Request::new("auth/token/lookup-self");
+        lk.operation = Operation::Read;
+        lk.client_token = token.to_string();
+        matches!(core.handle_request(&mut lk).await, Ok(Some(_)))
+    }
+
+    /// A machine-only login: no assignment keeps today's root binding; an
+    /// assignment sends the unscoped login to the machine's first namespace,
+    /// refuses a namespace outside it, and is keyed by the machine id.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn test_ferrogate_machine_namespace_assignment() {
+        let (_bvault, core, root_token) = new_unseal_test_bastion_vault("test_ferrogate_machine_ns").await;
+        test_mount_auth_api(&core, &root_token, "ferrogate", "ferrogate").await;
+        let ns_store =
+            core.module_manager().get_module::<NamespaceModule>(NAMESPACE_MODULE_NAME).and_then(|m| m.store()).unwrap();
+        ns_store.create("dti", NamespaceQuotas::default(), false).await.unwrap();
+        ns_store.create("dti/esi", NamespaceQuotas::default(), false).await.unwrap();
+        let assignments = NsAssignmentStore::new(&core).unwrap();
+        let (jws, proof, id) =
+            approved_machine(&core, &root_token, "spiffe://ferrogate.test/host/ns-m", 21, "default").await;
+
+        // No record: root-bound, as before, and the session names its machine.
+        let auth = login_in(&core, &jws, &proof, None, None).await.unwrap().unwrap().auth.unwrap();
+        assert_eq!(bound_ns(&auth), "");
+        assert_eq!(auth.metadata.get("machine_id"), Some(&id));
+        assert_eq!(auth.metadata.get("mount_path").map(String::as_str), Some("ferrogate/"));
+
+        // Assigned to dti/esi: an unscoped login lands there.
+        assignments.set(&ns_store, "ferrogate/", &id, vec!["dti/esi".into()]).await.unwrap().unwrap();
+        let auth = login_in(&core, &jws, &proof, None, None).await.unwrap().unwrap().auth.unwrap();
+        assert_eq!(bound_ns(&auth), "dti/esi");
+        assert!(!auth.metadata.get("namespace_id").cloned().unwrap_or_default().is_empty());
+
+        // Explicitly named: inside the assignment binds, outside is refused.
+        let auth = login_in(&core, &jws, &proof, Some("dti/esi"), None).await.unwrap().unwrap().auth.unwrap();
+        assert_eq!(bound_ns(&auth), "dti/esi");
+        refused_with(login_in(&core, &jws, &proof, Some("dti"), None).await, "namespace_not_assigned");
+        refused_with(login_in(&core, &jws, &proof, Some("/"), None).await, "namespace_not_assigned");
+        assert!(login_in(&core, &jws, &proof, Some("nope"), None).await.is_err(), "unknown namespace fails closed");
+
+        // The assignment is the machine's: one keyed by another name is ignored.
+        assignments.delete("ferrogate/", &id).await.unwrap();
+        assignments.set(&ns_store, "ferrogate/", "someone-else", vec!["dti".into()]).await.unwrap().unwrap();
+        let auth = login_in(&core, &jws, &proof, None, None).await.unwrap().unwrap().auth.unwrap();
+        assert_eq!(bound_ns(&auth), "", "no record for this machine: back to root");
+    }
+
+    /// A combined login is bound to the user session's namespace, so tenant
+    /// policies resolve where the user's did; the machine's assignment must
+    /// permit it, the login cannot move the session elsewhere, and a refused
+    /// combined login leaves the user's token alive.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn test_ferrogate_combined_login_follows_the_user_namespace() {
+        let (_bvault, core, root_token) = new_unseal_test_bastion_vault("test_ferrogate_combined_ns").await;
+        test_mount_auth_api(&core, &root_token, "ferrogate", "ferrogate").await;
+        test_mount_auth_api(&core, &root_token, "userpass", "userpass").await;
+        let ns_store =
+            core.module_manager().get_module::<NamespaceModule>(NAMESPACE_MODULE_NAME).and_then(|m| m.store()).unwrap();
+        for ns in ["dti", "dti/esi", "other"] {
+            ns_store.create(ns, NamespaceQuotas::default(), false).await.unwrap();
+        }
+        let assignments = NsAssignmentStore::new(&core).unwrap();
+        // The user is assigned dti/esi, so their unscoped login lands there.
+        assignments.set(&ns_store, "userpass/", "alice", vec!["dti/esi".into()]).await.unwrap().unwrap();
+        let (jws, proof, id) =
+            approved_machine(&core, &root_token, "spiffe://ferrogate.test/host/ns-c", 22, "esi-admin,machineonly")
+                .await;
+
+        // Unassigned machine: the combined session stays in dti/esi with the
+        // intersection, owned by the user and not naming the machine.
+        let user_token = make_user_token(&core, &root_token, "alice", "esi-admin,useronly").await;
+        let auth = login_in(&core, &jws, &proof, None, Some(&user_token)).await.unwrap().unwrap().auth.unwrap();
+        assert_eq!(bound_ns(&auth), "dti/esi", "the combined session must not fall back to root");
+        assert!(auth.policies.contains(&"esi-admin".to_string()), "{:?}", auth.policies);
+        assert_eq!(auth.metadata.get("username").map(String::as_str), Some("alice"));
+        assert!(!auth.metadata.contains_key("machine_id"), "a combined session must not name the machine");
+        assert!(!token_is_live(&core, &user_token).await, "the bound user token is revoked");
+
+        // Machine assigned elsewhere: refused, and the user's session survives.
+        assignments.set(&ns_store, "ferrogate/", &id, vec!["other".into()]).await.unwrap().unwrap();
+        let user_token = make_user_token(&core, &root_token, "alice", "esi-admin,useronly").await;
+        refused_with(login_in(&core, &jws, &proof, None, Some(&user_token)).await, "namespace_not_assigned");
+        assert!(token_is_live(&core, &user_token).await, "a refused combined login must not revoke the user token");
+
+        // Naming another namespace cannot move the session out of the user's.
+        assignments.set(&ns_store, "ferrogate/", &id, vec!["dti".into()]).await.unwrap().unwrap();
+        refused_with(login_in(&core, &jws, &proof, Some("dti"), Some(&user_token)).await, "namespace_mismatch");
+        assert!(token_is_live(&core, &user_token).await);
+
+        // Assigned to an ancestor: dti/esi is covered, the login succeeds.
+        let auth =
+            login_in(&core, &jws, &proof, Some("dti/esi"), Some(&user_token)).await.unwrap().unwrap().auth.unwrap();
+        assert_eq!(bound_ns(&auth), "dti/esi");
     }
 }
