@@ -650,6 +650,23 @@ root `rustfmt.toml`, and must stay that way so diffs show only real changes.
 - GUI code is checked by `cd gui && npx tsc --noEmit`; it has no formatter
   gate here, so match the surrounding style.
 
+### Choosing the product version bump
+
+Pick the bump from what the release contains, before running `make bump`:
+
+- **`make bump minor`** when the change adds a user-visible capability: a new
+  feature, route, GUI page, engine or auth method (anything that gets a
+  `CHANGELOG.md` `### Added` entry). The new feature shipped as a patch once
+  (0.46.60, T573) and had to be redone as 0.47.0.
+- **`make bump patch`** only for fixes, security patches, refactors, docs and
+  dependency updates with no new capability.
+- **`make bump major`** only for a breaking change the user has asked for.
+
+Bump in its own `chore: bump version to X.Y.Z` commit after the feature commit,
+then tag `vX.Y.Z` and push. Never reuse or rewrite a published tag; if the wrong
+bump was pushed, add a corrective bump and tag instead, and ask before deleting
+the wrong tag.
+
 ### Per-crate versioning
 
 **Two version schemes, and conflating them is the mistake.**
