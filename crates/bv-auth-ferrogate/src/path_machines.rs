@@ -142,6 +142,50 @@ pub async fn user_effective_policies(
     }
 }
 
+/// The policies a combined machine+user login carries before the token store
+/// adds `default`: [`intersect_policies`] of the machine's approved set and
+/// the user's [`user_effective_policies`]. One function for the login and the
+/// read-only login preview (T573), so the two cannot drift.
+#[maybe_async::maybe_async]
+pub async fn combined_login_policies(
+    core: &dyn VaultCtx,
+    machine: &[String],
+    user_token_policies: &[String],
+    username: &str,
+    user_ns_path: &str,
+) -> Vec<String> {
+    let user_effective = user_effective_policies(core, user_token_policies, username, user_ns_path).await;
+    intersect_policies(machine, &user_effective)
+}
+
+/// Metadata a FerroGate session token carries, minus the presented token's key
+/// id. `user` is the bound user's `(entity_id, username)`; empty values are
+/// left out. The token is not namespace-stamped, so it is root-bound. Shared
+/// by the login and the login preview (T573).
+fn session_metadata(spiffe_id: &str, user: Option<(&str, &str)>) -> HashMap<String, String> {
+    let mut meta = HashMap::new();
+    meta.insert("spiffe_id".to_string(), spiffe_id.to_string());
+    meta.insert("mount_path".to_string(), "ferrogate/".to_string());
+    if let Some((entity_id, username)) = user {
+        if !entity_id.is_empty() {
+            meta.insert("entity_id".to_string(), entity_id.to_string());
+        }
+        if !username.is_empty() {
+            meta.insert("username".to_string(), username.to_string());
+        }
+    }
+    meta
+}
+
+/// A string-list request field, accepting a JSON array or a comma-separated
+/// string; absent means empty.
+fn string_list_field(req: &Request, key: &str) -> Result<Vec<String>, RvError> {
+    match req.get_data(key) {
+        Ok(v) => v.as_comma_string_slice().ok_or(RvError::ErrRequestFieldInvalid),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
 impl FerroGateBackend {
     pub fn register_path(&self) -> Path {
         let r = self.inner.clone();
@@ -291,6 +335,47 @@ impl FerroGateBackend {
                 {op: Operation::Write, handler: r.revoke_machine}
             ],
             help: r#"Revoke an approved machine."#
+        })
+    }
+
+    /// T573: the policies and session metadata a login of this machine would
+    /// carry, alone and bound to a user session. Read-only; feeds
+    /// `sys/permission-report`. Root/sudo-gated via `root_paths`.
+    pub fn machine_login_preview_path(&self) -> Path {
+        let r = self.inner.clone();
+        new_path!({
+            pattern: r"v2/machines/(?P<id>[0-9a-f]{64})/login-preview$",
+            fields: {
+                "id": {
+                    field_type: FieldType::Str,
+                    required: true,
+                    description: "Machine handle."
+                },
+                "username": {
+                    field_type: FieldType::Str,
+                    required: false,
+                    description: "User whose session is bound to the login; omit for a machine-only login."
+                },
+                "user_policies": {
+                    field_type: FieldType::CommaStringSlice,
+                    required: false,
+                    description: "Policies of that user's session token (as the token store issued them)."
+                },
+                "user_namespace": {
+                    field_type: FieldType::Str,
+                    required: false,
+                    description: "Namespace the user's session is bound to (\"\" = root); group policies are read there."
+                },
+                "user_entity_id": {
+                    field_type: FieldType::Str,
+                    required: false,
+                    description: "Entity id of that user's session, stamped on the combined session."
+                }
+            },
+            operations: [
+                {op: Operation::Write, handler: r.login_preview}
+            ],
+            help: r#"Preview the policies a machine login (and a machine+user login) would carry. Verifies no token and mints nothing."#
         })
     }
 
@@ -567,6 +652,49 @@ impl FerroGateBackendInner {
         Ok(None)
     }
 
+    /// `POST v2/machines/{id}/login-preview` (T573). Writes nothing and logs no
+    /// login. Reports the machine's status, whether the mount refuses a
+    /// machine-only login (`require_user_token`), and the policies + metadata
+    /// of the machine-only session and, given `username`, of the combined one,
+    /// computed by the same functions as [`Self::login`]. Unknown machine: 404.
+    pub async fn login_preview(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let id = Self::id_from(req)?;
+        let Some(m) = self.get_machine(req, &id).await? else {
+            return Err(crate::bv_error_response_status!(404, &format!("unknown machine: {id}")));
+        };
+        let config = self.get_config(req).await?;
+        let text = |key: &str| req.get_data(key).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+        let username = text("username");
+        let user_namespace = text("user_namespace");
+        let user_entity_id = text("user_entity_id");
+        let user_policies = string_list_field(req, "user_policies")?;
+
+        let mut data = Map::new();
+        data.insert("id".to_string(), Value::String(id));
+        data.insert("spiffe_id".to_string(), Value::String(m.spiffe_id.clone()));
+        data.insert("status".to_string(), Value::String(m.status.clone()));
+        data.insert("approved".to_string(), Value::Bool(m.status == status::APPROVED));
+        data.insert("require_user_token".to_string(), Value::Bool(config.require_user_token));
+        data.insert("machine_policies".to_string(), json!(m.policies));
+        data.insert(
+            "machine_session".to_string(),
+            json!({ "policies": m.policies, "metadata": session_metadata(&m.spiffe_id, None) }),
+        );
+        if !username.is_empty() {
+            let combined =
+                combined_login_policies(self.core.as_ref(), &m.policies, &user_policies, &username, &user_namespace)
+                    .await;
+            data.insert(
+                "combined_session".to_string(),
+                json!({
+                    "policies": combined,
+                    "metadata": session_metadata(&m.spiffe_id, Some((&user_entity_id, &username))),
+                }),
+            );
+        }
+        Ok(Some(Response::data_response(Some(data))))
+    }
+
     /// Source IP of the calling client, best-effort (resolved client IP if a
     /// trusted proxy set it, else the socket peer).
     fn source_ip(req: &Request) -> String {
@@ -643,14 +771,14 @@ impl FerroGateBackendInner {
         // policy the user holds (group edited after the token was minted, or a
         // login path that did not carry it), and the intersection must not
         // strip a machine policy the user genuinely holds.
-        let user_effective = user_effective_policies(
+        let policies = combined_login_policies(
             self.core.as_ref(),
+            machine_policies,
             &te.policies,
             &te.meta_or_empty("username"),
             &te.meta_or_empty(crate::kernel_api::namespace::NS_PATH_META),
         )
         .await;
-        let policies = intersect_policies(machine_policies, &user_effective);
 
         let entity_id = te.meta_or_empty("entity_id");
         let username = te.meta_or_empty("username");
@@ -940,21 +1068,13 @@ impl FerroGateBackendInner {
                     token_policies: policies,
                     ..Default::default()
                 };
-                auth.metadata.insert("spiffe_id".to_string(), spiffe_id);
-                auth.metadata.insert("mount_path".to_string(), "ferrogate/".to_string());
-                if !kid.is_empty() {
-                    auth.metadata.insert("ferrogate_kid".to_string(), kid);
-                }
                 // Stamp the bound user's identity so the combined session is
                 // owned by the user (ownership/ACL "owner" scope) while still
-                // recording the attesting machine via spiffe_id above.
-                if let Some(b) = &bound {
-                    if !b.entity_id.is_empty() {
-                        auth.metadata.insert("entity_id".to_string(), b.entity_id.clone());
-                    }
-                    if !b.username.is_empty() {
-                        auth.metadata.insert("username".to_string(), b.username.clone());
-                    }
+                // recording the attesting machine via spiffe_id.
+                auth.metadata =
+                    session_metadata(&spiffe_id, bound.as_ref().map(|b| (b.entity_id.as_str(), b.username.as_str())));
+                if !kid.is_empty() {
+                    auth.metadata.insert("ferrogate_kid".to_string(), kid);
                 }
                 log::info!(
                     target: "audit",

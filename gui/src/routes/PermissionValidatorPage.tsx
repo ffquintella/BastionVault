@@ -1,0 +1,572 @@
+/**
+ * Permission validator (T573, features/permission-validator.md): pick a
+ * userpass user and, when FerroGate is enabled, a machine; the server reports
+ * what the user's session, the machine alone and the combined machine+user
+ * session may do on every mount of every namespace in scope. Read-only. Every
+ * verdict comes from the server's own evaluator; this page only renders it.
+ */
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Layout } from "../components/Layout";
+import { Badge, Button, Card, EmptyState, Input, Select } from "../components/ui";
+import * as api from "../lib/api";
+import { extractError } from "../lib/error";
+import type {
+  FerroGateMachine,
+  PermissionMountResult,
+  PermissionMountRow,
+  PermissionNamespaceRow,
+  PermissionProfileName,
+  PermissionReport,
+  PermissionReportOptions,
+} from "../lib/types";
+
+/** Select value for "let the server pick where the login lands". */
+const AUTO_NS = "__auto__";
+/** Select value for the root namespace (`""` is not a usable option value). */
+const ROOT_NS = "__root__";
+
+const PROFILE_LABELS: Record<PermissionProfileName, string> = {
+  user: "User only",
+  machine: "Machine only",
+  effective: "Effective (machine + user)",
+};
+
+const VIA_LABELS: Record<string, string> = {
+  binding: "session namespace",
+  child_visible: "child-visible session",
+  assignment: "namespace assignment",
+  root_policy: "root policy",
+  not_operable: "not reachable",
+  login_refused: "login refused",
+};
+
+type View = PermissionProfileName | "compare";
+
+function nsLabel(path: string): string {
+  return path === "" ? "(root)" : path;
+}
+
+function capVariant(cap: string): "success" | "warning" | "error" | "info" | "neutral" {
+  switch (cap) {
+    case "read":
+    case "list":
+      return "info";
+    case "create":
+    case "update":
+    case "patch":
+      return "warning";
+    case "delete":
+    case "sudo":
+    case "root":
+      return "error";
+    case "deny":
+      return "neutral";
+    default:
+      return "success";
+  }
+}
+
+function CapBadges({ caps }: { caps: string[] }) {
+  if (caps.length === 0) return <span className="text-xs text-[var(--color-text-muted)]">none</span>;
+  return (
+    <span className="inline-flex flex-wrap gap-1">
+      {caps.map((c) => (
+        <Badge key={c} variant={capVariant(c)} label={c === "deny" ? "no access" : c} />
+      ))}
+    </span>
+  );
+}
+
+/** Does this mount grant the profile anything at all? */
+function hasAccess(r: PermissionMountResult | undefined): boolean {
+  if (!r || !r.reachable) return false;
+  return r.visible || r.granted_below.length > 0 || !r.capabilities.every((c) => c === "deny");
+}
+
+function ResultCell({ result }: { result: PermissionMountResult | undefined }) {
+  if (!result) return <span className="text-xs text-[var(--color-text-muted)]">—</span>;
+  if (!result.reachable) return <Badge variant="neutral" label="unreachable" />;
+  const below = result.granted_below.filter((c) => !result.capabilities.includes(c));
+  return (
+    <div className="space-y-1 min-w-0">
+      <CapBadges caps={result.capabilities} />
+      {below.length > 0 && (
+        <div className="text-xs text-[var(--color-text-muted)] truncate" title={`granted below: ${below.join(", ")}`}>
+          below: {below.join(", ")}
+        </div>
+      )}
+      {result.conditional && <Badge variant="warning" label="conditional" />}
+    </div>
+  );
+}
+
+function RulesTable({ result }: { result: PermissionMountResult }) {
+  if (result.rules.length === 0) {
+    return <p className="text-xs text-[var(--color-text-muted)]">No policy rule applies under this mount.</p>;
+  }
+  return (
+    <table className="w-full text-xs table-fixed">
+      <thead>
+        <tr className="text-left text-[var(--color-text-muted)]">
+          <th className="py-1 pr-2 w-2/5">Rule path</th>
+          <th className="py-1 pr-2 w-1/4">Capabilities</th>
+          <th className="py-1 pr-2 w-1/5">Policies</th>
+          <th className="py-1">Condition</th>
+        </tr>
+      </thead>
+      <tbody>
+        {result.rules.map((r) => (
+          <tr key={`${r.path}|${r.qualifier ?? ""}`} className="border-t border-[var(--color-border)] align-top">
+            <td className="py-1 pr-2 min-w-0">
+              <span className="block font-mono truncate" title={r.path}>
+                {r.path}
+              </span>
+            </td>
+            <td className="py-1 pr-2">
+              <CapBadges caps={r.capabilities} />
+            </td>
+            <td className="py-1 pr-2 min-w-0">
+              <span className="block truncate" title={r.policies.join(", ")}>
+                {r.policies.join(", ")}
+              </span>
+            </td>
+            <td className="py-1 min-w-0">
+              <span className="block truncate" title={r.qualifier ?? ""}>
+                {r.qualifier ?? "—"}
+              </span>
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function MountRowView({
+  ns,
+  mount,
+  profiles,
+  view,
+}: {
+  ns: string;
+  mount: PermissionMountRow;
+  profiles: PermissionProfileName[];
+  view: View;
+}) {
+  const [open, setOpen] = useState(false);
+  const shown: PermissionProfileName[] = view === "compare" ? profiles : [view];
+  const ruleCount = shown.reduce((n, p) => n + (mount.results[p]?.rules.length ?? 0), 0);
+  return (
+    <>
+      <tr className="border-t border-[var(--color-border)] align-top" data-testid={`mount-${ns}-${mount.path}`}>
+        <td className="py-2 pr-3 min-w-0">
+          <div className="font-mono text-sm truncate" title={mount.qualified_path}>
+            {mount.kind === "auth" ? `auth/${mount.path}` : mount.path}
+          </div>
+          <div className="text-xs text-[var(--color-text-muted)] truncate">
+            {mount.type}
+            {mount.global ? " · global" : ""}
+          </div>
+        </td>
+        {shown.map((p) => (
+          <td key={p} className="py-2 pr-3 min-w-0">
+            <ResultCell result={mount.results[p]} />
+          </td>
+        ))}
+        <td className="py-2 text-right">
+          <Button variant="ghost" size="sm" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+            {open ? "Hide rules" : `Rules (${ruleCount})`}
+          </Button>
+        </td>
+      </tr>
+      {open && (
+        <tr>
+          <td colSpan={shown.length + 2} className="pb-3">
+            <div className="space-y-3 rounded-lg bg-[var(--color-bg)] p-3">
+              {shown.map((p) => {
+                const r = mount.results[p];
+                return (
+                  <div key={p} className="space-y-1">
+                    {shown.length > 1 && <div className="text-xs font-medium">{PROFILE_LABELS[p]}</div>}
+                    {r && r.reachable ? (
+                      <RulesTable result={r} />
+                    ) : (
+                      <p className="text-xs text-[var(--color-text-muted)]">
+                        This session cannot reach the mount.
+                      </p>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
+
+function NamespaceCard({
+  row,
+  profiles,
+  view,
+}: {
+  row: PermissionNamespaceRow;
+  profiles: PermissionProfileName[];
+  view: View;
+}) {
+  const shown: PermissionProfileName[] = view === "compare" ? profiles : [view];
+  return (
+    <Card title={`Namespace ${nsLabel(row.path)}`}>
+      <div className="flex flex-wrap gap-2 mb-3">
+        {shown.map((p) => {
+          const s = row.profiles[p];
+          if (!s) return null;
+          const label = `${view === "compare" ? `${PROFILE_LABELS[p]}: ` : ""}${VIA_LABELS[s.via] ?? s.via}`;
+          return <Badge key={p} variant={s.operable ? "success" : "neutral"} dot label={label} />;
+        })}
+      </div>
+      {shown.map((p) => {
+        const missing = row.profiles[p]?.missing_policies ?? [];
+        return missing.length > 0 ? (
+          <p key={p} className="text-xs text-yellow-400 mb-2">
+            {view === "compare" ? `${PROFILE_LABELS[p]}: ` : ""}
+            policies not found where they resolve: {missing.join(", ")}
+          </p>
+        ) : null;
+      })}
+      {row.mounts.length === 0 ? (
+        <p className="text-sm text-[var(--color-text-muted)]">No mount matches the filter.</p>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm table-fixed">
+            <thead>
+              <tr className="text-left text-xs text-[var(--color-text-muted)]">
+                <th className="py-1 pr-3 w-1/4">Mount</th>
+                {shown.map((p) => (
+                  <th key={p} className="py-1 pr-3">
+                    {PROFILE_LABELS[p]}
+                  </th>
+                ))}
+                <th className="py-1 w-28" />
+              </tr>
+            </thead>
+            <tbody>
+              {row.mounts.map((m) => (
+                <MountRowView key={`${m.kind}:${m.path}`} ns={row.path} mount={m} profiles={profiles} view={view} />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+export function PermissionValidatorPage() {
+  const [options, setOptions] = useState<PermissionReportOptions | null>(null);
+  const [optionsError, setOptionsError] = useState<string | null>(null);
+  const [userMount, setUserMount] = useState("");
+  const [users, setUsers] = useState<string[]>([]);
+  const [username, setUsername] = useState("");
+  const [namespaces, setNamespaces] = useState<string[]>([]);
+  const [loginNs, setLoginNs] = useState(AUTO_NS);
+  const [machines, setMachines] = useState<FerroGateMachine[]>([]);
+  const [machineId, setMachineId] = useState("");
+  const [report, setReport] = useState<PermissionReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [view, setView] = useState<View>("user");
+  const [filter, setFilter] = useState("");
+  const [onlyWithAccess, setOnlyWithAccess] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .permissionReportOptions()
+      .then((o) => {
+        if (cancelled) return;
+        setOptions(o);
+        setUserMount(o.user_mounts[0] ?? "");
+        if (o.machine_auth_available) {
+          api
+            .ferrogateListMachines()
+            .then((m) => !cancelled && setMachines(m ?? []))
+            .catch(() => !cancelled && setMachines([]));
+        }
+      })
+      .catch((e) => !cancelled && setOptionsError(extractError(e)));
+    // Best-effort: the picker still offers "Automatic" and "(root)" without it.
+    api
+      .listNamespaces()
+      .then((r) => !cancelled && setNamespaces(r?.namespaces ?? []))
+      .catch(() => !cancelled && setNamespaces([]));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!userMount) return;
+    let cancelled = false;
+    api
+      .listUsers(userMount)
+      .then((r) => {
+        if (cancelled) return;
+        const list = r?.users ?? [];
+        setUsers(list);
+        setUsername((u) => (u && list.includes(u) ? u : (list[0] ?? "")));
+      })
+      .catch(() => !cancelled && setUsers([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [userMount]);
+
+  const validate = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const machine = machines.find((m) => m.id === machineId);
+      const r = await api.permissionReport({
+        userMount,
+        username: username.trim(),
+        loginNamespace: loginNs === AUTO_NS ? null : loginNs === ROOT_NS ? "" : loginNs,
+        // The machine list comes from `auth/ferrogate/`, so prefer that mount.
+        machineMount: machine
+          ? options?.machine_mounts.includes("ferrogate/")
+            ? "ferrogate/"
+            : (options?.machine_mounts[0] ?? null)
+          : null,
+        machineId: machine ? machine.id : null,
+      });
+      setReport(r);
+      setView(r.profiles.some((p) => p.name === "effective") ? "effective" : "user");
+    } catch (e) {
+      setReport(null);
+      setError(extractError(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [machines, machineId, userMount, username, loginNs, options]);
+
+  const profileNames: PermissionProfileName[] = useMemo(
+    () => (report?.profiles ?? []).map((p) => p.name),
+    [report],
+  );
+
+  const visibleNamespaces = useMemo(() => {
+    if (!report) return [];
+    const q = filter.trim().toLowerCase();
+    const shown: PermissionProfileName[] = view === "compare" ? profileNames : [view];
+    return report.namespaces.map((ns) => ({
+      ...ns,
+      mounts: ns.mounts.filter((m) => {
+        if (onlyWithAccess && !shown.some((p) => hasAccess(m.results[p]))) return false;
+        if (!q) return true;
+        const haystack = [
+          ns.path,
+          m.path,
+          m.qualified_path,
+          m.type,
+          ...shown.flatMap((p) => m.results[p]?.rules.flatMap((r) => [r.path, ...r.policies]) ?? []),
+        ];
+        return haystack.some((h) => h.toLowerCase().includes(q));
+      }),
+    }));
+  }, [report, filter, onlyWithAccess, view, profileNames]);
+
+  const userMountOptions = (options?.user_mounts ?? []).map((m) => ({ value: m, label: `auth/${m}` }));
+  const nsOptions = [
+    { value: AUTO_NS, label: "Automatic (where the login lands)" },
+    { value: ROOT_NS, label: "(root)" },
+    ...namespaces.map((n) => ({ value: n, label: n })),
+  ];
+  const machineOptions = [
+    { value: "", label: "None (user only)" },
+    ...machines.map((m) => ({ value: m.id, label: `${m.spiffe_id || m.id} (${m.status})` })),
+  ];
+  const viewTabs: { id: View; label: string }[] = [
+    ...profileNames.map((p) => ({ id: p as View, label: PROFILE_LABELS[p] })),
+    ...(profileNames.length > 1 ? [{ id: "compare" as View, label: "Compare" }] : []),
+  ];
+
+  return (
+    <Layout>
+      <div className="space-y-4">
+        <div>
+          <h1 className="text-2xl font-bold">Permission Validator</h1>
+          <p className="text-sm text-[var(--color-text-muted)]">
+            What a user can do on every mount of every namespace — alone, on a FerroGate machine, or the machine by
+            itself. Read-only; computed by the server&apos;s own policy evaluator.
+          </p>
+        </div>
+
+        {optionsError && (
+          <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-400">
+            {optionsError}
+          </div>
+        )}
+
+        <Card title="Subject">
+          <form
+            className="grid grid-cols-2 gap-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void validate();
+            }}
+          >
+            {userMountOptions.length > 1 && (
+              <Select
+                label="User auth mount"
+                value={userMount}
+                onChange={(e) => setUserMount(e.target.value)}
+                options={userMountOptions}
+              />
+            )}
+            {users.length > 0 ? (
+              <Select
+                label="User"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                options={users.map((u) => ({ value: u, label: u }))}
+              />
+            ) : (
+              <Input label="User" value={username} onChange={(e) => setUsername(e.target.value)} />
+            )}
+            <Select
+              label="Login namespace"
+              value={loginNs}
+              onChange={(e) => setLoginNs(e.target.value)}
+              options={nsOptions}
+            />
+            {options?.machine_auth_available && (
+              <Select
+                label="Machine (FerroGate)"
+                value={machineId}
+                onChange={(e) => setMachineId(e.target.value)}
+                options={machineOptions}
+              />
+            )}
+            <div className="col-span-2 flex justify-end">
+              <Button type="submit" loading={loading} disabled={!userMount || !username.trim()}>
+                Validate
+              </Button>
+            </div>
+          </form>
+        </Card>
+
+        {error && (
+          <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-400">
+            {error}
+          </div>
+        )}
+
+        {!report && !error && (
+          <EmptyState
+            title="No report yet"
+            description="Pick a user (and optionally a machine), then press Validate."
+          />
+        )}
+
+        {report && (
+          <>
+            <Card title="Sessions">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {report.profiles.map((p) => (
+                  <div key={p.name} className="min-w-0 space-y-1" data-testid={`profile-${p.name}`}>
+                    <div className="text-sm font-medium">{PROFILE_LABELS[p.name]}</div>
+                    <div className="text-xs text-[var(--color-text-muted)] truncate">
+                      bound to {nsLabel(p.binding_namespace)}
+                      {p.child_visible ? " (child-visible)" : ""}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {p.policies.map((name) => (
+                        <Badge key={name} label={name} />
+                      ))}
+                    </div>
+                    {p.refused && <p className="text-xs text-red-400">Login refused: {p.refused}</p>}
+                  </div>
+                ))}
+              </div>
+              {report.subject.user.group_policies.length > 0 && (
+                <p className="mt-3 text-xs text-[var(--color-text-muted)]">
+                  From identity groups: {report.subject.user.group_policies.join(", ")}
+                </p>
+              )}
+              {report.warnings.length > 0 && (
+                <ul className="mt-3 space-y-1 text-xs text-yellow-400">
+                  {report.warnings.map((w) => (
+                    <li key={w}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </Card>
+
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="min-w-0 flex-1">
+                <TabsLike tabs={viewTabs} active={view} onChange={setView} />
+              </div>
+              <div className="w-64">
+                <Input
+                  label="Filter"
+                  placeholder="mount, type, rule or policy"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                />
+              </div>
+              <label className="flex items-center gap-2 text-sm text-[var(--color-text-muted)] pb-2">
+                <input
+                  type="checkbox"
+                  checked={onlyWithAccess}
+                  onChange={(e) => setOnlyWithAccess(e.target.checked)}
+                />
+                Only mounts with access
+              </label>
+            </div>
+
+            {visibleNamespaces.length === 0 ? (
+              <EmptyState title="No namespace in scope" />
+            ) : (
+              visibleNamespaces.map((ns) => (
+                <NamespaceCard key={ns.path} row={ns} profiles={profileNames} view={view} />
+              ))
+            )}
+          </>
+        )}
+      </div>
+    </Layout>
+  );
+}
+
+/** The `Tabs` look with a typed value. */
+function TabsLike({
+  tabs,
+  active,
+  onChange,
+}: {
+  tabs: { id: View; label: string }[];
+  active: View;
+  onChange: (v: View) => void;
+}) {
+  return (
+    <div className="flex flex-wrap border-b border-[var(--color-border)]" role="tablist">
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          type="button"
+          role="tab"
+          aria-selected={active === t.id}
+          onClick={() => onChange(t.id)}
+          className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
+            active === t.id
+              ? "border-[var(--color-primary)] text-[var(--color-primary)]"
+              : "border-transparent text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
+          }`}
+        >
+          {t.label}
+        </button>
+      ))}
+    </div>
+  );
+}

@@ -232,15 +232,8 @@ impl UserPassBackendInner {
         let effective_policies =
             self.expand_identity_group_policies(GroupKind::User, &username, &user_entry.policies, &ns_path).await;
 
-        if user_entry.token_policies.is_empty() && !effective_policies.is_empty() {
-            user_entry.token_policies = effective_policies.clone();
-        } else if !effective_policies.is_empty() {
-            for p in &effective_policies {
-                if !user_entry.token_policies.iter().any(|x| x == p) {
-                    user_entry.token_policies.push(p.clone());
-                }
-            }
-        }
+        user_entry.token_policies =
+            super::path_login::login_token_policies(&user_entry.token_policies, &effective_policies);
 
         let mut auth = Auth {
             lease: Lease {

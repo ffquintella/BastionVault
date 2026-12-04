@@ -135,6 +135,7 @@ pub mod mcp;
 pub mod namespaces;
 pub mod notifications;
 pub mod oidc;
+pub mod permission_report;
 pub mod pki;
 pub mod plugin_surface;
 pub mod plugins;

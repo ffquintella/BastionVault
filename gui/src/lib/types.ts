@@ -2661,3 +2661,103 @@ export interface McpPairing {
    */
   vault_id?: string | null;
 }
+
+// Permission validator (T573, features/permission-validator.md): the
+// `v2/sys/permission-report` shapes. Every verdict is computed server-side.
+
+/** `GET sys/permission-report`: the pickers' inputs. */
+export interface PermissionReportOptions {
+  user_mounts: string[];
+  machine_mounts: string[];
+  /** False when no FerroGate mount exists: the page hides the machine picker. */
+  machine_auth_available: boolean;
+}
+
+/** `user` (the user's own session), `machine` (the machine alone) or
+ *  `effective` (the combined machine+user session). */
+export type PermissionProfileName = "user" | "machine" | "effective";
+
+export interface PermissionRule {
+  /** The rule as written, with its trailing `*` when it has one. */
+  path: string;
+  kind: "exact" | "prefix" | "segment_wildcard" | "none";
+  capabilities: string[];
+  policies: string[];
+  /** `groups = [...]` / `scopes = [...]`: applies only when its gate passes. */
+  qualifier: string | null;
+}
+
+export interface PermissionMountResult {
+  /** False when the session cannot reach this mount at all. */
+  reachable: boolean;
+  /** The verdict on the mount path itself (`["deny"]` when nothing grants). */
+  capabilities: string[];
+  /** Whether the mount is listed for the session (has access below it). */
+  visible: boolean;
+  /** What some ungated rule under the mount grants. A summary, not a verdict. */
+  granted_below: string[];
+  /** A `groups`/`scopes`-qualified rule applies under the mount. */
+  conditional: boolean;
+  rules: PermissionRule[];
+}
+
+export interface PermissionMountRow {
+  path: string;
+  qualified_path: string;
+  kind: "secret" | "auth";
+  type: string;
+  /** Header-scoped (sys/, auth/, identity/, ...): reachable from any binding. */
+  global: boolean;
+  results: Partial<Record<PermissionProfileName, PermissionMountResult>>;
+}
+
+export interface PermissionNamespaceProfile {
+  operable: boolean;
+  via: "binding" | "child_visible" | "assignment" | "root_policy" | "not_operable" | "login_refused";
+  evaluated_policies: string[];
+  missing_policies: string[];
+}
+
+export interface PermissionNamespaceRow {
+  path: string;
+  profiles: Partial<Record<PermissionProfileName, PermissionNamespaceProfile>>;
+  mounts: PermissionMountRow[];
+}
+
+export interface PermissionProfile {
+  name: PermissionProfileName;
+  policies: string[];
+  binding_namespace: string;
+  child_visible: boolean;
+  /** Why no login would mint this session; it then reaches nothing. */
+  refused: string | null;
+}
+
+export interface PermissionReport {
+  scope_namespace: string;
+  machine_auth_available: boolean;
+  subject: {
+    user: {
+      mount: string;
+      username: string;
+      login_namespace: string;
+      entity_id: string | null;
+      disabled: boolean;
+      locked: boolean;
+      direct_policies: string[];
+      group_policies: string[];
+      token_policies: string[];
+    };
+    machine: {
+      mount: string;
+      id: string;
+      spiffe_id: string;
+      status: string;
+      require_user_token: boolean;
+      approved_policies: string[];
+    } | null;
+  };
+  profiles: PermissionProfile[];
+  warnings: string[];
+  namespaces: PermissionNamespaceRow[];
+}

@@ -9,6 +9,7 @@ pub mod denial_audit_store;
 pub mod housekeeping;
 mod leases;
 pub mod mcp;
+pub mod permission_report;
 pub mod self_profile;
 mod sso_users;
 mod transfer;
@@ -179,6 +180,8 @@ impl SystemBackend {
         let sys_backend_internal_ui_mount_read = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_cache_flush = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_capabilities_self = self.self_ptr.upgrade().unwrap().clone();
+        let sys_backend_permission_report_options = self.self_ptr.upgrade().unwrap().clone();
+        let sys_backend_permission_report = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_namespace_transfer = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_policy_test = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_policy_tests_read = self.self_ptr.upgrade().unwrap().clone();
@@ -769,6 +772,39 @@ impl SystemBackend {
                     },
                     operations: [
                         {op: Operation::Write, handler: sys_backend_capabilities_self.handle_capabilities_self}
+                    ]
+                },
+                {
+                    // Permission validator (T573, features/permission-validator.md):
+                    // what a user's session, a FerroGate machine and the two
+                    // combined may do on every mount in scope. Read-only;
+                    // sudo-gated via `root_paths`. HTTP shim under /v2/sys only.
+                    pattern: "permission-report$",
+                    fields: {
+                        "user_mount": {
+                            field_type: FieldType::Str,
+                            description: r#"Userpass mount of the user (default `userpass/`)."#
+                        },
+                        "username": {
+                            field_type: FieldType::Str,
+                            description: r#"The user to report on."#
+                        },
+                        "login_namespace": {
+                            field_type: FieldType::Str,
+                            description: r#"Namespace the modelled login lands in; omit for the login's own default."#
+                        },
+                        "machine_mount": {
+                            field_type: FieldType::Str,
+                            description: r#"FerroGate mount of the machine (default `ferrogate/`)."#
+                        },
+                        "machine_id": {
+                            field_type: FieldType::Str,
+                            description: r#"Machine handle (64-hex); omit to report the user alone."#
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Read, handler: sys_backend_permission_report_options.handle_permission_report_options},
+                        {op: Operation::Write, handler: sys_backend_permission_report.handle_permission_report}
                     ]
                 },
                 {
@@ -1822,7 +1858,7 @@ impl SystemBackend {
             // Admin reads/writes are gated by policy on the explicit
             // mount/name paths instead. `identity/profile/*` is caller-scoped
             // for the same reason and is likewise never root-scoped.
-            root_paths: ["mounts/*", "auth/*", "remount", "policy", "policy/*", "audit", "audit/*", "audit-retention", "seal", "raw/*", "revoke-prefix/*", "leases/revoke-failed", "leases/revoke-failed/*", "cache/flush", "owner/backfill", "sso/settings", "namespaces", "namespaces/*", "namespace-links", "namespace-links/*", "identity/ns-assignment", "identity/ns-assignment/*", "dos/config", "dos/stats", "dos/bans/*", "mcp/config", "mcp/transcripts", "mcp/transcripts/*", "hsm/members", "hsm/members/*", "hsm/nodes", "hsm/nodes/*", "hsm/repair", "hsm/rotate-epoch"],
+            root_paths: ["mounts/*", "auth/*", "remount", "policy", "policy/*", "audit", "audit/*", "audit-retention", "seal", "raw/*", "revoke-prefix/*", "leases/revoke-failed", "leases/revoke-failed/*", "cache/flush", "owner/backfill", "sso/settings", "namespaces", "namespaces/*", "namespace-links", "namespace-links/*", "identity/ns-assignment", "identity/ns-assignment/*", "dos/config", "dos/stats", "dos/bans/*", "mcp/config", "mcp/transcripts", "mcp/transcripts/*", "hsm/members", "hsm/members/*", "hsm/nodes", "hsm/nodes/*", "hsm/repair", "hsm/rotate-epoch", "permission-report"],
             // NB: `mcp/apps/<name>/machine-waiver` is NOT listed here even
             // though it is sudo-gated: `root_paths` only supports an exact
             // path or a trailing-`*` prefix (`new_radix_from_paths` in

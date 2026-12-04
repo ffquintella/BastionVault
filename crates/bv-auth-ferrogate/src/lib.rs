@@ -395,7 +395,7 @@ impl FerroGateBackend {
     pub fn new_backend(&self) -> LogicalBackend {
         let mut backend = new_logical_backend!({
             unauth_paths: ["login", "status", "requirement", "enroll"],
-            root_paths: ["config", "register", "machines", "machines/*"],
+            root_paths: ["config", "register", "machines", "machines/*", "v2/machines/*"],
             help: FERROGATE_BACKEND_HELP,
         });
 
@@ -408,6 +408,7 @@ impl FerroGateBackend {
         backend.paths.push(Arc::new(self.machine_approve_path()));
         backend.paths.push(Arc::new(self.machine_reject_path()));
         backend.paths.push(Arc::new(self.machine_revoke_path()));
+        backend.paths.push(Arc::new(self.machine_login_preview_path()));
         backend.paths.push(Arc::new(self.login_path()));
         backend.paths.push(Arc::new(self.status_path()));
 

@@ -1678,6 +1678,31 @@ async fn sys_capabilities_self_request_handler(
     handle_request(core, &mut r).await
 }
 
+/// GET / POST `/v2/sys/permission-report` (T573) — the permission validator's
+/// picker inputs (GET) and report (POST). HTTP shim over the sys-backend
+/// logical route `permission-report`, which is sudo-gated. The namespace header
+/// is forwarded: it scopes the report to that namespace and its descendants.
+async fn sys_permission_report_request_handler(
+    req: HttpRequest,
+    mut body: web::Bytes,
+    core: web::Data<Arc<Core>>,
+) -> Result<HttpResponse, HttpError> {
+    let mut r = request_auth(&req);
+    r.path = "sys/permission-report".to_string();
+    match *req.method() {
+        actix_web::http::Method::POST => {
+            r.operation = Operation::Write;
+            let payload: serde_json::Map<String, serde_json::Value> =
+                if body.is_empty() { serde_json::Map::new() } else { serde_json::from_slice(&body)? };
+            body.clear();
+            r.body = Some(payload);
+        }
+        _ => r.operation = Operation::Read,
+    }
+    copy_namespace_header(&req, &mut r);
+    handle_request(core, &mut r).await
+}
+
 /// POST `/v2/sys/namespace-transfer/{copy|move}` — copy or move one resource
 /// or KV secret to another namespace with the caller's own token (T494). The
 /// namespaces are in the body; the header only scopes this request's ACL.

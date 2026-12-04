@@ -1015,6 +1015,114 @@ impl ACL {
     }
 }
 
+impl ACL {
+    /// Every rule of this ACL that can govern a path under `mount_prefix` (a
+    /// mount path with its trailing `/`, namespace-qualified as the pipeline
+    /// authorizes it), as the ACL holds it: merged per path string, with the
+    /// policies that wrote it. Diagnostics for `sys/permission-report` (T573):
+    /// verdicts come from [`ACL::capabilities`], never from this list.
+    pub fn rules_under_mount(&self, mount_prefix: &str) -> Vec<AclRuleView> {
+        if self.root {
+            return vec![AclRuleView {
+                path: "*".to_string(),
+                kind: MatchKind::Prefix,
+                capabilities: vec![Capability::Root.to_string()],
+                policies: vec!["root".to_string()],
+                qualifier: None,
+            }];
+        }
+        let view = |path: String, kind: MatchKind, perms: &Permissions, qualifier: Option<String>| AclRuleView {
+            path,
+            kind,
+            capabilities: to_granting_capabilities(perms.capabilities_bitmap),
+            policies: granting_policy_names(perms),
+            qualifier,
+        };
+        let mut out = Vec::new();
+        for (key, perms) in self.exact_rules.iter() {
+            if rule_reaches_mount(key, false, false, mount_prefix) {
+                out.push(view(key.clone(), MatchKind::Exact, perms, None));
+            }
+        }
+        for (key, perms) in self.prefix_rules.iter() {
+            if rule_reaches_mount(key, true, false, mount_prefix) {
+                out.push(view(format!("{key}*"), MatchKind::Prefix, perms, None));
+            }
+        }
+        for item in self.segment_wildcard_paths.iter() {
+            let (rule_path, is_prefix) = segment_wildcard_glob(item.key());
+            if rule_reaches_mount(rule_path, is_prefix, true, mount_prefix) {
+                out.push(view(item.key().clone(), MatchKind::SegmentWildcard, item.value(), None));
+            }
+        }
+        let layered = self
+            .grouped_rules
+            .iter()
+            .map(|r| (&r.shape, &r.permissions, format!("groups = [{}]", r.permissions.groups.join(", "))))
+            .chain(
+                self.scoped_rules
+                    .iter()
+                    .map(|r| (&r.shape, &r.permissions, format!("scopes = [{}]", r.permissions.scopes.join(", ")))),
+            );
+        for (shape, perms, qualifier) in layered {
+            if rule_reaches_mount(&shape.path, shape.is_prefix, shape.has_segment_wildcards, mount_prefix) {
+                let kind = match (shape.has_segment_wildcards, shape.is_prefix) {
+                    (true, _) => MatchKind::SegmentWildcard,
+                    (false, true) => MatchKind::Prefix,
+                    (false, false) => MatchKind::Exact,
+                };
+                out.push(view(shape.written(), kind, perms, Some(qualifier)));
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.qualifier.cmp(&b.qualifier)));
+        out
+    }
+}
+
+/// One ACL rule as [`ACL::rules_under_mount`] reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclRuleView {
+    /// The rule as written: its path, with the trailing `*` when it had one.
+    pub path: String,
+    pub kind: MatchKind,
+    /// The merged capabilities of every rule with this exact path string
+    /// (`["deny"]` when any of them denies).
+    pub capabilities: Vec<String>,
+    /// The policies that wrote it.
+    pub policies: Vec<String>,
+    /// `groups = [...]` or `scopes = [...]` for a layered rule, which applies
+    /// only when its gate passes for the target; `None` for an ungated rule.
+    pub qualifier: Option<String>,
+}
+
+/// Can a rule with this shape match some path under `mount_prefix`
+/// (`"<mount>/"`)? True for a rule inside the mount, one on the mount path
+/// itself, and a glob that covers the mount (`*`, `<ns>/*`, `+/data/*`). A
+/// filter for the report's rule list only; it decides no request.
+fn rule_reaches_mount(rule_path: &str, is_prefix: bool, has_segment_wildcards: bool, mount_prefix: &str) -> bool {
+    let mount_root = mount_prefix.trim_end_matches('/');
+    if !has_segment_wildcards {
+        return rule_path.starts_with(mount_prefix)
+            || rule_path == mount_root
+            || (is_prefix && mount_prefix.starts_with(rule_path));
+    }
+    // `+` stands for exactly one segment, so walk the mount's segments.
+    let rule: Vec<&str> = rule_path.split('/').collect();
+    for (i, seg) in mount_root.split('/').enumerate() {
+        let Some(r) = rule.get(i) else {
+            // The rule ends above the mount and is not a glob.
+            return false;
+        };
+        if i + 1 == rule.len() && is_prefix {
+            return *r == "+" || seg.starts_with(r);
+        }
+        if *r != "+" && r != &seg {
+            return false;
+        }
+    }
+    true
+}
+
 /// Where [`ACL::locate_match`] landed, and which policies wrote the rule
 /// it landed on.
 #[derive(Debug, Clone, Default)]
@@ -3096,5 +3204,98 @@ path "secret/data/docker/hub/*" { capabilities = ["read"] }
             assert!(!segment_wildcard_matches("resource-group/groups/+", false, "resource-group/groups/"));
             assert!(segment_wildcard_matches("resource-group/groups/+", false, "resource-group/groups/g1"));
         }
+    }
+}
+
+/// `ACL::rules_under_mount`, the rule list of `sys/permission-report` (T573).
+#[cfg(test)]
+mod rules_under_mount_tests {
+    use std::{str::FromStr, sync::Arc};
+
+    use super::{AclRuleView, MatchKind, ACL};
+    use crate::modules::policy::Policy;
+
+    fn policy(name: &str, hcl: &str) -> Arc<Policy> {
+        let mut p = Policy::from_str(hcl).expect("policy parses");
+        p.name = name.to_string();
+        Arc::new(p)
+    }
+
+    fn paths(rules: &[AclRuleView]) -> Vec<&str> {
+        rules.iter().map(|r| r.path.as_str()).collect()
+    }
+
+    #[test]
+    fn lists_rules_inside_on_and_covering_the_mount_only() {
+        let acl = ACL::new(&[
+            policy(
+                "app",
+                r#"
+                path "secret/data/app/*" { capabilities = ["read", "list"] }
+                path "secret" { capabilities = ["read"] }
+                path "kv/*" { capabilities = ["read"] }
+                path "secretive/*" { capabilities = ["read"] }
+                path "+/metadata/*" { capabilities = ["list"] }
+                path "kv/+/x" { capabilities = ["read"] }
+                "#,
+            ),
+            policy("everything", r#"path "*" { capabilities = ["list"] }"#),
+        ])
+        .unwrap();
+
+        let rules = acl.rules_under_mount("secret/");
+        assert_eq!(paths(&rules), vec!["*", "+/metadata/*", "secret", "secret/data/app/*"]);
+        let app = rules.iter().find(|r| r.path == "secret/data/app/*").unwrap();
+        assert_eq!(app.kind, MatchKind::Prefix);
+        assert_eq!(app.capabilities, vec!["read", "list"]);
+        assert_eq!(app.policies, vec!["app"]);
+        assert_eq!(rules.iter().find(|r| r.path == "*").unwrap().policies, vec!["everything"]);
+        assert_eq!(rules.iter().find(|r| r.path == "+/metadata/*").unwrap().kind, MatchKind::SegmentWildcard);
+
+        assert_eq!(paths(&acl.rules_under_mount("kv/")), vec!["*", "+/metadata/*", "kv/*", "kv/+/x"]);
+    }
+
+    #[test]
+    fn a_deny_on_the_same_path_merges_into_one_deny_rule() {
+        let acl = ACL::new(&[
+            policy("grant", r#"path "secret/data/x" { capabilities = ["read"] }"#),
+            policy("block", r#"path "secret/data/x" { capabilities = ["deny"] }"#),
+        ])
+        .unwrap();
+        let rules = acl.rules_under_mount("secret/");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].capabilities, vec!["deny"]);
+        assert_eq!(acl.capabilities("secret/data/x"), vec!["deny"]);
+    }
+
+    #[test]
+    fn layered_rules_carry_their_qualifier() {
+        let acl = ACL::new(&[policy(
+            "owned",
+            r#"
+            path "secret/data/*" {
+                capabilities = ["read"]
+                scopes = ["owner"]
+            }
+            "#,
+        )])
+        .unwrap();
+        let rules = acl.rules_under_mount("secret/");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].qualifier.as_deref(), Some("scopes = [owner]"));
+        assert_eq!(rules[0].policies, vec!["owned"]);
+    }
+
+    #[test]
+    fn namespace_qualified_mounts_do_not_see_root_rules() {
+        let acl = ACL::new(&[policy(
+            "tenant",
+            r#"
+            path "dti/secret/*" { capabilities = ["read"] }
+            path "secret/*" { capabilities = ["read"] }
+            "#,
+        )])
+        .unwrap();
+        assert_eq!(paths(&acl.rules_under_mount("dti/secret/")), vec!["dti/secret/*"]);
     }
 }

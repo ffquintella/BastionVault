@@ -1,0 +1,990 @@
+//! `sys/permission-report` (T573, `features/permission-validator.md`): what a
+//! userpass user's session may do on every mount of every namespace in scope,
+//! and with a FerroGate machine what the machine alone and the combined
+//! machine+user session may do. Read-only. Sessions are modelled with the
+//! logins' own composition; verdicts come from the pipeline's own functions
+//! (`token_operable_checked`, `new_acl_in_namespace`, `ACL::capabilities`).
+
+use std::collections::HashMap;
+
+use serde_json::{json, Map, Value};
+
+use super::SystemBackend;
+use crate::kernel_api::VaultCtx;
+use crate::{
+    bv_error_response_status,
+    errors::RvError,
+    logical::{Auth, Backend, Operation, Request, Response},
+    modules::{
+        auth::AuthModule,
+        credential::userpass::{path_login::login_token_policies, path_users::UserEntry},
+        identity::IdentityModule,
+        namespace::{
+            ns_assignment::{default_login_namespace, namespace_allowed, NsAssignmentStore},
+            router::is_header_scoped_path,
+            token_binding,
+        },
+        policy::{acl::ACL, policy::Capability, policy_store, PolicyModule, PolicyStore},
+    },
+    storage::Storage,
+    utils::policy::sanitize_policies,
+};
+
+const USERPASS_TYPE: &str = "userpass";
+const FERROGATE_TYPE: &str = "ferrogate";
+/// The mount every userpass login stamps (`mount_path`) and keys namespace
+/// assignments and entity aliases by, whatever path the mount is enabled at.
+const USERPASS_LOGIN_MOUNT: &str = "userpass/";
+
+/// One modelled session.
+struct Profile {
+    /// `user`, `machine` or `effective`.
+    name: &'static str,
+    auth: Auth,
+    binding_ns: String,
+    child_visible: bool,
+    /// Why no login would mint this session; then it reaches nothing.
+    refused: Option<String>,
+}
+
+/// A profile's standing in one namespace.
+struct NsEval {
+    operable: bool,
+    /// `binding`, `child_visible`, `assignment`, `root_policy`,
+    /// `not_operable` or `login_refused`.
+    via: &'static str,
+    acl: Option<ACL>,
+    evaluated: Vec<String>,
+    missing: Vec<String>,
+}
+
+/// One mount the report covers.
+struct MountRow {
+    path: String,
+    qualified: String,
+    kind: &'static str,
+    logical_type: String,
+    /// Header-scoped (`sys/`, `auth/`, `identity/`, ...): reachable from a
+    /// session bound anywhere, authorized with its binding-namespace ACL.
+    global: bool,
+}
+
+/// `""` → `"(root)"`, for messages.
+fn ns_label(ns: &str) -> String {
+    if ns.is_empty() {
+        "(root)".to_string()
+    } else {
+        format!("{ns:?}")
+    }
+}
+
+/// `"pass"`, `"pass/"`, `"/pass/"` → `"pass/"`.
+fn normalize_mount(raw: &str) -> String {
+    format!("{}/", raw.trim().trim_matches('/'))
+}
+
+fn string_array(items: &[String]) -> Value {
+    Value::Array(items.iter().cloned().map(Value::String).collect())
+}
+
+/// Usernames go into a storage key and a request path: refuse anything a
+/// userpass username cannot be rather than let it name another key.
+fn valid_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
+        && !name.contains("..")
+}
+
+fn valid_machine_id(id: &str) -> bool {
+    id.len() == 64 && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
+/// A string field, `None` when absent or not a string.
+fn text_field(req: &Request, key: &str) -> Option<String> {
+    req.get_data(key).ok().and_then(|v| v.as_str().map(str::to_string))
+}
+
+/// The token store's last step on a login's policies: `default` added unless
+/// withheld. A set holding `root` is refused there ("auth methods cannot
+/// create root tokens"), so it is reported as a refusal, never as root access.
+fn issued_policies(mut policies: Vec<String>, no_default: bool) -> (Vec<String>, Option<String>) {
+    sanitize_policies(&mut policies, !no_default);
+    if policies.iter().any(|p| p == "root") {
+        return (policies, Some("the policy set holds \"root\"; auth methods cannot create root tokens".into()));
+    }
+    (policies, None)
+}
+
+/// Capabilities in their canonical order, deduplicated.
+fn canonical_caps(caps: impl IntoIterator<Item = String>) -> Vec<String> {
+    use strum::IntoEnumIterator;
+    let set: std::collections::HashSet<String> = caps.into_iter().collect();
+    Capability::iter().map(|c| c.to_string()).filter(|c| set.contains(c)).collect()
+}
+
+/// A JSON array of strings, as strings.
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+#[maybe_async::maybe_async]
+impl SystemBackend {
+    /// `GET sys/permission-report`: the pickers' inputs (userpass and
+    /// FerroGate mounts) and whether machine authentication is available.
+    pub async fn handle_permission_report_options(
+        &self,
+        _backend: &dyn Backend,
+        _req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let mut user_mounts = Vec::new();
+        let mut machine_mounts = Vec::new();
+        for (path, logical_type) in self.auth_mount_types()? {
+            match logical_type.as_str() {
+                USERPASS_TYPE => user_mounts.push(Value::String(path)),
+                FERROGATE_TYPE => machine_mounts.push(Value::String(path)),
+                _ => {}
+            }
+        }
+        let data = json!({
+            "user_mounts": user_mounts,
+            "machine_auth_available": !machine_mounts.is_empty(),
+            "machine_mounts": machine_mounts,
+        });
+        Ok(Some(Response::data_response(data.as_object().cloned())))
+    }
+
+    /// `POST sys/permission-report`: the report. See the module docs and
+    /// `features/permission-validator.md` for the model and its limits.
+    pub async fn handle_permission_report(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let caller = req.auth.clone().ok_or(RvError::ErrPermissionDenied)?;
+        let policy_store = self.get_module::<PolicyModule>("policy")?.policy_store.load_full();
+
+        // Scope: the caller's active namespace and its descendants, and only
+        // when the caller may operate there.
+        let scope = self.resolve_request_namespace(req).await?;
+        let scope_ns = scope.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
+        if !token_binding::token_operable_checked(&self.core, &caller, &scope_ns).await? {
+            return Err(bv_error_response_status!(
+                403,
+                &format!("permission denied: the caller may not operate in namespace {}", ns_label(&scope_ns))
+            ));
+        }
+        let scope_req_ns = if scope_ns.is_empty() { None } else { Some(scope_ns.as_str()) };
+        let caller_acl = policy_store.new_acl_for_request(&caller.policies, None, &caller, scope_req_ns).await?;
+
+        let auth_types = self.auth_mount_types()?;
+        let machine_auth_available = auth_types.iter().any(|(_, t)| t == FERROGATE_TYPE);
+        let mut warnings: Vec<String> = Vec::new();
+
+        // ── user ──────────────────────────────────────────────────────────
+        let user_mount = normalize_mount(&text_field(req, "user_mount").unwrap_or_else(|| USERPASS_LOGIN_MOUNT.into()));
+        match auth_types.iter().find(|(p, _)| *p == user_mount) {
+            Some((_, t)) if t == USERPASS_TYPE => {}
+            Some((_, t)) => {
+                return Err(bv_error_response_status!(
+                    400,
+                    &format!("auth/{user_mount} is a {t:?} mount; the report models userpass users only")
+                ))
+            }
+            None => {
+                return Err(bv_error_response_status!(400, &format!("no auth method is enabled at auth/{user_mount}")))
+            }
+        }
+        let username = text_field(req, "username").map(|u| u.trim().to_lowercase()).unwrap_or_default();
+        if !valid_username(&username) {
+            return Err(bv_error_response_status!(400, "`username` is required and must be a valid userpass username"));
+        }
+        let user_record_path = format!("auth/{user_mount}users/{username}");
+        if !caller_acl.explain_capability(&user_record_path, Capability::Read).allowed {
+            return Err(bv_error_response_status!(
+                403,
+                &format!("permission denied: the caller has no `read` capability on {user_record_path}")
+            ));
+        }
+        let view = self
+            .core
+            .router()
+            .matching_view(&format!("auth/{user_mount}"))?
+            .ok_or_else(|| bv_error_response_status!(500, &format!("auth/{user_mount} has no storage view")))?;
+        let user: UserEntry = match view.get(&format!("user/{username}")).await? {
+            Some(raw) => serde_json::from_slice(&raw.value)?,
+            None => {
+                return Err(bv_error_response_status!(404, &format!("unknown user {username:?} on auth/{user_mount}")))
+            }
+        };
+
+        // The login namespace: as requested, else where a login with no
+        // namespace lands (the first assigned namespace, or root).
+        let ns_store = self.resolve_namespace_store()?;
+        let assignment = NsAssignmentStore::new(self.core.as_ref())?.get(USERPASS_LOGIN_MOUNT, &username).await?;
+        let login_ns = match text_field(req, "login_namespace") {
+            Some(raw) => crate::kernel_api::namespace::normalize_path(&raw)?,
+            None => assignment
+                .as_ref()
+                .and_then(|a| default_login_namespace(&a.namespaces))
+                .map(str::to_string)
+                .unwrap_or_default(),
+        };
+        let login_ns_record = ns_store
+            .get_by_path(&login_ns)
+            .await?
+            .ok_or_else(|| bv_error_response_status!(404, &format!("no such namespace: {login_ns:?}")))?;
+        if let Some(a) = assignment.as_ref().filter(|a| !namespace_allowed(&a.namespaces, &login_ns)) {
+            return Err(bv_error_response_status!(
+                400,
+                &format!(
+                    "user {username:?} may not log in to namespace {} (namespace assignment: {})",
+                    ns_label(&login_ns),
+                    a.namespaces.iter().map(|n| ns_label(n)).collect::<Vec<_>>().join(", ")
+                )
+            ));
+        }
+
+        // Group expansion as the login runs it, but a failure is an error
+        // here: a report silently missing group policies would mislead.
+        let direct = user.policies.clone();
+        let expanded = match VaultCtx::identity(self.core.as_ref()) {
+            Some(identity) => identity
+                .expand_group_policies(crate::kernel_api::identity::GroupKind::User, &username, &direct, &login_ns)
+                .await
+                .map_err(|e| {
+                    bv_error_response_status!(
+                        500,
+                        &format!("identity group expansion failed for {username:?}: {e}; no report was produced")
+                    )
+                })?,
+            None => direct.clone(),
+        };
+        let group_policies: Vec<String> = expanded.iter().filter(|p| !direct.contains(p)).cloned().collect();
+        let (user_policies, user_root_refusal) =
+            issued_policies(login_token_policies(&user.token_policies, &expanded), user.token_no_default_policy);
+
+        // Read-only: a login would create the entity, the report does not.
+        let entity_id = match self.get_module::<IdentityModule>("identity").ok().and_then(|m| m.entity_store()) {
+            Some(store) => store.get_by_alias_ns(USERPASS_LOGIN_MOUNT, &username, &login_ns).await?.map(|e| e.id),
+            None => None,
+        };
+        if entity_id.is_none() {
+            warnings.push(format!(
+                "user {username:?} has no identity entity in namespace {} yet (a login creates one); owner-scoped \
+                 rules and entity templates are evaluated without it",
+                ns_label(&login_ns)
+            ));
+        }
+        let locked = user.locked_until > chrono::Utc::now().timestamp();
+        if locked {
+            warnings.push(format!("user {username:?} is locked out after failed logins; the lock expires on its own"));
+        }
+
+        let child_visible = token_binding::login_child_visible(&self.core, &login_ns).await;
+        let mut user_auth = Auth {
+            display_name: username.clone(),
+            policies: user_policies.clone(),
+            token_policies: user_policies.clone(),
+            ..Default::default()
+        };
+        user_auth.metadata.insert("username".into(), username.clone());
+        user_auth.metadata.insert("mount_path".into(), USERPASS_LOGIN_MOUNT.into());
+        if let Some(id) = entity_id.as_ref() {
+            user_auth.metadata.insert("entity_id".into(), id.clone());
+        }
+        token_binding::stamp_binding(&mut user_auth.metadata, &login_ns, &login_ns_record.uuid, child_visible);
+        let user_refused =
+            if user.disabled { Some(format!("user {username:?} is disabled")) } else { user_root_refusal };
+
+        let mut profiles = vec![Profile {
+            name: "user",
+            auth: user_auth,
+            binding_ns: login_ns.clone(),
+            child_visible,
+            refused: user_refused.clone(),
+        }];
+
+        // ── machine ───────────────────────────────────────────────────────
+        let machine_id = text_field(req, "machine_id").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        let mut machine_subject = Value::Null;
+        if let Some(machine_id) = machine_id {
+            if !valid_machine_id(&machine_id) {
+                return Err(bv_error_response_status!(400, "`machine_id` must be the machine's 64-character hex id"));
+            }
+            let machine_mount =
+                normalize_mount(&text_field(req, "machine_mount").unwrap_or_else(|| "ferrogate/".to_string()));
+            if !auth_types.iter().any(|(p, t)| *p == machine_mount && t == FERROGATE_TYPE) {
+                return Err(bv_error_response_status!(
+                    400,
+                    &format!(
+                        "machine authentication (FerroGate) is not enabled at auth/{machine_mount}; omit `machine_id` \
+                         to report the user alone"
+                    )
+                ));
+            }
+            let preview = self
+                .machine_login_preview(
+                    req,
+                    &machine_mount,
+                    &machine_id,
+                    &username,
+                    &user_policies,
+                    &login_ns,
+                    &entity_id,
+                )
+                .await?;
+            let field = |k: &str| preview.get(k).cloned().unwrap_or(Value::Null);
+            let status = field("status").as_str().unwrap_or_default().to_string();
+            let approved = field("approved").as_bool().unwrap_or(false);
+            let require_user_token = field("require_user_token").as_bool().unwrap_or(false);
+            let spiffe_id = field("spiffe_id").as_str().unwrap_or_default().to_string();
+            machine_subject = json!({
+                "mount": machine_mount,
+                "id": machine_id,
+                "spiffe_id": spiffe_id,
+                "status": status,
+                "require_user_token": require_user_token,
+                "approved_policies": field("machine_policies"),
+            });
+            let not_approved = (!approved)
+                .then(|| format!("machine status is {status:?}; FerroGate refuses its logins until it is approved"));
+            let machine_only_refusal = require_user_token
+                .then(|| "the FerroGate mount requires a user token (require_user_token)".to_string());
+
+            for (name, key, extra_refusal) in [
+                ("machine", "machine_session", machine_only_refusal),
+                ("effective", "combined_session", user_refused.clone()),
+            ] {
+                let session = field(key);
+                let metadata: HashMap<String, String> = session
+                    .get("metadata")
+                    .and_then(Value::as_object)
+                    .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+                    .unwrap_or_default();
+                let (policies, root_refusal) = issued_policies(strings(session.get("policies")), false);
+                let (binding_ns, child_visible) = token_binding::binding_from_metadata(&metadata);
+                let auth = Auth {
+                    display_name: spiffe_id.clone(),
+                    policies: policies.clone(),
+                    token_policies: policies,
+                    metadata,
+                    ..Default::default()
+                };
+                let refused = not_approved.clone().or(extra_refusal).or(root_refusal);
+                profiles.push(Profile { name, auth, binding_ns, child_visible, refused });
+            }
+        }
+
+        // ── evaluation ────────────────────────────────────────────────────
+        let mut namespaces = ns_store.list_all().await?;
+        namespaces.retain(|ns| {
+            scope_ns.is_empty() || ns.path == scope_ns || token_binding::is_descendant(&ns.path, &scope_ns)
+        });
+        namespaces.sort_by(|a, b| a.path.cmp(&b.path));
+
+        // The ACL each profile is authorized with on header-scoped paths: the
+        // pipeline builds it with no request namespace, and skips the binding
+        // check for those paths.
+        let mut global: Vec<Option<ACL>> = Vec::with_capacity(profiles.len());
+        for p in &profiles {
+            global.push(match p.refused {
+                Some(_) => None,
+                None => self.evaluate_profile(&policy_store, p, "", true).await?.acl,
+            });
+        }
+
+        let mut ns_rows = Vec::with_capacity(namespaces.len());
+        for ns in &namespaces {
+            let mounts = self.report_mounts(&ns.uuid, &ns.path).await?;
+            let mut evals: Vec<NsEval> = Vec::with_capacity(profiles.len());
+            for p in &profiles {
+                evals.push(self.evaluate_profile(&policy_store, p, &ns.path, false).await?);
+            }
+
+            let mut status = Map::new();
+            for (p, e) in profiles.iter().zip(&evals) {
+                status.insert(
+                    p.name.into(),
+                    json!({
+                        "operable": e.operable,
+                        "via": e.via,
+                        "evaluated_policies": e.evaluated,
+                        "missing_policies": e.missing,
+                    }),
+                );
+            }
+
+            let mut mount_rows = Vec::with_capacity(mounts.len());
+            for m in &mounts {
+                let mut results = Map::new();
+                for (i, p) in profiles.iter().enumerate() {
+                    let acl = if m.global { global[i].as_ref() } else { evals[i].acl.as_ref() };
+                    results.insert(p.name.into(), mount_result(acl, &m.qualified));
+                }
+                mount_rows.push(json!({
+                    "path": m.path,
+                    "qualified_path": m.qualified,
+                    "kind": m.kind,
+                    "type": m.logical_type,
+                    "global": m.global,
+                    "results": results,
+                }));
+            }
+
+            ns_rows.push(json!({ "path": ns.path, "profiles": status, "mounts": mount_rows }));
+        }
+
+        let profile_rows: Vec<Value> = profiles
+            .iter()
+            .map(|p| {
+                json!({
+                    "name": p.name,
+                    "policies": p.auth.policies,
+                    "binding_namespace": p.binding_ns,
+                    "child_visible": p.child_visible,
+                    "refused": p.refused,
+                })
+            })
+            .collect();
+
+        let data = json!({
+            "scope_namespace": scope_ns,
+            "machine_auth_available": machine_auth_available,
+            "subject": {
+                "user": {
+                    "mount": user_mount,
+                    "username": username,
+                    "login_namespace": login_ns,
+                    "entity_id": entity_id,
+                    "disabled": user.disabled,
+                    "locked": locked,
+                    "direct_policies": direct,
+                    "group_policies": group_policies,
+                    "token_policies": user_policies,
+                },
+                "machine": machine_subject,
+            },
+            "profiles": profile_rows,
+            "warnings": warnings,
+            "namespaces": ns_rows,
+        });
+        Ok(Some(Response::data_response(data.as_object().cloned())))
+    }
+
+    /// Every auth mount as `(path, type)`, e.g. `("userpass/", "userpass")`.
+    fn auth_mount_types(&self) -> Result<Vec<(String, String)>, RvError> {
+        let auth_module = self.get_module::<AuthModule>("auth")?;
+        let entries = auth_module.mounts_router.entries.read()?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries.values() {
+            let me = entry.read()?;
+            out.push((me.path.clone(), me.logical_type.clone()));
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// The mounts of one namespace, as the ACL sees their paths; the root
+    /// namespace also carries the auth mounts, which are global.
+    async fn report_mounts(&self, ns_uuid: &str, ns_path: &str) -> Result<Vec<MountRow>, RvError> {
+        let mut rows = Vec::new();
+        if ns_path.is_empty() {
+            {
+                let mounts_router = self.core.mounts_router();
+                let entries = mounts_router.entries.read()?;
+                for entry in entries.values() {
+                    let me = entry.read()?;
+                    rows.push(MountRow {
+                        path: me.path.clone(),
+                        qualified: me.path.clone(),
+                        kind: "secret",
+                        logical_type: me.logical_type.clone(),
+                        global: is_header_scoped_path(&me.path),
+                    });
+                }
+            }
+            for (path, logical_type) in self.auth_mount_types()? {
+                rows.push(MountRow {
+                    qualified: format!("auth/{path}"),
+                    path,
+                    kind: "auth",
+                    logical_type,
+                    global: true,
+                });
+            }
+        } else {
+            let registry = self.namespace_registry()?;
+            for (mount_path, logical_type, _) in registry.list_mounts(self.core.clone(), ns_uuid, ns_path).await? {
+                rows.push(MountRow {
+                    qualified: format!("{ns_path}/{mount_path}"),
+                    path: mount_path,
+                    kind: "secret",
+                    logical_type,
+                    global: false,
+                });
+            }
+        }
+        // Secret engines first, then auth methods; each by path.
+        rows.sort_by(|a, b| b.kind.cmp(a.kind).then_with(|| a.path.cmp(&b.path)));
+        Ok(rows)
+    }
+
+    /// `profile`'s standing in namespace `ns`: whether the pipeline would let
+    /// its token operate there and, if so, the ACL `build_acl` builds for a
+    /// request addressed there. `global` builds the ACL for a request with no
+    /// namespace (header-scoped paths), which binding enforcement skips.
+    async fn evaluate_profile(
+        &self,
+        store: &PolicyStore,
+        profile: &Profile,
+        ns: &str,
+        global: bool,
+    ) -> Result<NsEval, RvError> {
+        let refused = NsEval { operable: false, via: "login_refused", acl: None, evaluated: vec![], missing: vec![] };
+        if profile.refused.is_some() {
+            return Ok(refused);
+        }
+        let auth = &profile.auth;
+        let via = if global {
+            "binding"
+        } else if auth.policies.iter().any(|p| p == "root") {
+            "root_policy"
+        } else if token_binding::token_operable(auth, ns) {
+            if profile.binding_ns == ns {
+                "binding"
+            } else {
+                "child_visible"
+            }
+        } else if token_binding::token_operable_checked(&self.core, auth, ns).await.map_err(|e| {
+            bv_error_response_status!(
+                500,
+                &format!("the namespace assignment could not be read for namespace {}: {e}", ns_label(ns))
+            )
+        })? {
+            "assignment"
+        } else {
+            return Ok(NsEval { via: "not_operable", ..refused });
+        };
+
+        let request_ns = if ns.is_empty() { None } else { Some(ns) };
+        let (acl, resolution) =
+            store.new_acl_in_namespace(&auth.policies, None, auth, request_ns, &profile.binding_ns, None).await?;
+        // As the policy dry-run reports it: a missing `default` in a non-root
+        // binding is not missing; the injected `namespace-self` /
+        // `namespace-shared` pair stands in for it.
+        let substituted_default = !profile.binding_ns.is_empty()
+            && resolution.unresolved.iter().any(|n| n == policy_store::DEFAULT_POLICY_NAME);
+        let mut evaluated: Vec<String> =
+            auth.policies.iter().filter(|n| !resolution.unresolved.contains(n)).cloned().collect();
+        if !profile.binding_ns.is_empty() {
+            evaluated.push("namespace-self".into());
+            evaluated.push("namespace-shared".into());
+        } else if resolution.request_ns_shared {
+            evaluated.push("namespace-shared".into());
+        }
+        let missing = resolution
+            .unresolved
+            .into_iter()
+            .filter(|n| !(substituted_default && n == policy_store::DEFAULT_POLICY_NAME))
+            .collect();
+        Ok(NsEval { operable: true, via, acl: Some(acl), evaluated, missing })
+    }
+
+    /// FerroGate's own answer to "what would this machine's logins carry",
+    /// read as the caller so its gate (sudo on the machine routes) applies.
+    #[allow(clippy::too_many_arguments)]
+    async fn machine_login_preview(
+        &self,
+        caller: &Request,
+        mount: &str,
+        machine_id: &str,
+        username: &str,
+        user_policies: &[String],
+        user_namespace: &str,
+        user_entity_id: &Option<String>,
+    ) -> Result<Map<String, Value>, RvError> {
+        let path = format!("auth/{mount}v2/machines/{machine_id}/login-preview");
+        let mut body = Map::new();
+        body.insert("username".into(), Value::String(username.to_string()));
+        body.insert("user_policies".into(), string_array(user_policies));
+        body.insert("user_namespace".into(), Value::String(user_namespace.to_string()));
+        body.insert("user_entity_id".into(), Value::String(user_entity_id.clone().unwrap_or_default()));
+        let mut sub = Request::new(path.clone());
+        sub.operation = Operation::Write;
+        sub.client_token = caller.client_token.clone();
+        sub.body = Some(body);
+        // An MCP tool call keeps its dispatcher marking and audit block, as in
+        // the namespace-transfer steps.
+        sub.mcp_dispatch = caller.mcp_dispatch;
+        sub.mcp_audit = caller.mcp_audit.clone();
+        match VaultCtx::handle_request(self.core.as_ref(), &mut sub).await {
+            Ok(Some(resp)) => resp.data.ok_or_else(|| {
+                bv_error_response_status!(502, &format!("{path} returned no data; no report was produced"))
+            }),
+            Ok(None) => Err(bv_error_response_status!(404, &format!("unknown machine {machine_id} on auth/{mount}"))),
+            Err(RvError::ErrPermissionDenied) => Err(bv_error_response_status!(
+                403,
+                &format!("permission denied: the caller may not preview machine logins ({path} needs sudo)")
+            )),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// One profile's answer for one mount. `acl` is `None` when the profile cannot
+/// reach the mount (namespace not operable, or no login would mint it).
+fn mount_result(acl: Option<&ACL>, qualified: &str) -> Value {
+    let Some(acl) = acl else {
+        return json!({
+            "reachable": false,
+            "capabilities": [],
+            "visible": false,
+            "granted_below": [],
+            "conditional": false,
+            "rules": [],
+        });
+    };
+    let rules = acl.rules_under_mount(qualified);
+    // A summary of the rule list, not a verdict: what some ungated rule under
+    // the mount grants. Verdicts are `capabilities` (the mount path itself).
+    let granted_below = canonical_caps(
+        rules
+            .iter()
+            .filter(|r| r.qualifier.is_none() && !r.capabilities.iter().any(|c| c == "deny"))
+            .flat_map(|r| r.capabilities.iter().cloned()),
+    );
+    let conditional = rules.iter().any(|r| r.qualifier.is_some());
+    let rule_rows: Vec<Value> = rules
+        .iter()
+        .map(|r| {
+            json!({
+                "path": r.path,
+                "kind": r.kind.as_str(),
+                "capabilities": r.capabilities,
+                "policies": r.policies,
+                "qualifier": r.qualifier,
+            })
+        })
+        .collect();
+    json!({
+        "reachable": true,
+        "capabilities": acl.capabilities(qualified),
+        "visible": acl.has_mount_access(qualified),
+        "granted_below": granted_below,
+        "conditional": conditional,
+        "rules": rule_rows,
+    })
+}
+
+/// `sys/permission-report` end to end, through `Core::handle_request` with real
+/// tokens, userpass users, identity groups, namespaces and FerroGate machines.
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Arc};
+
+    use serde_json::{json, Value};
+
+    use crate::{
+        core::Core,
+        errors::RvError,
+        logical::{Operation, Request, Response},
+        test_utils::new_unseal_test_bastion_vault,
+    };
+
+    const PASSWORD: &str = "hunter22XX!report";
+    const NS_HEADER: &str = "x-bastionvault-namespace";
+
+    #[maybe_async::maybe_async]
+    async fn send(
+        core: &Arc<Core>,
+        token: &str,
+        op: Operation,
+        path: &str,
+        ns: Option<&str>,
+        body: Value,
+    ) -> Result<Option<Response>, RvError> {
+        let mut req = Request::new(path);
+        req.operation = op;
+        req.client_token = token.to_string();
+        req.body = body.as_object().cloned();
+        if let Some(ns) = ns {
+            req.headers = Some(HashMap::from([(NS_HEADER.to_string(), ns.to_string())]));
+        }
+        core.handle_request(&mut req).await
+    }
+
+    /// `send`, which must succeed; the response data.
+    #[maybe_async::maybe_async]
+    async fn ok(core: &Arc<Core>, token: &str, op: Operation, path: &str, ns: Option<&str>, body: Value) -> Value {
+        let resp = send(core, token, op, path, ns, body).await.unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        resp.and_then(|r| r.data).map(Value::Object).unwrap_or(Value::Null)
+    }
+
+    #[maybe_async::maybe_async]
+    async fn policy(core: &Arc<Core>, root: &str, ns: Option<&str>, name: &str, hcl: &str) {
+        ok(core, root, Operation::Write, &format!("sys/policies/acl/{name}"), ns, json!({ "policy": hcl })).await;
+    }
+
+    #[maybe_async::maybe_async]
+    async fn user(core: &Arc<Core>, root: &str, name: &str, policies: &str) {
+        let body = json!({ "password": PASSWORD, "policies": policies });
+        ok(core, root, Operation::Write, &format!("auth/userpass/users/{name}"), None, body).await;
+    }
+
+    #[maybe_async::maybe_async]
+    async fn report(core: &Arc<Core>, token: &str, body: Value) -> Result<Value, RvError> {
+        let resp = send(core, token, Operation::Write, "sys/permission-report", None, body).await?;
+        Ok(resp.and_then(|r| r.data).map(Value::Object).unwrap_or(Value::Null))
+    }
+
+    /// Root vault with userpass, a `grp/` and an `mkv/` KV mount, and these
+    /// policies: `p-user` (`secret/*` read+list), `p-group` (`grp/*` read),
+    /// `p-machine` (`mkv/*` read), `p-deny` (`secret/*` deny).
+    #[maybe_async::maybe_async]
+    async fn vault(name: &str) -> (bastion_vault::BastionVault, Arc<Core>, String) {
+        let (bvault, core, root) = new_unseal_test_bastion_vault(name).await;
+        ok(&core, &root, Operation::Write, "sys/auth/userpass", None, json!({ "type": "userpass" })).await;
+        for m in ["grp", "mkv"] {
+            ok(&core, &root, Operation::Write, &format!("sys/mounts/{m}"), None, json!({ "type": "kv" })).await;
+        }
+        policy(&core, &root, None, "p-user", r#"path "secret/*" { capabilities = ["read", "list"] }"#).await;
+        policy(&core, &root, None, "p-group", r#"path "grp/*" { capabilities = ["read"] }"#).await;
+        policy(&core, &root, None, "p-machine", r#"path "mkv/*" { capabilities = ["read"] }"#).await;
+        policy(&core, &root, None, "p-deny", r#"path "secret/*" { capabilities = ["deny"] }"#).await;
+        (bvault, core, root)
+    }
+
+    fn namespace<'a>(report: &'a Value, ns: &str) -> &'a Value {
+        report["namespaces"]
+            .as_array()
+            .and_then(|a| a.iter().find(|n| n["path"] == ns))
+            .unwrap_or_else(|| panic!("namespace {ns:?} missing from {report}"))
+    }
+
+    fn mount<'a>(report: &'a Value, ns: &str, path: &str) -> &'a Value {
+        namespace(report, ns)["mounts"]
+            .as_array()
+            .and_then(|a| a.iter().find(|m| m["path"] == path))
+            .unwrap_or_else(|| panic!("mount {path:?} missing from namespace {ns:?}"))
+    }
+
+    fn caps(mount: &Value, profile: &str) -> Vec<String> {
+        mount["results"][profile]["capabilities"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    }
+
+    fn names(v: &Value) -> Vec<String> {
+        v.as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect()).unwrap_or_default()
+    }
+
+    fn status(r: &Result<Value, RvError>) -> Option<(u16, String)> {
+        match r {
+            Err(RvError::ErrResponseStatus(s, m)) => Some((*s, m.clone())),
+            _ => None,
+        }
+    }
+
+    /// A token carrying `policy` (and `default`).
+    #[maybe_async::maybe_async]
+    async fn mint(core: &Arc<Core>, root: &str, policy: &str) -> String {
+        let body = json!({ "policies": [policy] });
+        let resp = send(core, root, Operation::Write, "auth/token/create", None, body).await.unwrap().unwrap();
+        resp.auth.expect("token create returns an auth block").client_token
+    }
+
+    #[maybe_async::maybe_async]
+    async fn register_machine(core: &Arc<Core>, root: &str, host: &str, policies: Option<&str>) -> String {
+        let body = json!({ "spiffe_id": format!("spiffe://test.local/host/{host}") });
+        let id = ok(core, root, Operation::Write, "auth/ferrogate/register", None, body).await["id"]
+            .as_str()
+            .expect("register returns the machine id")
+            .to_string();
+        if let Some(policies) = policies {
+            let path = format!("auth/ferrogate/machines/{id}/approve");
+            send(core, root, Operation::Write, &path, None, json!({ "policies": policies })).await.unwrap();
+        }
+        id
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn user_report_lists_capabilities_rules_and_group_policies() {
+        let (_bv, core, root) = vault("permission_report_user").await;
+        user(&core, &root, "alice", "p-user").await;
+        let body = json!({ "members": "alice", "policies": "p-group" });
+        ok(&core, &root, Operation::Write, "identity/group/user/devs", None, body).await;
+
+        let r = report(&core, &root, json!({ "username": "alice" })).await.unwrap();
+        assert_eq!(r["subject"]["user"]["login_namespace"], "");
+        assert_eq!(names(&r["subject"]["user"]["direct_policies"]), vec!["p-user"]);
+        assert_eq!(names(&r["subject"]["user"]["group_policies"]), vec!["p-group"]);
+        let issued = names(&r["subject"]["user"]["token_policies"]);
+        for p in ["p-user", "p-group", "default"] {
+            assert!(issued.contains(&p.to_string()), "{p} must be issued: {issued:?}");
+        }
+        let profile_names: Vec<&str> =
+            r["profiles"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        assert_eq!(profile_names, ["user"]);
+        assert_eq!(namespace(&r, "")["profiles"]["user"]["via"], "binding");
+
+        let secret = mount(&r, "", "secret/");
+        let c = caps(secret, "user");
+        assert!(c.contains(&"read".to_string()) && c.contains(&"list".to_string()), "secret/: {c:?}");
+        let rule = secret["results"]["user"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["path"] == "secret/*")
+            .expect("the p-user rule is listed");
+        assert_eq!(names(&rule["policies"]), vec!["p-user"]);
+
+        assert!(caps(mount(&r, "", "grp/"), "user").contains(&"read".to_string()), "group policy reaches grp/");
+        assert_eq!(caps(mount(&r, "", "mkv/"), "user"), vec!["deny"]);
+        let auth = mount(&r, "", "userpass/");
+        assert_eq!(auth["kind"], "auth");
+        assert_eq!(auth["qualified_path"], "auth/userpass/");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn a_deny_rule_wins_over_a_grant_on_the_same_path() {
+        let (_bv, core, root) = vault("permission_report_deny").await;
+        user(&core, &root, "bob", "p-user,p-deny").await;
+        let r = report(&core, &root, json!({ "username": "bob" })).await.unwrap();
+        let secret = mount(&r, "", "secret/");
+        assert_eq!(caps(secret, "user"), vec!["deny"]);
+        assert!(names(&secret["results"]["user"]["granted_below"]).is_empty(), "a deny rule grants nothing below");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn machine_report_shows_user_machine_and_the_intersection() {
+        let (_bv, core, root) = vault("permission_report_machine").await;
+        ok(&core, &root, Operation::Write, "sys/auth/ferrogate", None, json!({ "type": "ferrogate" })).await;
+        user(&core, &root, "carol", "p-user").await;
+        let id = register_machine(&core, &root, "a", Some("p-user,p-machine")).await;
+
+        let opts = ok(&core, &root, Operation::Read, "sys/permission-report", None, Value::Null).await;
+        assert_eq!(opts["machine_auth_available"], true);
+        assert_eq!(names(&opts["machine_mounts"]), vec!["ferrogate/"]);
+
+        let r = report(&core, &root, json!({ "username": "carol", "machine_id": id })).await.unwrap();
+        let profiles: Vec<&Value> = r["profiles"].as_array().unwrap().iter().collect();
+        assert_eq!(
+            profiles.iter().map(|p| p["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["user", "machine", "effective"]
+        );
+        let effective = names(&profiles[2]["policies"]);
+        assert!(effective.contains(&"p-user".to_string()) && !effective.contains(&"p-machine".to_string()));
+        assert!(names(&profiles[1]["policies"]).contains(&"p-machine".to_string()));
+        assert_eq!(r["subject"]["machine"]["status"], "approved");
+
+        let mkv = mount(&r, "", "mkv/");
+        assert!(caps(mkv, "machine").contains(&"read".to_string()), "the machine alone reads mkv/");
+        assert_eq!(caps(mkv, "user"), vec!["deny"]);
+        assert_eq!(caps(mkv, "effective"), vec!["deny"], "the user lacks p-machine, so the combined login drops it");
+        assert!(caps(mount(&r, "", "secret/"), "effective").contains(&"read".to_string()));
+
+        // A machine that is not approved reaches nothing, alone or combined.
+        let pending = register_machine(&core, &root, "b", None).await;
+        let r = report(&core, &root, json!({ "username": "carol", "machine_id": pending })).await.unwrap();
+        assert!(r["profiles"][1]["refused"].as_str().unwrap_or_default().contains("pending"));
+        let secret = mount(&r, "", "secret/");
+        assert_eq!(secret["results"]["effective"]["reachable"], false);
+        assert_eq!(secret["results"]["user"]["reachable"], true);
+
+        // An unknown machine is an explicit 404.
+        let unknown = "0".repeat(64);
+        let e = report(&core, &root, json!({ "username": "carol", "machine_id": unknown })).await;
+        assert_eq!(status(&e).map(|s| s.0), Some(404), "{e:?}");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn without_ferrogate_a_machine_is_refused_and_the_flag_is_off() {
+        let (_bv, core, root) = vault("permission_report_no_ferrogate").await;
+        user(&core, &root, "dave", "p-user").await;
+        let opts = ok(&core, &root, Operation::Read, "sys/permission-report", None, Value::Null).await;
+        assert_eq!(opts["machine_auth_available"], false);
+        assert_eq!(names(&opts["user_mounts"]), vec!["userpass/"]);
+
+        let e = report(&core, &root, json!({ "username": "dave", "machine_id": "a".repeat(64) })).await;
+        let (code, msg) = status(&e).expect("an explicit status");
+        assert_eq!(code, 400);
+        assert!(msg.contains("not enabled"), "{msg}");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn unknown_or_malformed_users_are_explicit_errors() {
+        let (_bv, core, root) = vault("permission_report_unknown").await;
+        let e = report(&core, &root, json!({ "username": "nobody" })).await;
+        assert_eq!(status(&e).map(|s| s.0), Some(404), "{e:?}");
+        let e = report(&core, &root, json!({ "username": "../user/x" })).await;
+        assert_eq!(status(&e).map(|s| s.0), Some(400), "{e:?}");
+        let e = report(&core, &root, json!({ "username": "x", "user_mount": "token" })).await;
+        assert_eq!(status(&e).map(|s| s.0), Some(400), "{e:?}");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn namespace_policies_apply_only_in_their_namespace() {
+        let (_bv, core, root) = vault("permission_report_namespace").await;
+        ok(&core, &root, Operation::Write, "sys/namespaces/tenant", None, json!({})).await;
+        policy(&core, &root, Some("tenant"), "t-read", r#"path "tenant/secret/*" { capabilities = ["read", "list"] }"#)
+            .await;
+        user(&core, &root, "erin", "t-read").await;
+
+        let r = report(&core, &root, json!({ "username": "erin", "login_namespace": "tenant" })).await.unwrap();
+        assert_eq!(r["profiles"][0]["binding_namespace"], "tenant");
+        let tenant = namespace(&r, "tenant");
+        assert_eq!(tenant["profiles"]["user"]["operable"], true);
+        assert!(names(&tenant["profiles"]["user"]["evaluated_policies"]).contains(&"t-read".to_string()));
+        let tsecret = mount(&r, "tenant", "secret/");
+        assert_eq!(tsecret["qualified_path"], "tenant/secret/");
+        assert!(caps(tsecret, "user").contains(&"read".to_string()), "{tsecret}");
+
+        // The session is bound to `tenant`: root's mounts are out of reach,
+        // root's header-scoped mounts are not.
+        let root_ns = namespace(&r, "");
+        assert_eq!(root_ns["profiles"]["user"]["operable"], false);
+        assert_eq!(root_ns["profiles"]["user"]["via"], "not_operable");
+        assert_eq!(mount(&r, "", "secret/")["results"]["user"]["reachable"], false);
+        assert_eq!(mount(&r, "", "sys/")["results"]["user"]["reachable"], true);
+
+        // Logged in at root instead, `t-read` resolves nowhere.
+        let r = report(&core, &root, json!({ "username": "erin", "login_namespace": "" })).await.unwrap();
+        assert!(names(&namespace(&r, "")["profiles"]["user"]["missing_policies"]).contains(&"t-read".to_string()));
+        assert_eq!(namespace(&r, "tenant")["profiles"]["user"]["operable"], false);
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn the_caller_needs_sudo_and_read_on_the_user() {
+        let (_bv, core, root) = vault("permission_report_authz").await;
+        user(&core, &root, "frank", "p-user").await;
+        policy(
+            &core,
+            &root,
+            None,
+            "rep-nosudo",
+            r#"path "sys/permission-report" { capabilities = ["read", "update"] }"#,
+        )
+        .await;
+        policy(
+            &core,
+            &root,
+            None,
+            "rep-sudo",
+            r#"path "sys/permission-report" { capabilities = ["read", "update", "sudo"] }"#,
+        )
+        .await;
+        let no_sudo = mint(&core, &root, "rep-nosudo").await;
+        let e = report(&core, &no_sudo, json!({ "username": "frank" })).await;
+        assert!(e.is_err(), "without sudo the report is refused: {e:?}");
+
+        let sudo = mint(&core, &root, "rep-sudo").await;
+        let e = report(&core, &sudo, json!({ "username": "frank" })).await;
+        let (code, msg) = status(&e).expect("an explicit status");
+        assert_eq!(code, 403);
+        assert!(msg.contains("auth/userpass/users/frank"), "{msg}");
+    }
+}

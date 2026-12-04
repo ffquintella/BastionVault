@@ -43,6 +43,10 @@ const AuditPage = lazyPage(() => import("./routes/AuditPage"), "AuditPage");
 const RecordingsPage = lazyPage(() => import("./routes/RecordingsPage"), "RecordingsPage");
 const RustionLiveSessionsPage = lazyPage(() => import("./routes/RustionLiveSessionsPage"), "RustionLiveSessionsPage");
 const PoliciesPage = lazyPage(() => import("./routes/PoliciesPage"), "PoliciesPage");
+const PermissionValidatorPage = lazyPage(
+  () => import("./routes/PermissionValidatorPage"),
+  "PermissionValidatorPage",
+);
 const NamespacesPage = lazyPage(() => import("./routes/NamespacesPage"), "NamespacesPage");
 const MountsPage = lazyPage(() => import("./routes/MountsPage"), "MountsPage");
 const SettingsPage = lazyPage(() => import("./routes/SettingsPage"), "SettingsPage");
@@ -190,6 +194,10 @@ export default function App() {
             <Route
               path="/policies"
               element={<ProtectedRoute><PoliciesPage /></ProtectedRoute>}
+            />
+            <Route
+              path="/permission-validator"
+              element={<ProtectedRoute><PermissionValidatorPage /></ProtectedRoute>}
             />
             <Route
               path="/mounts"

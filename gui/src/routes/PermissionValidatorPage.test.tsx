@@ -1,0 +1,258 @@
+/**
+ * Permission validator page (T573, features/permission-validator.md): the
+ * pickers follow the server's options (no machine picker without FerroGate),
+ * Validate sends the selection to `permission_report`, and the report renders
+ * per namespace and mount with the user / machine / effective views.
+ */
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { render, screen, waitFor, within, fireEvent } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+
+const mockInvoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => mockInvoke(...args),
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: () => Promise.resolve(() => {}),
+  emit: () => Promise.resolve(),
+}));
+
+import { PermissionValidatorPage } from "./PermissionValidatorPage";
+
+const MACHINE_ID = "a".repeat(64);
+
+const result = (capabilities: string[], extra: Record<string, unknown> = {}) => ({
+  reachable: true,
+  capabilities,
+  visible: !capabilities.includes("deny"),
+  granted_below: capabilities.filter((c) => c !== "deny"),
+  conditional: false,
+  rules: [],
+  ...extra,
+});
+
+const UNREACHABLE = {
+  reachable: false,
+  capabilities: [],
+  visible: false,
+  granted_below: [],
+  conditional: false,
+  rules: [],
+};
+
+const REPORT = {
+  scope_namespace: "",
+  machine_auth_available: true,
+  subject: {
+    user: {
+      mount: "userpass/",
+      username: "alice",
+      login_namespace: "",
+      entity_id: "e-1",
+      disabled: false,
+      locked: false,
+      direct_policies: ["p-user"],
+      group_policies: ["p-group"],
+      token_policies: ["p-user", "p-group", "default"],
+    },
+    machine: {
+      mount: "ferrogate/",
+      id: MACHINE_ID,
+      spiffe_id: "spiffe://test/host/1",
+      status: "approved",
+      require_user_token: false,
+      approved_policies: ["p-user", "p-machine"],
+    },
+  },
+  profiles: [
+    { name: "user", policies: ["p-user", "p-group", "default"], binding_namespace: "", child_visible: false, refused: null },
+    { name: "machine", policies: ["p-user", "p-machine", "default"], binding_namespace: "", child_visible: false, refused: null },
+    { name: "effective", policies: ["p-user", "default"], binding_namespace: "", child_visible: false, refused: null },
+  ],
+  warnings: ["user \"alice\" is locked out after failed logins; the lock expires on its own"],
+  namespaces: [
+    {
+      path: "",
+      profiles: {
+        user: { operable: true, via: "binding", evaluated_policies: ["p-user"], missing_policies: [] },
+        machine: { operable: true, via: "binding", evaluated_policies: ["p-machine"], missing_policies: [] },
+        effective: { operable: true, via: "binding", evaluated_policies: ["p-user"], missing_policies: [] },
+      },
+      mounts: [
+        {
+          path: "secret/",
+          qualified_path: "secret/",
+          kind: "secret",
+          type: "kv-v2",
+          global: false,
+          results: {
+            user: result(["read", "list"], {
+              rules: [{ path: "secret/*", kind: "prefix", capabilities: ["read", "list"], policies: ["p-user"], qualifier: null }],
+            }),
+            machine: result(["read", "list"]),
+            effective: result(["read", "list"]),
+          },
+        },
+        {
+          path: "mkv/",
+          qualified_path: "mkv/",
+          kind: "secret",
+          type: "kv",
+          global: false,
+          results: { user: result(["deny"]), machine: result(["read"]), effective: result(["deny"]) },
+        },
+      ],
+    },
+    {
+      path: "tenant",
+      profiles: {
+        user: { operable: false, via: "not_operable", evaluated_policies: [], missing_policies: [] },
+        machine: { operable: false, via: "not_operable", evaluated_policies: [], missing_policies: [] },
+        effective: { operable: false, via: "not_operable", evaluated_policies: [], missing_policies: [] },
+      },
+      mounts: [
+        {
+          path: "secret/",
+          qualified_path: "tenant/secret/",
+          kind: "secret",
+          type: "kv-v2",
+          global: false,
+          results: { user: UNREACHABLE, machine: UNREACHABLE, effective: UNREACHABLE },
+        },
+      ],
+    },
+  ],
+};
+
+function serve(opts: { machineAuth: boolean; report?: unknown; reportError?: string }) {
+  mockInvoke.mockImplementation((cmd: string) => {
+    switch (cmd) {
+      case "permission_report_options":
+        return Promise.resolve({
+          user_mounts: ["userpass/"],
+          machine_mounts: opts.machineAuth ? ["ferrogate/"] : [],
+          machine_auth_available: opts.machineAuth,
+        });
+      case "list_users":
+        return Promise.resolve({ users: ["alice", "bob"] });
+      case "list_namespaces":
+        return Promise.resolve({ namespaces: ["tenant"] });
+      case "ferrogate_list_machines":
+        return Promise.resolve([{ id: MACHINE_ID, spiffe_id: "spiffe://test/host/1", status: "approved", policies: [] }]);
+      case "permission_report":
+        return opts.reportError ? Promise.reject(opts.reportError) : Promise.resolve(opts.report ?? REPORT);
+      default:
+        return Promise.resolve(null);
+    }
+  });
+}
+
+function renderPage() {
+  return render(
+    <MemoryRouter>
+      <PermissionValidatorPage />
+    </MemoryRouter>,
+  );
+}
+
+function reportCalls() {
+  return mockInvoke.mock.calls.filter(([cmd]) => cmd === "permission_report");
+}
+
+beforeEach(() => {
+  mockInvoke.mockReset();
+});
+
+describe("PermissionValidatorPage", () => {
+  it("hides the machine picker when FerroGate is not enabled", async () => {
+    serve({ machineAuth: false });
+    renderPage();
+    await screen.findByLabelText("User");
+    await waitFor(() => expect(screen.getByLabelText("User")).toHaveValue("alice"));
+    expect(screen.queryByLabelText("Machine (FerroGate)")).not.toBeInTheDocument();
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "ferrogate_list_machines")).toBe(false);
+  });
+
+  it("sends the user, login namespace and machine, and renders the effective view", async () => {
+    serve({ machineAuth: true });
+    renderPage();
+    const machine = await screen.findByLabelText("Machine (FerroGate)");
+    await waitFor(() => expect(within(machine).getByText(/spiffe:\/\/test\/host\/1/)).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText("User")).toHaveValue("alice"));
+    fireEvent.change(machine, { target: { value: MACHINE_ID } });
+    fireEvent.change(screen.getByLabelText("Login namespace"), { target: { value: "__root__" } });
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+
+    await screen.findByText("Namespace (root)");
+    expect(reportCalls()).toHaveLength(1);
+    expect(reportCalls()[0][1]).toMatchObject({
+      userMount: "userpass/",
+      username: "alice",
+      loginNamespace: "",
+      machineMount: "ferrogate/",
+      machineId: MACHINE_ID,
+    });
+
+    // The effective view is selected when a machine was reported.
+    expect(screen.getByRole("tab", { name: "Effective (machine + user)" })).toHaveAttribute("aria-selected", "true");
+    const mkv = screen.getByTestId("mount--mkv/");
+    expect(within(mkv).getByText("no access")).toBeInTheDocument();
+
+    // Machine-only view: the machine alone reads mkv/.
+    fireEvent.click(screen.getByRole("tab", { name: "Machine only" }));
+    expect(within(screen.getByTestId("mount--mkv/")).getByText("read")).toBeInTheDocument();
+
+    // Compare: one column per session.
+    fireEvent.click(screen.getByRole("tab", { name: "Compare" }));
+    const row = within(screen.getByTestId("mount--mkv/"));
+    expect(row.getAllByText("no access")).toHaveLength(2);
+    expect(row.getByText("read")).toBeInTheDocument();
+
+    // Unreachable namespace and the warning are shown.
+    expect(within(screen.getByTestId("mount-tenant-secret/")).getAllByText("unreachable").length).toBeGreaterThan(0);
+    expect(screen.getByText(/locked out after failed logins/)).toBeInTheDocument();
+    expect(screen.getByText("From identity groups: p-group")).toBeInTheDocument();
+  });
+
+  it("expands a mount's rules with the granting policy", async () => {
+    serve({ machineAuth: false, report: { ...REPORT, profiles: [REPORT.profiles[0]] } });
+    renderPage();
+    await waitFor(() => expect(screen.getByLabelText("User")).toHaveValue("alice"));
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+    const secret = await screen.findByTestId("mount--secret/");
+    expect(screen.queryByRole("tab", { name: "Compare" })).not.toBeInTheDocument();
+    fireEvent.click(within(secret).getByRole("button", { name: "Rules (1)" }));
+    const rule = screen.getByText("secret/*").closest("tr") as HTMLElement;
+    expect(within(rule).getByText("p-user")).toBeInTheDocument();
+    expect(within(rule).getByText("read")).toBeInTheDocument();
+    expect(reportCalls()[0][1]).toMatchObject({ loginNamespace: null, machineId: null });
+  });
+
+  it("filters mounts and narrows to mounts with access", async () => {
+    serve({ machineAuth: false, report: { ...REPORT, profiles: [REPORT.profiles[0]] } });
+    renderPage();
+    await waitFor(() => expect(screen.getByLabelText("User")).toHaveValue("alice"));
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+    await screen.findByTestId("mount--mkv/");
+
+    fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "kv-v2" } });
+    expect(screen.queryByTestId("mount--mkv/")).not.toBeInTheDocument();
+    expect(screen.getByTestId("mount--secret/")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Filter"), { target: { value: "" } });
+    fireEvent.click(screen.getByLabelText("Only mounts with access"));
+    expect(screen.queryByTestId("mount--mkv/")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("mount-tenant-secret/")).not.toBeInTheDocument();
+    expect(screen.getByTestId("mount--secret/")).toBeInTheDocument();
+  });
+
+  it("shows the server's refusal as an error", async () => {
+    serve({ machineAuth: false, reportError: "permission denied: the caller has no `read` capability" });
+    renderPage();
+    await waitFor(() => expect(screen.getByLabelText("User")).toHaveValue("alice"));
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("permission denied: the caller has no `read` capability");
+    expect(screen.queryByText("Namespace (root)")).not.toBeInTheDocument();
+  });
+});

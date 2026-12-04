@@ -1,0 +1,130 @@
+# Feature: Permission Validator
+
+## Summary
+
+A read-only GUI tool (Admin → **Permission Validator**) and a v2 route behind it
+(`GET|POST /v2/sys/permission-report`) that answer one question: *what can this
+user do, on which mounts, in which namespaces?* The operator picks a userpass
+user and, when machine authentication (FerroGate) is enabled, a machine. The
+server reports, for every namespace in scope and every mount in it (secret
+engines and auth methods), what three sessions may do:
+
+| Profile | Session modelled |
+|---|---|
+| `user` | the token a userpass (or FIDO2) login of the user would get |
+| `machine` | the token a machine-only FerroGate login would get |
+| `effective` | the combined machine+user FerroGate login: the intersection |
+
+Showing the three side by side is the point: a request the combined session is
+refused can be traced to the user, to the machine, or to the intersection.
+
+## Motivation
+
+- `sys/capabilities-self` reports only the caller's own token. There was no way
+  to ask "what would *this* user get" without logging in as them.
+- The combined FerroGate login keeps only policies present in both the
+  machine's approved set and the user's effective set (`default` excluded and
+  re-added). Operators could not see why a user lost access on a machine
+  (T572 was one such case).
+- A namespace adds two more silent factors: where the login lands and whether
+  the session may operate in a namespace at all (binding, child-visible flag,
+  namespace assignment).
+
+## Design
+
+### Sessions are modelled, verdicts are not re-implemented
+
+- **User session.** The userpass record is read from storage (after checking
+  the caller may read `auth/<mount>users/<name>`). Group policies come from the
+  identity service's `expand_group_policies` in the login namespace, the token
+  policies from `login_token_policies` (now shared with the password and FIDO2
+  logins), and `default` is added by the token store's `sanitize_policies`. The
+  binding (namespace, uuid, `child_visible`) is stamped exactly as at login. The
+  entity id is looked up, never created.
+- **Login namespace.** As requested (`login_namespace`), else where a login with
+  no namespace lands: the first assigned namespace, or root. A namespace the
+  user's assignment excludes is a 400.
+- **Machine and combined sessions.** FerroGate answers through a new read-only
+  route on its own mount, `v2/machines/{id}/login-preview`, called in-process
+  *as the caller* (sudo on the machine routes applies, and the call is audited).
+  It returns the machine's status, `require_user_token`, and the policies and
+  metadata of both sessions, computed by `combined_login_policies`
+  (= `user_effective_policies` + `intersect_policies`) and `session_metadata`,
+  the same functions `login` now uses. FerroGate tokens are not
+  namespace-stamped, so both are root-bound.
+- **Reachability.** Per namespace, `token_operable` / `token_operable_checked`
+  decide whether the session may operate there (`via`: `binding`,
+  `child_visible`, `assignment`, `root_policy`, `not_operable`). A store error
+  is an explicit 500, never "not operable".
+- **ACL.** `PolicyStore::new_acl_in_namespace` (the policy dry-run's builder,
+  one function with the pipeline's `build_acl`) builds the ACL for a request
+  addressed to that namespace: keyspace resolution, implicit
+  `namespace-self` / `namespace-shared`, the T471 cross-namespace step and the
+  T519/T520 confinement of namespace documents all apply.
+- **Verdicts.** Per mount: `ACL::capabilities` on the mount path (the
+  `sys/capabilities` answer) and `ACL::has_mount_access` (`visible`, what the
+  GUI uses to list a mount). Header-scoped mounts (`sys/`, `auth/`,
+  `identity/`, `rustion/`, `notifications/`, `ssh-broker/`) are `global`: the
+  pipeline skips the binding check for them and builds their ACL with no
+  request namespace, so the report does the same.
+- **Rules.** `ACL::rules_under_mount` lists the rules of the built ACL that can
+  govern a path under the mount (inside it, on it, or a glob covering it), with
+  merged capabilities, the policies that wrote them, and the `groups` / `scopes`
+  qualifier. `granted_below` is a summary of those rules, not a verdict.
+- **Refusals.** A session no login would mint (disabled user, machine not
+  approved, `require_user_token` for the machine-only login, a policy set holding
+  `root`) is reported with `refused` and reaches nothing.
+
+### Security
+
+- Sudo-gated (`root_paths: "permission-report"`) for both GET and POST.
+- The caller must hold `read` on the user record; the machine preview runs as
+  the caller, so it needs sudo on `auth/<mount>v2/machines/*`. A CIDR-bound
+  token cannot pass that in-process step (it has no client address) and gets a
+  403.
+- Scope: the caller's active namespace and its descendants, and only when the
+  caller may operate there.
+- Read-only. Nothing is written: no entity is created, no login is recorded.
+  Listing a namespace's mounts goes through the same registry call
+  `sys/internal/ui/mounts` uses.
+- The response holds policy names, rule paths and capabilities, namespace and
+  mount paths, the user's entity id and the machine's SPIFFE id. No secret
+  value, token or credential.
+- A holder of `sudo` on this route can read the rules of every policy applied to
+  a user they can read. That is deliberate and is why the route is sudo-gated.
+
+### API
+
+See [docs/api.md](../docs/api.md#permission-validator) for the request and
+response shapes.
+
+## Current State
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 | `sys/permission-report` (GET options, POST report), FerroGate `v2/machines/{id}/login-preview`, shared login composition | Complete |
+| 2 | GUI page, Tauri commands `permission_report_options` / `permission_report` | Complete |
+
+- Rust tests: `bv-kernel` `modules::system::permission_report::tests` (user,
+  group policies, deny precedence, user+machine intersection, pending and
+  unknown machine, FerroGate disabled, namespace policy and binding, unknown
+  user, sudo and read gates) and `policy::acl::rules_under_mount_tests`;
+  `bv-auth-userpass` `login_token_policies_tests`.
+- GUI test: `gui/src/routes/PermissionValidatorPage.test.tsx`.
+
+### What Is Not Yet Implemented
+
+- Only userpass users (password or FIDO2 logins). AppRole, OIDC, SAML and
+  certificate principals derive policies differently and are refused with a 400.
+- Group- and scope-qualified rules are listed with their qualifier and marked
+  `conditional`; their outcome depends on the target object (asset-group
+  membership, owner, shares) and is not resolved per object.
+- Sentinel/EGP policies, token TTLs, CIDR bindings and per-request parameter
+  constraints are not modelled.
+- Header-scoped (`global`) mounts are evaluated as a request with no namespace
+  header, so a rule templated on `{{request.namespace}}` is dropped there, as
+  the pipeline drops it for such a request; a client that sends the header
+  would see it resolve.
+- The machine picker uses the GUI's existing FerroGate machine list, which reads
+  `auth/ferrogate/` only.
+- Not exercised against a live server or a real FerroGate deployment.

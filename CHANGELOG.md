@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### Permission Validator
+
+- **See what a user can do on every mount of every namespace, alone, on a FerroGate machine, and on the machine by itself, from Admin → Permission Validator** (T573, S124)
+  -- Pick a userpass user, optionally the namespace their login lands in and, when machine authentication is enabled, a machine; the report shows, per namespace and mount, the capabilities on the mount path, whether the mount is listed for the session, and the policy rules under it with the policy that wrote each one. A Compare view puts the user, machine and combined sessions side by side, so a refusal on a machine can be traced to the user, to the machine, or to the intersection. Read-only and computed by the server's own evaluator: `GET|POST /v2/sys/permission-report` needs `sudo` there and `read` on the user record (`auth/<mount>users/<name>`); including a machine also needs `sudo` on FerroGate's machine routes, through the new read-only `v2/machines/{id}/login-preview`. Covers the namespace you are working in and those below it. Userpass users only; rules qualified by `groups` or `scopes` are listed as conditional, not resolved per object.
+
 #### FerroGate machines: policies from any namespace
 
 - **Pick tenant-namespace policies when approving or editing a FerroGate machine; the picker now groups policies by namespace** (T572)

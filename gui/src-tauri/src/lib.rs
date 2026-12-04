@@ -876,6 +876,9 @@ pub fn run() {
             commands::sharing::transfer_file_owner,
             commands::sharing::transfer_asset_group_owner,
             commands::capabilities::capabilities_self,
+            // Permission validator (T573)
+            commands::permission_report::permission_report_options,
+            commands::permission_report::permission_report,
             // FIDO2
             commands::fido2_native::fido2_native_register,
             commands::fido2_native::fido2_native_login,

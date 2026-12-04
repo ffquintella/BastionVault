@@ -162,6 +162,8 @@ const adminNav: NavItem[] = [
   { path: "/groups", label: "Identity Groups" },
   { path: "/asset-groups", label: "Asset Groups" },
   { path: "/policies", label: "Policies" },
+  // T573: read-only report of a user's (and machine's) effective permissions.
+  { path: "/permission-validator", label: "Permission Validator" },
   { path: "/namespaces", label: "Namespaces" },
   { path: "/mounts", label: "Mounts" },
   // T62: lease paths are deployment-wide; the page sends them root-scoped.

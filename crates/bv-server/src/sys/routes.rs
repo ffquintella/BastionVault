@@ -371,6 +371,13 @@ pub(crate) const V2_ONLY: &[ResourceSpec] = &[
     resource!("/capabilities-self" => [
         route!(routed Post => sys_capabilities_self_request_handler, "sys/capabilities-self"),
     ]),
+    // Permission validator (T573, features/permission-validator.md): GET the
+    // pickers' inputs, POST the report. Sudo-gated by the sys backend's
+    // `root_paths`; the namespace header scopes which namespaces it covers.
+    resource!("/permission-report" => [
+        route!(routed Get => sys_permission_report_request_handler, "sys/permission-report"),
+        route!(routed Post => sys_permission_report_request_handler, "sys/permission-report"),
+    ]),
     // Copy or move one resource or KV secret to another namespace
     // (features/cross-namespace-copy-move.md, T494).
     resource!("/namespace-transfer/{op}" => [

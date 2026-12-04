@@ -46,6 +46,25 @@ pub(crate) async fn resolve_entity_id(core: &dyn VaultCtx, mount: &str, name: &s
     }
 }
 
+/// The policies a userpass session is issued with, before the token store adds
+/// `default`: the record's `token_policies` plus every effective (direct and
+/// group-derived) policy not already in it, or the effective policies alone
+/// when the record has none. Shared by the password and FIDO2 logins and the
+/// read-only `sys/permission-report` (T573), so the report cannot describe a
+/// session no login would issue.
+pub fn login_token_policies(token_policies: &[String], effective_policies: &[String]) -> Vec<String> {
+    if token_policies.is_empty() {
+        return effective_policies.to_vec();
+    }
+    let mut out = token_policies.to_vec();
+    for p in effective_policies {
+        if !out.iter().any(|x| x == p) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
 impl UserPassBackend {
     pub fn login_path(&self) -> Path {
         let userpass_backend_ref = self.inner.clone();
@@ -294,17 +313,8 @@ impl UserPassBackendInner {
 
         // Ensure token_policies mirrors effective policies before
         // populate_token_auth (which overwrites auth.policies with
-        // token_policies).
-        if user.token_policies.is_empty() && !effective_policies.is_empty() {
-            user.token_policies = effective_policies.clone();
-        } else if !effective_policies.is_empty() {
-            // Add group-derived policies to token_policies if not already present.
-            for p in &effective_policies {
-                if !user.token_policies.iter().any(|x| x == p) {
-                    user.token_policies.push(p.clone());
-                }
-            }
-        }
+        // token_policies). Group-derived policies are added when absent.
+        user.token_policies = login_token_policies(&user.token_policies, &effective_policies);
         user.populate_token_auth(&mut auth);
 
         // Safety net: if populate_token_auth cleared policies, restore them
@@ -461,4 +471,25 @@ fn password_login_refusal(username: &str, user: &UserEntry, now: i64) -> Option<
 fn deleted_during_login(username: &str) -> Response {
     log::warn!(target: "security", "userpass login failed: user '{username}' was deleted during the login");
     Response::error_response("invalid username or password")
+}
+
+#[cfg(test)]
+mod login_token_policies_tests {
+    use super::login_token_policies;
+
+    fn v(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn no_token_policies_takes_the_effective_set() {
+        assert_eq!(login_token_policies(&[], &v(&["a", "g"])), v(&["a", "g"]));
+        assert!(login_token_policies(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn token_policies_gain_missing_effective_ones_in_order() {
+        assert_eq!(login_token_policies(&v(&["t", "a"]), &v(&["a", "g"])), v(&["t", "a", "g"]));
+        assert_eq!(login_token_policies(&v(&["t"]), &[]), v(&["t"]));
+    }
 }

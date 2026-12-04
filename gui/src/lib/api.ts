@@ -28,6 +28,8 @@ import type {
   PolicyTestCaseInput,
   PolicyTestResult,
   PolicyTestCase,
+  PermissionReport,
+  PermissionReportOptions,
   NamespaceListResult,
   NamespaceInfo,
   NamespaceQuotas,
@@ -722,6 +724,26 @@ export const listPolicies = () => invoke<PolicyListResult>("list_policies");
 export const listPoliciesIn = (namespace: string) =>
   invoke<PolicyListResult>("list_policies_in", { namespace });
 export const readPolicy = (name: string) => invoke<PolicyContent>("read_policy", { name });
+
+// Permission validator (T573): sudo-gated `v2/sys/permission-report`, scoped
+// to the active namespace and its descendants.
+export const permissionReportOptions = () =>
+  invoke<PermissionReportOptions>("permission_report_options");
+/** `loginNamespace` `null` lets the server pick where the login would land. */
+export const permissionReport = (req: {
+  userMount: string;
+  username: string;
+  loginNamespace: string | null;
+  machineMount: string | null;
+  machineId: string | null;
+}) =>
+  invoke<PermissionReport>("permission_report", {
+    userMount: req.userMount,
+    username: req.username,
+    loginNamespace: req.loginNamespace,
+    machineMount: req.machineMount,
+    machineId: req.machineId,
+  });
 export const writePolicy = (name: string, policy: string) =>
   invoke<void>("write_policy", { name, policy });
 export const deletePolicy = (name: string) => invoke<void>("delete_policy", { name });

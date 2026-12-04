@@ -803,6 +803,101 @@ on the same multi-policy verdict it was authored against. `policies` keeps
 its tri-state on the round trip — a case saved without it reads back
 without it, which is not the same as reading back `[]`.
 
+### Permission validator
+
+`v2` only, sudo (`root_paths`). Read-only. Reports what a userpass user's
+session, a FerroGate machine alone, and the combined machine+user session may
+do on every mount of every namespace in scope: the active namespace
+(`X-BastionVault-Namespace`) and its descendants. Spec:
+[features/permission-validator.md](../features/permission-validator.md).
+
+```
+GET  /v2/sys/permission-report
+POST /v2/sys/permission-report
+```
+
+`GET` returns the picker inputs:
+
+~~~json
+{ "user_mounts": ["userpass/"], "machine_mounts": ["ferrogate/"], "machine_auth_available": true }
+~~~
+
+`POST` body:
+
+| Field | Required | Meaning |
+|---|---|---|
+| `username` | yes | userpass user |
+| `user_mount` | no | userpass mount, default `userpass/`; any other auth type is a 400 |
+| `login_namespace` | no | namespace the modelled login lands in (`""` = root); omitted: the user's default (first assigned namespace, else root). One the user's namespace assignment excludes is a 400 |
+| `machine_id` | no | 64-hex FerroGate machine handle; adds the `machine` and `effective` profiles. Without a FerroGate mount it is a 400 (`machine_auth_available: false`) |
+| `machine_mount` | no | FerroGate mount, default `ferrogate/` |
+
+Response (abridged):
+
+~~~json
+{
+  "scope_namespace": "",
+  "machine_auth_available": true,
+  "subject": {
+    "user": { "mount": "userpass/", "username": "alice", "login_namespace": "", "entity_id": "…",
+              "disabled": false, "locked": false, "direct_policies": ["p-user"],
+              "group_policies": ["p-group"], "token_policies": ["p-user", "p-group", "default"] },
+    "machine": { "mount": "ferrogate/", "id": "…", "spiffe_id": "spiffe://…", "status": "approved",
+                 "require_user_token": false, "approved_policies": ["p-user", "p-machine"] }
+  },
+  "profiles": [
+    { "name": "user", "policies": ["p-user", "p-group", "default"], "binding_namespace": "", "child_visible": false, "refused": null },
+    { "name": "machine", "policies": ["p-user", "p-machine", "default"], "binding_namespace": "", "child_visible": false, "refused": null },
+    { "name": "effective", "policies": ["p-user", "default"], "binding_namespace": "", "child_visible": false, "refused": null }
+  ],
+  "warnings": [],
+  "namespaces": [
+    { "path": "",
+      "profiles": { "user": { "operable": true, "via": "binding", "evaluated_policies": ["p-user", "p-group", "default"], "missing_policies": [] } },
+      "mounts": [
+        { "path": "secret/", "qualified_path": "secret/", "kind": "secret", "type": "kv-v2", "global": false,
+          "results": { "user": { "reachable": true, "capabilities": ["read", "list"], "visible": true,
+                                 "granted_below": ["read", "list"], "conditional": false,
+                                 "rules": [ { "path": "secret/*", "kind": "prefix", "capabilities": ["read", "list"],
+                                              "policies": ["p-user"], "qualifier": null } ] } } }
+      ] }
+  ]
+}
+~~~
+
+- `capabilities` is the verdict on the mount path itself (`ACL::capabilities`;
+  `["deny"]` when nothing grants there). `visible` is whether the mount is
+  listed for the session. `rules` are the ACL's rules that can govern a path
+  under the mount; `granted_below` summarises their ungated grants and is not a
+  verdict. `conditional` marks a `groups`/`scopes` rule, which applies per
+  object.
+- `via` is why the session may operate in the namespace (`binding`,
+  `child_visible`, `assignment`, `root_policy`) or why not (`not_operable`,
+  `login_refused`). `global` mounts (`sys/`, `auth/`, `identity/`, ...) are
+  reachable from any binding.
+- `refused` names why no login would mint the session (disabled user, machine
+  not approved, `require_user_token`, a `root` policy); it then reaches
+  nothing.
+- Errors: 400 (bad field, wrong mount type, FerroGate not enabled, login
+  namespace not allowed), 403 (no sudo; no `read` on
+  `auth/<mount>users/<name>`; no sudo on the machine preview), 404 (unknown
+  user, machine or namespace), 500 (identity group expansion or namespace
+  assignment unreadable).
+
+The machine part comes from FerroGate's own read-only route, called as the
+caller (sudo, `root_paths: v2/machines/*`):
+
+```
+POST /v2/auth/ferrogate/v2/machines/{id}/login-preview
+```
+
+Body: `username`, `user_policies`, `user_namespace`, `user_entity_id` (all
+optional; without `username` only the machine-only session is returned).
+Returns `id`, `spiffe_id`, `status`, `approved`, `require_user_token`,
+`machine_policies`, `machine_session` and, with a user, `combined_session`
+(each `{ policies, metadata }`). It verifies no token, mints nothing and
+records no login.
+
 ### Server Info
 
 Returns identity + lifecycle facts the GUI's *Server Info* dialog
