@@ -28,6 +28,10 @@ storage "hiqlite" {
   # tls_api_cert  = "/etc/bvault/tls/api.crt"
   # tls_api_key   = "/etc/bvault/tls/api.key"
 
+  # Refuse classical key exchange on both channels (default "hybrid_preferred").
+  # Process-wide: also applies to the HTTPS listener. See docs/configuration.md.
+  # tls_kx_policy = "pq_only"
+
   # To disable TLS (not recommended for production):
   # tls_raft_disable = true
   # tls_api_disable  = true

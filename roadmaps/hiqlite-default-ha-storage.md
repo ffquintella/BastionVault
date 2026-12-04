@@ -239,7 +239,7 @@ The `sqlx` backend was removed because `libsqlite3-sys` link conflicts made the 
 
 - **`bvault cluster leave`** -- gracefully shuts down this node and leaves the Raft cluster via `client.shutdown()`.
 - **`bvault cluster remove-node --node-id N`** -- removes a failed node from the cluster by calling hiqlite's `DELETE /cluster/membership/db` management endpoint. Supports `--stay-as-learner` to demote instead of fully removing.
-- **`bvault cluster failover`** -- triggers a leader step-down on the current leader. openraft 0.9 has no leader-side step-down API, so the fork adds `POST /cluster/step_down/{raft_type}`: the leader resolves a follower voter from the Raft membership and asks it to start an election takeover (higher term), which the old leader yields to.
+- **`bvault cluster failover`** -- hands leadership from the current leader to the follower voter with the most replicated log. Since hiqlite 0.17 (openraft 0.10, T578) this is hiqlite's leadership transfer, which moves the data and lock groups together and is checked: the call fails when leadership did not move. (Up to hiqlite 0.16 it was a fork-added `POST /cluster/step_down/{raft_type}` election takeover.)
 
 **API Endpoints:**
 
@@ -250,7 +250,7 @@ The `sqlx` backend was removed because `libsqlite3-sys` link conflicts made the 
 
 - `remove_node(node_id, stay_as_learner)` -- calls hiqlite's management HTTP API via ureq.
 - `leave_cluster()` -- calls `client.shutdown()` for graceful departure.
-- `trigger_failover()` -- resolves a follower voter from Raft metrics and POSTs to its `/cluster/step_down/db` fork endpoint (election takeover). Errors if this node is not the leader.
+- `trigger_failover()` -- picks the follower voter with the most replicated log from Raft metrics and calls `Client::transfer_leadership` (hiqlite 0.17). Errors if this node is not the leader, or if leadership did not move.
 - `node_id()` -- returns this node's ID.
 
 ### Commands Not Implemented

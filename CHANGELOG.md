@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### Hiqlite cluster TLS: post-quantum-only key exchange
+
+- **Set `tls_kx_policy = "pq_only"` in a hiqlite storage block to refuse classical key exchange on the Raft and API channels, and read in the startup log which groups each channel offers** (T576, S16)
+  -- The default `hybrid_preferred` is unchanged (`X25519MLKEM768` first, classical groups still offered) but now warns at startup when an endpoint can only negotiate classical ECDHE. `pq_only` installs a process-wide rustls provider offering `X25519MLKEM768` only, so a peer without it fails the handshake instead of downgrading; startup fails if TLS is disabled on a channel, if another component installed a classical provider first, or if a channel's client would offer a classical group (a hiqlite build without the T577 fix, see Fixed). The provider is process-wide, so the public HTTPS listener and outbound TLS clients follow it too; peer authentication keeps the certificates' classical signatures, and TLS 1.2 handshakes fail under `pq_only`. Any other value is a startup error. See `docs/configuration.md`.
+
 #### FerroGate machines: namespace assignment
 
 - **Restrict a FerroGate machine to namespaces from Machines (FerroGate) → Approve / Edit, and get machine and machine+user sessions bound to a namespace instead of root** (T574, S25, S27, S124)
@@ -431,6 +436,12 @@ EXAMPLE ENTRY:
 
 ### Changed
 
+#### Storage: hiqlite 0.17.0 (openraft 0.10) — stop the whole cluster to upgrade
+
+- **Move the embedded Raft and SQLite engine from hiqlite 0.16.0 to 0.17.0; upgrade a cluster by stopping every node, upgrading all of them and starting them again** (T578, S16)
+  -- 0.17 changes the Raft wire format, so a rolling upgrade is impossible: a 0.17 node refuses to start while a peer on 0.16 answers on its API port ("Cluster member … is running the old version 0.16.0"), and it does so before touching its data. There is no way back to 0.16 either: new WAL files get a v2 header that 0.16 skips. The vault data (`logs/`, `state_machine/`) is read as it is — a three-node set of 0.16 data directories with a snapshot, a purged log and a 2 MiB value came up on 0.17 with every key; on its first start each node drops its cache log and cache snapshots once (`logs_cache/`, `state_machine_cache/`), which only hold distributed-lock state. Take a backup first. See `docs/configuration.md` → *Upgrading from hiqlite 0.16*.
+  -- `bvault cluster failover` (`sys/cluster/failover`) now hands leadership to the follower with the most replicated log through hiqlite's leadership transfer instead of the fork's `/cluster/step_down` route, moves the data and the lock group together (so the node must lead both), and fails when leadership did not move. Consistent reads keep the quorum-confirmed `ReadIndex` policy. Raft timing defaults stay at 500 ms heartbeat and 1500–3000 ms election timeout: BastionVault sets them itself now that hiqlite's own defaults dropped to 100 ms and 250–500 ms. `raft_metrics` in `sys/cluster-status` is openraft 0.10's and carries new fields (`committed`, `cluster_committed`, `last_quorum_acked`, …); the fields `bvault cluster status` and `health` read are unchanged. A starting node of a multi-node cluster also waits about 5 s longer while it checks that no peer runs an older hiqlite, and a brand-new node 1 waits up to 10 s for its peers before it forms a cluster alone (it no longer forms a second cluster next to an existing one).
+
 #### FerroGate machines: combined sessions follow both namespace assignments
 
 - **Work in another namespace from a FerroGate machine+user session when both the user and the machine are allowed there, without signing in again** (T575, S25, S27, S124)
@@ -524,6 +535,11 @@ EXAMPLE ENTRY:
 - Store lease records as format version 1, which adds the lease's max_ttl and its revoke state: records written by earlier versions load unchanged and are rewritten on their next update, and an older server reading a new record ignores the new fields. (T62, S13)
 
 ### Fixed
+
+#### Hiqlite cluster TLS: `pq_only` works with your own certificates
+
+- **Run `tls_kx_policy = "pq_only"` on Raft and API channels that use operator-supplied certificates with verification on (`tls_*_no_verify = false`)** (T577, S16)
+  -- The hiqlite client of a certificate-verified channel was built with its own classical provider instead of the process-wide one, so it offered only classical key exchange and `pq_only` refused to start on such a channel. The fork now builds it from the process provider, like its other clients; a test checks that every channel's client offers exactly the process provider's groups.
 
 #### HSM nodes: answer status and health checks while unsealing
 

@@ -161,12 +161,53 @@ storage "hiqlite" {
 | `tls_raft_key` | | Path to custom TLS private key for Raft (auto-generated if omitted) |
 | `tls_api_cert` | | Path to custom TLS certificate for API (auto-generated if omitted) |
 | `tls_api_key` | | Path to custom TLS private key for API (auto-generated if omitted) |
+| `tls_raft_no_verify` | `false` | Skip chain verification of the peer's custom Raft certificate (e.g. a private CA the trust store lacks); peer authenticity then rests on `secret_raft` |
+| `tls_api_no_verify` | `false` | Same for the API channel; peer authenticity then rests on `secret_api` |
+| `tls_kx_policy` | `hybrid_preferred` | TLS key exchange on both channels: `hybrid_preferred` or `pq_only`. See [Post-quantum key exchange on the cluster channels](#post-quantum-key-exchange-on-the-cluster-channels) |
 | `raft_heartbeat_interval_ms` | `500` | Leader heartbeat period, which is also the time-to-live of each `AppendEntries` call. See [Raft timing on a lossy link](#raft-timing-on-a-lossy-link) |
 | `raft_election_timeout_min_ms` | `1500` | Shortest follower election timeout; must be at least 3 x the heartbeat |
 | `raft_election_timeout_max_ms` | `3000` | Longest follower election timeout; must exceed the minimum |
 | `raft_allow_aggressive_timeouts` | `false` | Required to set the heartbeat or the election minimum below the defaults |
 
 By default, both Raft and API channels use TLS with auto-generated self-signed certificates, providing post-quantum encryption (X25519MLKEM768 hybrid key exchange) for all inter-node traffic. Peer authentication is handled by the shared secrets (`secret_raft`/`secret_api`), while TLS provides confidentiality. Set `tls_raft_disable`/`tls_api_disable` to `true` only for development or testing.
+
+#### Post-quantum key exchange on the cluster channels
+
+`tls_kx_policy` decides which TLS key-exchange groups the Raft and API
+channels may negotiate:
+
+| Value | Offers | A peer without ML-KEM |
+|-------|--------|-----------------------|
+| `hybrid_preferred` (default) | `X25519MLKEM768` first, then `X25519`, `secp256r1`, `secp384r1` | negotiates classical ECDHE (a silent downgrade) |
+| `pq_only` | `X25519MLKEM768` only | fails the handshake |
+
+At startup the node logs, for the listeners and for each channel's client, the
+groups that endpoint will offer. With `hybrid_preferred` it warns when an
+endpoint can only negotiate classical key exchange. With `pq_only` it refuses to
+start when:
+
+- `tls_raft_disable` or `tls_api_disable` is `true` (that channel would be plaintext);
+- another component installed the process-wide rustls provider first and that
+  provider offers a classical group;
+- a channel's client would offer a classical group. Every hiqlite client,
+  including the one for certificate-verified channels (custom certificates with
+  `tls_*_no_verify = false`), is built from the process-wide provider, so this
+  only fires on a hiqlite build without that fix.
+
+Things to know before choosing `pq_only`:
+
+- **The provider is process-wide.** It also governs the public HTTPS listener
+  (built after storage by `bvault server`) and every other rustls client and
+  server in the binary that uses the process default. Clients of the vault API
+  and services the vault calls out to (OIDC providers, S3, webhooks) must then
+  support `X25519MLKEM768` too.
+- **Only key exchange changes.** Peer authentication keeps the certificate's
+  signature algorithm: hiqlite's auto-generated certificates are ECDSA P-256,
+  and its no-verify client advertises classical signature schemes only.
+- **TLS 1.2 cannot complete.** The hybrid group is TLS 1.3-only, so a TLS 1.2
+  handshake (including on a listener with `tls_max_version = "tls12"`) fails.
+- **Rolling change.** A `pq_only` node and a `hybrid_preferred` node agree on
+  `X25519MLKEM768`, so a cluster can move one node at a time.
 
 #### Raft timing on a lossy link
 
@@ -195,9 +236,37 @@ storage "hiqlite" {
 - Values shorter than the defaults need `raft_allow_aggressive_timeouts = true`.
 - When any value differs from the default the server logs the effective
   values once at startup.
+- The defaults are BastionVault's own and did not change with hiqlite 0.17,
+  whose built-in values (100 ms heartbeat, 250–500 ms election) are not used.
 - Use the same values on every node, and restart nodes one at a time.
 - This does not give a two-node cluster any fault tolerance: with two voters,
   one unreachable node still loses quorum for as long as it is unreachable.
+
+#### Upgrading from hiqlite 0.16 (to 0.17)
+
+The embedded hiqlite moved from 0.16 to **0.17.0** (openraft 0.10), which
+changed the Raft wire format again. **A rolling upgrade is not possible, and
+neither is a downgrade.** Plan a short full-cluster downtime:
+
+1. Take a backup (`POST /v1/sys/backup`) while the old cluster is healthy.
+2. Stop **every** node.
+3. Upgrade every node and start them. Nothing has to be deleted: the vault
+   data in `<data_dir>/logs/` and `<data_dir>/state_machine/` is read as it is,
+   and each node drops its hiqlite cache (`logs_cache/`, `state_machine_cache/`,
+   distributed-lock state only) once on its first start.
+4. Check `bvault cluster health` for one leader and every member reached.
+
+A 0.17 node refuses to start while a configured peer still answers on its API
+port with an older hiqlite ("Cluster member … is running the old version"),
+and checks twice, 5 s apart, on every start of a multi-node cluster. It cannot
+see a peer whose API port is unreachable, so step 2 stays your job. Once a node
+ran 0.17, its new WAL files have a header 0.16 skips: going back means a
+restore, or an empty `logs/` directory and a resync from a 0.16 leader.
+
+Configuration keys are unchanged. `bvault cluster failover` now hands
+leadership to the most up-to-date follower and moves the data and lock Raft
+groups together, so run it on the node that leads both; it fails when
+leadership did not move.
 
 #### Upgrading from hiqlite 0.14 (BastionVault releases before hiqlite 0.15.3)
 
@@ -228,8 +297,8 @@ changelog"). Plan a short full-cluster downtime:
 started on 0.15; use it only to recover from a failed migration and remove it
 immediately, since it clears the cache on every start. The BastionVault build
 pins its hiqlite fork (`github.com/ffquintella/hiqlite`) to branch
-`main-local` (upstream 0.15.3 plus the fork's deltas, listed in the root
-`Cargo.toml`).
+`main-local` (now upstream 0.17.0 plus the fork's deltas, listed in
+`features/hiqlite-ha-storage.md`).
 
 ### MySQL (legacy, opt-in)
 

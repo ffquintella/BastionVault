@@ -9,6 +9,11 @@
 > Touches the Raft replication path (AGENTS.md §7: storage, high risk):
 > `make test-release` before a release. No persisted format and no wire
 > change: the peer sees the same streams it always did, fewer of them.
+>
+> **Superseded by hiqlite 0.17 (T578, 2026-12-04):** upstream's openraft 0.10 transport keeps one
+> pipelined socket per peer plus a heartbeat socket per peer and group, so the fork's pool was
+> dropped in the v0.17.0 merge (fork `ed759ed`). `test_raft_peer_streams_are_pooled` now asserts
+> that 100 linearizable reads open at most 2 new Raft DB clients.
 
 ## Summary
 
@@ -130,6 +135,7 @@ directory are not exercised yet.
 | 3 | `bv-storage` consumes the fork; `make test-hiqlite` | done: 9 storage tests and 8 HA fault-injection tests pass |
 | 3b | The product build contains the pool | done 2026-11-11: lock pinned to `6bcb940`, `hiqlite =0.16.0`; `test_raft_peer_streams_are_pooled` (T481) passes with the pool and fails with it disabled |
 | 4 | Staging pair with induced loss; then production, one node at a time | planned: confirm on the production leader that `Building new Raft DB client` is mostly followed by `Reusing a pooled Raft stream` |
+| 5 | hiqlite 0.17: pool replaced by upstream's per-peer sockets | done 2026-12-04 (T578): the HA test counts new clients instead of pool hits |
 
 ## Test plan
 

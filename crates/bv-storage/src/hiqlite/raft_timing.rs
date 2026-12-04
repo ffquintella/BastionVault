@@ -3,8 +3,8 @@
 //!
 //! `heartbeat_interval` is also the time-to-live of every `AppendEntries` RPC,
 //! so it is the 500 ms behind `Cluster lost quorum` on a lossy link. Only
-//! liveness depends on it, never Raft safety. Absent keys keep hiqlite's
-//! defaults; every invalid value is a startup error, never a clamp.
+//! liveness depends on it, never Raft safety. Absent keys keep our DEFAULTS
+//! (not hiqlite's); every invalid value is a startup error, never a clamp.
 
 use std::collections::HashMap;
 
@@ -40,8 +40,15 @@ pub(super) struct RaftTiming {
 }
 
 impl RaftTiming {
-    /// Apply the operator's overrides on top of `defaults` (hiqlite's own
-    /// values), validating the result.
+    /// The defaults BastionVault applies when no timing key is set: the values
+    /// hiqlite shipped up to 0.16. hiqlite 0.17 lowered its own to 100 ms /
+    /// 250..500 ms, which fails the 3-heartbeat rule below and would make a
+    /// lossy link lose quorum sooner, so an upgrade must not change them.
+    pub(super) const DEFAULTS: RaftTiming =
+        RaftTiming { heartbeat_ms: 500, election_min_ms: 1500, election_max_ms: 3000 };
+
+    /// Apply the operator's overrides on top of `defaults`, validating the
+    /// result.
     pub(super) fn resolve(conf: &HashMap<String, Value>, defaults: RaftTiming) -> Result<Self, RvError> {
         let allow_aggressive = match conf.get(KEY_ALLOW_AGGRESSIVE) {
             None => false,
@@ -132,7 +139,7 @@ mod tests {
 
     use super::*;
 
-    const DEFAULTS: RaftTiming = RaftTiming { heartbeat_ms: 500, election_min_ms: 1500, election_max_ms: 3000 };
+    const DEFAULTS: RaftTiming = RaftTiming::DEFAULTS;
 
     fn conf(pairs: &[(&str, Value)]) -> HashMap<String, Value> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
@@ -148,6 +155,22 @@ mod tests {
         assert_eq!(t, DEFAULTS);
         assert!(!t.differs_from(DEFAULTS));
         assert_eq!(t.stale_ack_ms(), 3_000);
+    }
+
+    /// The documented defaults (`docs/configuration.md`) are ours, not
+    /// hiqlite's: 0.17's own values would not even pass our validation, so a
+    /// node with no timing keys must keep the 0.16 behaviour.
+    #[test]
+    fn defaults_are_the_documented_values_not_hiqlites() {
+        assert_eq!(DEFAULTS, RaftTiming { heartbeat_ms: 500, election_min_ms: 1500, election_max_ms: 3000 });
+        let hiqlite = hiqlite::NodeConfig::default().raft_config;
+        let theirs = RaftTiming {
+            heartbeat_ms: hiqlite.heartbeat_interval,
+            election_min_ms: hiqlite.election_timeout_min,
+            election_max_ms: hiqlite.election_timeout_max,
+        };
+        assert_ne!(theirs, DEFAULTS, "hiqlite's defaults match ours again; this pin can go");
+        assert!(RaftTiming::resolve(&HashMap::new(), theirs).is_err(), "{theirs:?} now passes the 3-heartbeat rule");
     }
 
     #[test]

@@ -804,17 +804,16 @@ sspi = { git = "https://github.com/ffquintella/sspi-rs", branch = "fix-deps-0.23
 # out as a git submodule at `third_party/hiqlite` for local editing — edit
 # there on `main-local`, push, then `cargo update -p hiqlite`.
 #
-# Upstream v0.15.1 shipped the AbortOnDrop fix itself (#373), so since the
-# v0.15.3 merge the fork carries only: the `/cluster/step_down/{raft_type}`
-# route (BastionVault's sys/step-down), a non-panicking final shutdown
-# notify, `cryptr` without its `s3` feature unless hiqlite's `s3` is on,
-# error-level logging of every WebSocket reader exit (FrameTooLarge named
-# explicitly) plus a ReaderExit signal so the client API stream reconnects
-# at once instead of after its 35 s deadline, and a fix for 0.15.x refusing
-# every restart of a `start_node` + `dlock` node ("The Cache cleanup must be
-# done ...": the `cache_index.meta` marker was never written for an empty
-# cache enum) — caught by tests/hiqlite_ha_fault_injection.rs.
+# Since the v0.17.0 merge (2026-12-04, T578) the fork is upstream v0.17.0
+# (openraft 0.10) plus: a WAL re-map after a full log purge, the
+# certificate-verified client on the process rustls provider (T577),
+# error-level logs for WebSocket read errors on the client API stream, the
+# API server and /listen, a `bincode-next` >= 3.2.0 floor, and `From<DtoVote>`
+# on the concrete vote type (bv-server's blanket `From` impl needs it). The
+# step-down route, the Raft stream pool, the cache-marker and shutdown fixes
+# went: upstream has its own (leadership transfer, one socket per peer).
+# See features/hiqlite-ha-storage.md.
 #
-# `main-local` carries the 0.15.3 merge (fast-forwarded 2026-10-14; the
-# `main-local-0.15.3` branch marks the same commit).
+# `main-local` carries the v0.17.0 merge (ed759ed); upgrading a cluster to
+# 0.17 needs a full stop, see docs/configuration.md.
 hiqlite = { git = "https://github.com/ffquintella/hiqlite", branch = "main-local" }

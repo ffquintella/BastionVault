@@ -295,7 +295,7 @@ mod ha_tests {
     }
 
     // ──────────────────────────────────────────────────────────────────────
-    // Test 3: Leader failover via step-down
+    // Test 3: Leader failover via leadership transfer
     // ──────────────────────────────────────────────────────────────────────
 
     #[serial]
@@ -319,8 +319,10 @@ mod ha_tests {
         let new_leader_id = cluster.wait_for_leader(10).await;
         assert!(new_leader_id.is_some(), "No new leader elected after failover");
 
-        // New leader should be different (or same if re-elected, both are valid).
+        // hiqlite 0.17 hands leadership over explicitly (`transfer_leadership`),
+        // and `trigger_failover` errors when it did not move.
         let new_leader_id = new_leader_id.unwrap();
+        assert_ne!(new_leader_id, old_leader_id, "leadership did not move");
 
         // Writes should succeed on the new leader.
         cluster.clear_all().await;
@@ -580,18 +582,19 @@ mod ha_tests {
     }
 
     // ──────────────────────────────────────────────────────────────────────
-    // Test 9: Raft peer streams are pooled (T480)
+    // Test 9: Raft peer connections are reused (T480, T578)
     // ──────────────────────────────────────────────────────────────────────
-    // Without the pool, every leadership confirmation a linearizable read
+    // Without reuse, every leadership confirmation a linearizable read
     // triggers opens a new TCP + WebSocket connection (~500/min on a
     // production leader, each dropped with FIN+RST). 0.46.0 shipped that:
-    // Cargo.lock pinned a hiqlite older than the pool.
-    static POOL_REUSED: AtomicUsize = AtomicUsize::new(0);
-    static POOL_BUILT: AtomicUsize = AtomicUsize::new(0);
+    // Cargo.lock pinned a hiqlite older than the fork's pool. Since hiqlite
+    // 0.17 (openraft 0.10) a leader keeps one pipelined socket per peer and a
+    // heartbeat socket per peer and group, so the pool is gone and the check
+    // is that reads open no new Raft client at all.
+    static CLIENTS_BUILT: AtomicUsize = AtomicUsize::new(0);
 
-    // new_client logs "Building new Raft DB client" for EVERY client, pooled
-    // or not; a pool hit also logs "Reusing a pooled Raft stream" at DEBUG.
-    // So reused / built is the hit rate, and a build without the pool is 0.
+    // new_client logs "Building new Raft DB client" at DEBUG for every data
+    // connection it opens (heartbeat sockets log "... heartbeat socket").
     struct RaftClientEventCounter;
 
     struct MessageOf(String);
@@ -622,16 +625,10 @@ mod ha_tests {
         fn event(&self, event: &tracing::Event<'_>) {
             let mut message = MessageOf(String::new());
             event.record(&mut message);
-            if message.0.starts_with("Reusing a pooled Raft stream") {
-                POOL_REUSED.fetch_add(1, Ordering::Relaxed);
-            } else if message.0.starts_with("Building new Raft DB client") {
-                POOL_BUILT.fetch_add(1, Ordering::Relaxed);
+            if message.0.starts_with("Building new Raft DB client") {
+                CLIENTS_BUILT.fetch_add(1, Ordering::Relaxed);
             }
         }
-    }
-
-    fn pool_event_counts() -> (usize, usize) {
-        (POOL_BUILT.load(Ordering::Relaxed), POOL_REUSED.load(Ordering::Relaxed))
     }
 
     #[serial]
@@ -643,8 +640,8 @@ mod ha_tests {
         }
 
         // Install before the cluster starts: hiqlite registers its callsites
-        // when they first fire. If another global subscriber won, the counters
-        // stay at zero and the sanity assertion below says so.
+        // when they first fire. If another global subscriber won, the counter
+        // stays at zero and the sanity assertion below says so.
         let _ = tracing::subscriber::set_global_default(RaftClientEventCounter);
 
         let cluster = TestCluster::new("raft_stream_pool").await;
@@ -654,33 +651,29 @@ mod ha_tests {
         let entry = BackendEntry { key: "ha/pool/key".to_string(), value: b"pooled".to_vec() };
         cluster.node(leader_id).put(&entry).await.unwrap();
 
-        // Warm-up: let each peer connection be opened once and pooled.
+        // Warm-up: let each peer connection be opened.
         for _ in 0..5 {
             cluster.node(leader_id).get("ha/pool/key").await.unwrap();
         }
+        assert!(
+            CLIENTS_BUILT.load(Ordering::Relaxed) > 0,
+            "no `Building new Raft DB client` events were observed: the global tracing subscriber was not \
+             ours, or hiqlite no longer logs it at DEBUG. Update the message matching in this test rather \
+             than loosening the assertions."
+        );
 
         // Sequential reads: each one confirms leadership with the followers.
         const READS: usize = 100;
-        let (built_before, reused_before) = pool_event_counts();
+        let built_before = CLIENTS_BUILT.load(Ordering::Relaxed);
         for _ in 0..READS {
             let got = cluster.node(leader_id).get("ha/pool/key").await.unwrap();
             assert_eq!(got.expect("key vanished").value, b"pooled");
         }
-        let (built_after, reused_after) = pool_event_counts();
-        let built = built_after - built_before;
-        let reused = reused_after - reused_before;
-
+        let built = CLIENTS_BUILT.load(Ordering::Relaxed) - built_before;
         assert!(
-            built > 0,
-            "no `Building new Raft DB client` events were observed: the global tracing subscriber \
-             was not ours, or hiqlite no longer logs it at DEBUG. Update the message matching in \
-             this test rather than loosening the assertions."
-        );
-        assert!(
-            reused * 10 >= built * 8,
-            "the Raft client reused {reused} pooled streams for {built} clients over {READS} \
-             linearizable reads (hit rate below 80%): this hiqlite build does not pool peer \
-             streams, or does not return them. Check the `hiqlite` commit pinned in Cargo.lock."
+            built <= 2,
+            "{built} new Raft clients were opened for {READS} linearizable reads: this hiqlite build \
+             opens peer connections per read. Check the `hiqlite` commit pinned in Cargo.lock."
         );
     }
 }

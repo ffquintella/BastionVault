@@ -21,9 +21,11 @@ use crate::{Backend, BackendEntry};
 
 mod paging;
 mod raft_timing;
+mod tls_kx;
 
 use paging::{prefix_upper_bound, ListPager, PageLimits, PageStart, ScanPager, PAGE_ROW_OVERHEAD_BYTES};
 use raft_timing::RaftTiming;
+use tls_kx::TlsKxPolicy;
 
 /// Hiqlite WAL segment size. Must be larger than any single Raft log entry we
 /// produce — hiqlite-wal panics rather than erroring when an entry exceeds the
@@ -36,14 +38,22 @@ const HIQLITE_WAL_SIZE: u32 = 64 * 1024 * 1024;
 /// overhead that wraps the raw value before it hits the WAL writer.
 const MAX_PUT_VALUE_BYTES: usize = (HIQLITE_WAL_SIZE as usize) - 1024 * 1024;
 
+/// Read policy of every consistent read. `ReadIndex` keeps what hiqlite 0.16
+/// did: the leader confirms its leadership with a quorum before it answers.
+/// `LeaseRead` is faster but trusts the leader's lease, i.e. bounded clock
+/// drift between nodes, which a vault read must not depend on.
+const CONSISTENT_READ: hiqlite::ReadPolicy = hiqlite::ReadPolicy::ReadIndex;
+
 /// `LIKE` pattern matching every key under `prefix`, wildcards escaped.
 fn like_prefix_pattern(prefix: &str) -> String {
     format!("{}%", bv_sql_guard::escape_like(prefix))
 }
 
 fn map_hiqlite_error(e: hiqlite::Error) -> RvError {
+    // hiqlite 0.17 splits the openraft variants per Raft group (`*Db` for the
+    // vault table, `*Cache` for the dlock group); both map the same way.
     match &e {
-        hiqlite::Error::CheckIsLeaderError(_) => {
+        hiqlite::Error::CheckIsLeaderErrorDb(_) | hiqlite::Error::CheckIsLeaderErrorCache(_) => {
             // A `CheckIsLeaderError` carries two distinct meanings that we must
             // not conflate:
             //   - `ForwardToLeader`: this node is not the leader (election in
@@ -66,7 +76,7 @@ fn map_hiqlite_error(e: hiqlite::Error) -> RvError {
             }
         }
         hiqlite::Error::LeaderChange(_) => RvError::ErrClusterNoLeader,
-        hiqlite::Error::ClientWriteError(_) => {
+        hiqlite::Error::ClientWriteErrorDb(_) | hiqlite::Error::ClientWriteErrorCache(_) => {
             if e.is_forward_to_leader().is_some() {
                 // hiqlite should auto-forward; if we get here, forward failed
                 RvError::ErrClusterNoLeader
@@ -76,8 +86,13 @@ fn map_hiqlite_error(e: hiqlite::Error) -> RvError {
         }
         hiqlite::Error::Connect(_) => RvError::ErrClusterUnhealthy,
         hiqlite::Error::Timeout(_) => RvError::ErrClusterUnhealthy,
-        hiqlite::Error::RaftError(_) => RvError::ErrCluster(e.to_string()),
-        hiqlite::Error::RaftErrorFatal(_) => RvError::ErrCluster(e.to_string()),
+        // 0.17: replaying its log at startup, no leader yet, not a member of a
+        // healthy group, or shutting down — "ask again later", so transient.
+        hiqlite::Error::Unavailable(_) => RvError::ErrClusterUnhealthy,
+        hiqlite::Error::RaftErrorDb(_) | hiqlite::Error::RaftErrorCache(_) => RvError::ErrCluster(e.to_string()),
+        hiqlite::Error::RaftErrorFatalDb(_) | hiqlite::Error::RaftErrorFatalCache(_) => {
+            RvError::ErrCluster(e.to_string())
+        }
         _ => RvError::ErrCluster(e.to_string()),
     }
 }
@@ -181,6 +196,7 @@ impl Backend for HiqliteBackend {
                     .query_consistent_map(
                         sql!("SELECT vault_key, vault_value FROM {} WHERE vault_key = ?", &self.table).into_cow(),
                         vec![Param::from(key)],
+                        CONSISTENT_READ,
                     )
                     .await
                     .map_err(map_hiqlite_error)
@@ -365,7 +381,7 @@ impl HiqliteBackend {
             ),
         };
         self.client
-            .query_consistent(stmt.into_cow(), page_params(like, start, upper, limits))
+            .query_consistent(stmt.into_cow(), page_params(like, start, upper, limits), CONSISTENT_READ)
             .await
             .map_err(map_hiqlite_error)?
             .into_iter()
@@ -431,7 +447,7 @@ impl HiqliteBackend {
             ),
         };
         self.client
-            .query_consistent(stmt.into_cow(), page_params(like, start, upper, limits))
+            .query_consistent(stmt.into_cow(), page_params(like, start, upper, limits), CONSISTENT_READ)
             .await
             .map_err(map_hiqlite_error)?
             .into_iter()
@@ -550,6 +566,10 @@ impl HiqliteBackend {
 
         let tls_api_disable = conf.get("tls_api_disable").and_then(|v| v.as_bool()).unwrap_or(false);
 
+        // Key-exchange policy for both channels (T576); see `tls_kx`.
+        let tls_kx_policy = TlsKxPolicy::from_conf(conf)?;
+        tls_kx::require_tls_enabled(tls_kx_policy, tls_raft_disable, tls_api_disable)?;
+
         // NOTE: hiqlite 0.13.1's `ServerTlsConfigCerts::new(key, cert)` takes the
         // private key first and the certificate second — an unusual ordering that
         // is easy to invert when reading the call site. Calling it positionally
@@ -615,7 +635,7 @@ impl HiqliteBackend {
         // Skip ureq's chain verification for the management API client when either:
         //   - the API channel uses hiqlite's auto-generated self-signed certs, or
         //   - the operator opted into tls_api_no_verify (e.g. private CA not in trust store).
-        // Peer authenticity is enforced by the X-API-SECRET challenge-response either way.
+        // Peer authenticity rests on the API secret (bearer token) either way.
         let tls_api_auto_certs = matches!(tls_api, Some(ServerTlsConfig::TlsAutoCertificates)) || tls_api_no_verify;
 
         // `NodeConfig::enc_keys` only exists under hiqlite's `s3`/`dashboard`
@@ -645,13 +665,10 @@ impl HiqliteBackend {
             ..Default::default()
         };
 
-        // Optional Raft timing overrides (T479, S117). Absent keys leave hiqlite's
-        // own values untouched; hiqlite's `start_node` validates the result again.
-        let raft_defaults = RaftTiming {
-            heartbeat_ms: node_config.raft_config.heartbeat_interval,
-            election_min_ms: node_config.raft_config.election_timeout_min,
-            election_max_ms: node_config.raft_config.election_timeout_max,
-        };
+        // Optional Raft timing overrides (T479, S117) on top of our own defaults,
+        // not hiqlite's (see `RaftTiming::DEFAULTS`); hiqlite's `start_node`
+        // validates the result again.
+        let raft_defaults = RaftTiming::DEFAULTS;
         let raft_timing = RaftTiming::resolve(conf, raft_defaults)?;
         node_config.raft_config.heartbeat_interval = raft_timing.heartbeat_ms;
         node_config.raft_config.election_timeout_min = raft_timing.election_min_ms;
@@ -668,11 +685,12 @@ impl HiqliteBackend {
             );
         }
 
-        // Install aws_lc_rs as the default rustls crypto provider BEFORE hiqlite starts.
-        // This gives us X25519MLKEM768 hybrid post-quantum key exchange in TLS 1.3.
-        // hiqlite tries to install ring's provider in start_node(), but first-install-wins
-        // semantics mean it will silently no-op since aws_lc_rs is already installed.
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        // Install the aws_lc_rs provider `tls_kx_policy` asks for BEFORE hiqlite
+        // starts: hiqlite's own install of its default in start_node() is then a
+        // no-op (first install wins). Then check what each channel will really
+        // offer, so a hiqlite build that pins its own provider fails here.
+        tls_kx::install_process_provider(tls_kx_policy)?;
+        tls_kx::verify_channels(tls_kx_policy, node_config.tls_raft.as_ref(), node_config.tls_api.as_ref())?;
 
         // Pre-flight bind probe. hiqlite's internal listener tasks swallow bind()
         // errors and only log a misleading "listening on ..." line, so a misconfigured
@@ -739,7 +757,7 @@ impl HiqliteBackend {
 
     /// Returns true if this node is the current Raft leader.
     pub async fn is_leader(&self) -> bool {
-        self.client.is_leader_db().await
+        self.client.is_leader_db()
     }
 
     /// Returns true if the Raft database cluster is healthy *and this node can
@@ -762,10 +780,13 @@ impl HiqliteBackend {
                 // Only the leader maintains `millis_since_quorum_ack`; for a
                 // follower the base check above is sufficient.
                 if metrics.current_leader == Some(metrics.id) {
-                    matches!(
-                        metrics.millis_since_quorum_ack,
-                        Some(ms) if ms <= self.stale_ack_ms
-                    )
+                    // Deprecated in openraft 0.10 for `last_quorum_acked`, an
+                    // instant only openraft's `Instant` trait can age (no direct
+                    // dependency here). It still grows on an isolated leader
+                    // while heartbeats run, which they always do for us.
+                    #[allow(deprecated)]
+                    let since_ack = metrics.millis_since_quorum_ack;
+                    matches!(since_ack, Some(ms) if ms <= self.stale_ack_ms)
                 } else {
                     true
                 }
@@ -808,7 +829,7 @@ impl HiqliteBackend {
         let mut agent_builder = ureq::Agent::config_builder().http_status_as_error(false);
         if self.tls_api_auto_certs {
             // Auto-generated self-signed certs require skipping certificate verification.
-            // Peer authentication is handled by the X-API-SECRET challenge-response.
+            // The request authenticates with the API secret as a bearer token.
             agent_builder =
                 agent_builder.tls_config(ureq::tls::TlsConfig::builder().disable_verification(true).build());
         }
@@ -816,7 +837,9 @@ impl HiqliteBackend {
         let req = http::Request::builder()
             .method("DELETE")
             .uri(&url)
-            .header("X-API-SECRET", &self.secret_api)
+            // hiqlite 0.17 reads the API secret from `Authorization: Bearer`
+            // only; the old `X-API-SECRET` header authenticates nothing.
+            .header(http::header::AUTHORIZATION, format!("Bearer {}", self.secret_api))
             .header("Content-Type", "application/json")
             .body(serde_json::to_vec(&body).map_err(|e| RvError::ErrCluster(e.to_string()))?)
             .map_err(|e| RvError::ErrCluster(e.to_string()))?;
@@ -837,13 +860,13 @@ impl HiqliteBackend {
         self.client.shutdown().await.map_err(map_hiqlite_error)
     }
 
-    /// Trigger a leader step-down to initiate a new election. Must be called on the leader.
+    /// Hand leadership to a follower voter. Must be called on the leader.
     ///
-    /// openraft 0.9 has no leader-side step-down API, so the step-down is
-    /// driven from the other end: a follower's `/cluster/step_down` endpoint
-    /// (a fork addition) makes that follower start an election with a higher
-    /// term, which this leader observes and yields to. We resolve a follower
-    /// voter from the current membership and POST there.
+    /// Uses hiqlite's leadership transfer (openraft 0.10), which moves both
+    /// Raft groups (the vault table and the dlock cache) to one voter, so this
+    /// node must lead both. The voter with the most replicated log is picked,
+    /// because a target whose log is behind ignores the transfer. A transfer
+    /// that did not move leadership is an error, never a silent success.
     pub async fn trigger_failover(&self) -> Result<(), RvError> {
         let metrics = self.client.metrics_db().await.map_err(map_hiqlite_error)?;
         let leader_id = metrics.current_leader.ok_or(RvError::ErrClusterNoLeader)?;
@@ -854,40 +877,24 @@ impl HiqliteBackend {
             )));
         }
 
-        let follower = metrics
+        let matched = |id: &u64| {
+            metrics.replication.as_ref().and_then(|r| r.get(id)).and_then(|log| log.as_ref()).map(|log| log.index)
+        };
+        let target = metrics
             .membership_config
             .voter_ids()
             .filter(|id| *id != leader_id)
-            .find_map(|id| metrics.membership_config.membership().get_node(&id))
+            .max_by_key(|id| (matched(id), std::cmp::Reverse(*id)))
             .ok_or_else(|| RvError::ErrCluster("no follower voter available to take over leadership".to_string()))?;
 
-        let scheme = self.api_addr.split_once("://").map_or("http", |(scheme, _)| scheme);
-        // "sqlite", not "db" — see the raft_type note in remove_node().
-        let url = format!("{scheme}://{}/cluster/step_down/sqlite", follower.addr_api);
-
-        // As in remove_node: keep 4xx/5xx as responses so the error carries the body.
-        let mut agent_builder = ureq::Agent::config_builder().http_status_as_error(false);
-        if self.tls_api_auto_certs {
-            agent_builder =
-                agent_builder.tls_config(ureq::tls::TlsConfig::builder().disable_verification(true).build());
+        let members = self.client.transfer_leadership(target).await.map_err(map_hiqlite_error)?;
+        if members.sqlite.leader == Some(self.node_id) {
+            return Err(RvError::ErrCluster(format!(
+                "failover: leadership did not move to node {target}; its log is most likely behind, or it is \
+                 unreachable"
+            )));
         }
-        let agent = agent_builder.build().new_agent();
-        let req = http::Request::builder()
-            .method("POST")
-            .uri(&url)
-            .header("X-API-SECRET", &self.secret_api)
-            .body(Vec::new())
-            .map_err(|e| RvError::ErrCluster(e.to_string()))?;
-
-        let resp = agent.run(req).map_err(|e| RvError::ErrCluster(e.to_string()))?;
-        let status = resp.status().as_u16();
-
-        if (200..300).contains(&status) {
-            Ok(())
-        } else {
-            let text = resp.into_body().read_to_string().unwrap_or_default();
-            Err(RvError::ErrCluster(format!("failover failed (HTTP {status}): {text}")))
-        }
+        Ok(())
     }
 
     pub fn new(conf: &HashMap<String, Value>) -> Result<Self, RvError> {
@@ -1098,6 +1105,7 @@ mod test {
                     sql!("SELECT vault_key, vault_value FROM vault_test WHERE vault_key LIKE ? ESCAPE '\\' AND vault_key >= ?")
                         .into_cow(),
                     vec![like, Param::from(start)],
+                    super::CONSISTENT_READ,
                 )
                 .await
                 .unwrap(),
@@ -1106,6 +1114,7 @@ mod test {
                 .query_consistent_map(
                     sql!("SELECT vault_key, vault_value FROM vault_test WHERE vault_key LIKE ? ESCAPE '\\'").into_cow(),
                     vec![like],
+                    super::CONSISTENT_READ,
                 )
                 .await
                 .unwrap(),
@@ -1302,6 +1311,22 @@ mod test {
         assert_eq!(backend.node_id(), 1);
     }
 
+    /// The `raft_metrics` fields `bvault cluster status|health` and the SQL
+    /// write gate read. They are openraft's `RaftMetrics` serialised as-is, so
+    /// an openraft upgrade (0.9 -> 0.10 with hiqlite 0.17) can move them.
+    fn assert_raft_metrics_shape(metrics: &Value) {
+        assert_eq!(metrics["id"], 1, "{metrics}");
+        assert_eq!(metrics["current_leader"], 1, "{metrics}");
+        assert_eq!(metrics["state"], "Leader", "{metrics}");
+        assert!(metrics["current_term"].is_u64(), "{metrics}");
+        assert!(metrics["last_log_index"].is_u64(), "{metrics}");
+        assert!(metrics["last_applied"]["index"].is_u64(), "{metrics}");
+        let membership = &metrics["membership_config"]["membership"];
+        assert_eq!(membership["configs"], serde_json::json!([[1]]), "{metrics}");
+        let node = &membership["nodes"]["1"];
+        assert!(node["addr_api"].is_string() && node["addr_raft"].is_string(), "{metrics}");
+    }
+
     /// Regression test for the cluster-reporting bug fixed in 0.41.19: a
     /// live hiqlite node reported `storage_type: "file"`, `cluster: false`
     /// and (on a follower) `standby: false` to every operator surface,
@@ -1330,7 +1355,8 @@ mod test {
         assert_eq!(status.node_id, 1);
         assert!(status.is_leader, "single-node cluster is its own leader");
         assert!(status.healthy);
-        assert!(status.raft_metrics.is_some(), "raft metrics must reach the operator surface");
+        let metrics = status.raft_metrics.expect("raft metrics must reach the operator surface");
+        assert_raft_metrics_shape(&metrics);
         assert_eq!(crate::cluster::node_id(backend.as_ref()), Some(1));
 
         // Same answers behind the ciphertext read cache -- which is what

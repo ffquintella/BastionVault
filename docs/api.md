@@ -1025,7 +1025,11 @@ returning it here would reopen that disclosure.
 `mysql`, `hiqlite` or `mock`; `unknown` means a backend that does not name
 itself, never a guess. `cluster` is `true` only when the physical backend
 really is a Raft cluster, and `node_id` / `is_leader` / `cluster_healthy` /
-`raft_metrics` are **omitted** rather than defaulted when it is not. Up to
+`raft_metrics` are **omitted** rather than defaulted when it is not.
+`raft_metrics` is openraft's `RaftMetrics` serialised as-is (openraft 0.10
+since hiqlite 0.17): clients should read the fields they need
+(`current_leader`, `state`, `current_term`, `last_applied`, `last_log_index`,
+`membership_config`) and ignore the rest, which can grow with an upgrade. Up to
 and including 0.41.18 these fields were inferred from the reporting
 crate's own compile-time features, and a clustered node answered
 `{"storage_type": "file", "cluster": false}`; do not treat that response

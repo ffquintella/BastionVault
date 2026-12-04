@@ -107,6 +107,18 @@ With hiqlite, a BastionVault cluster **is** the Raft cluster. Each vault node em
 - Configurable TLS for Raft channel: `tls_raft_disable`, `tls_raft_cert`, `tls_raft_key`.
 - Configurable TLS for API channel: `tls_api_disable`, `tls_api_cert`, `tls_api_key`.
 - Auto-generated self-signed certificates when no custom certs provided.
+- Key-exchange policy `tls_kx_policy` (T576, `crates/bv-storage/src/hiqlite/tls_kx.rs`):
+  `hybrid_preferred` (default) keeps classical groups as a fallback and warns at startup
+  when an endpoint can only negotiate classical; `pq_only` installs a process-wide
+  provider offering `X25519MLKEM768` only and refuses to start when TLS is disabled, a
+  classical provider was installed first, or a channel's client would offer a classical
+  group. Startup logs the groups each endpoint offers. Proven by in-memory rustls
+  handshakes (both policies negotiate `X25519MLKEM768`; `pq_only` refuses a
+  classical-only peer in both directions).
+- Certificate-verified channels (custom certs, `tls_*_no_verify = false`) build their
+  client from the process-wide provider too (fork fix T577, in the hiqlite 0.17 build), so
+  `pq_only` covers them; `tls_kx` tests pin that every channel's client offers exactly the
+  process provider's groups.
 
 **Phase 5 -- Backup/Restore/Export/Import** (`src/backup/`):
 - Backup format: `BVBK` binary format with HMAC-SHA256 integrity (`src/backup/format.rs`).
@@ -123,12 +135,42 @@ With hiqlite, a BastionVault cluster **is** the Raft cluster. Each vault node em
 - 8 test scenarios:
   1. Three-node cluster formation (leader + 2 followers, all healthy).
   2. Write on leader, read on follower (strong consistency).
-  3. Leader failover via step-down (new leader elected, writes succeed).
+  3. Leader failover via leadership transfer (leadership moves, writes succeed).
   4. Follower restart without data loss.
   5. Leader restart with re-election (data survives, old leader rejoins as follower).
   6. Write during leader election (transient errors then recovery).
   7. Quorum loss and recovery (2 of 3 down, writes fail, restore 1, quorum restored).
   8. Graceful leave (follower departs, cluster continues with 2 nodes).
+
+### Upgrading to hiqlite 0.17.0 (from 0.16)
+
+BastionVault embeds hiqlite **0.17.0** (openraft 0.10, T578) through the fork
+`github.com/ffquintella/hiqlite`, branch `main-local`: upstream v0.17.0 plus
+these fork deltas — the WAL re-map after a full purge (T569), the
+certificate-verified client on the process rustls provider (T577), error-level
+logs for read errors on the client API stream, the API server and `/listen`, and
+`bincode-next` >= 3.2.0 (on 3.1.1 the Raft wire DTOs do not match openraft's
+layout), and `From<DtoVote>` on the concrete vote type (the projection made
+`bv-server`'s blanket `From` impl fail coherence, E0119). Upstream replaced what the fork used to carry: the Raft stream pool
+(T480, now one pipelined socket per peer), the `/cluster/step_down` route (now
+leadership transfer), the cache-marker fixes (the marker is gone) and the
+shutdown-notify fix.
+
+- **No rolling upgrade.** The Raft wire format changed. Stop every node,
+  upgrade all, start them. A 0.17 node refuses to start while a peer on an older
+  hiqlite answers on its API port, before it touches its data; a peer whose API
+  port is unreachable is not detected.
+- **No downgrade.** New WAL files carry a v2 header that 0.16 skips; going back
+  means an empty log directory and a resync, or a restore.
+- **Data is kept.** `logs/` and `state_machine/` are read as they are. On its
+  first start each node drops `logs_cache/` and `state_machine_cache/` once
+  (distributed-lock state only).
+- **Failover** (`bvault cluster failover`) uses hiqlite's leadership transfer,
+  moves the data and lock groups together, and fails when leadership did not
+  move. **Raft timing** defaults stay 500 ms / 1500–3000 ms (BastionVault's own
+  now; hiqlite 0.17 lowered its defaults). Consistent reads stay `ReadIndex`.
+- Verified on a three-node set of 0.16 data directories with a snapshot and a
+  purged log, and against running 0.16 peers. Not verified on real hosts.
 
 ### Upgrading to hiqlite 0.15.3 (from 0.14)
 
@@ -432,6 +474,8 @@ on every test after the first). Step-down is now implemented as a follower
 election takeover via a fork-added `POST /cluster/step_down/{raft_type}`
 route, each `TestCluster` allocates a disjoint port block, and restarts wait
 for the old instance's ports to be released.
+Since hiqlite 0.17 (T578) failover uses upstream's leadership transfer and
+the fork route is gone; the test asserts that leadership actually moved.
 
 ## Testing Requirements
 
