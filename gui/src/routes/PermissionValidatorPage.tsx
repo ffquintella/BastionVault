@@ -1,8 +1,9 @@
 /**
  * Permission validator (T573, features/permission-validator.md): pick a
- * userpass user and, when FerroGate is enabled, a machine; the server reports
- * what the user's session, the machine alone and the combined machine+user
- * session may do on every mount of every namespace in scope. Read-only. Every
+ * userpass user and, when FerroGate is enabled, a machine (or an AppRole role);
+ * the server reports what the user's session, the machine alone and the
+ * combined machine+user session (or the role's session) may do on every mount
+ * of every namespace in scope. Read-only. Every
  * verdict comes from the server's own evaluator; this page only renders it.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -29,7 +30,10 @@ const PROFILE_LABELS: Record<PermissionProfileName, string> = {
   user: "User only",
   machine: "Machine only",
   effective: "Effective (machine + user)",
+  approle: "AppRole session",
 };
+
+type SubjectType = "userpass" | "approle";
 
 const VIA_LABELS: Record<string, string> = {
   binding: "session namespace",
@@ -266,6 +270,10 @@ function NamespaceCard({
 export function PermissionValidatorPage() {
   const [options, setOptions] = useState<PermissionReportOptions | null>(null);
   const [optionsError, setOptionsError] = useState<string | null>(null);
+  const [subjectType, setSubjectType] = useState<SubjectType>("userpass");
+  const [approleMount, setApproleMount] = useState("");
+  const [roles, setRoles] = useState<string[]>([]);
+  const [roleName, setRoleName] = useState("");
   const [userMount, setUserMount] = useState("");
   const [users, setUsers] = useState<string[]>([]);
   const [username, setUsername] = useState("");
@@ -288,6 +296,7 @@ export function PermissionValidatorPage() {
         if (cancelled) return;
         setOptions(o);
         setUserMount(o.user_mounts[0] ?? "");
+        setApproleMount(o.approle_mounts?.[0] ?? "");
         if (o.machine_auth_available) {
           api
             .ferrogateListMachines()
@@ -323,15 +332,46 @@ export function PermissionValidatorPage() {
     };
   }, [userMount]);
 
+  // `listAppRoles` reads the deployment's configured AppRole mount.
+  useEffect(() => {
+    if (subjectType !== "approle" || !approleMount) return;
+    let cancelled = false;
+    api
+      .listAppRoles()
+      .then((r) => {
+        if (cancelled) return;
+        const list = r?.roles ?? [];
+        setRoles(list);
+        setRoleName((n) => (n && list.includes(n) ? n : (list[0] ?? "")));
+      })
+      .catch(() => !cancelled && setRoles([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [subjectType, approleMount]);
+
   const validate = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const machine = machines.find((m) => m.id === machineId);
+      const machine = subjectType === "userpass" ? machines.find((m) => m.id === machineId) : undefined;
+      const loginNamespace = loginNs === AUTO_NS ? null : loginNs === ROOT_NS ? "" : loginNs;
+      if (subjectType === "approle") {
+        const r = await api.permissionReport({
+          subjectType,
+          approleMount,
+          roleName: roleName.trim(),
+          loginNamespace,
+        });
+        setReport(r);
+        setView("approle");
+        return;
+      }
       const r = await api.permissionReport({
+        subjectType,
         userMount,
         username: username.trim(),
-        loginNamespace: loginNs === AUTO_NS ? null : loginNs === ROOT_NS ? "" : loginNs,
+        loginNamespace,
         // The machine list comes from `auth/ferrogate/`, so prefer that mount.
         machineMount: machine
           ? options?.machine_mounts.includes("ferrogate/")
@@ -348,7 +388,7 @@ export function PermissionValidatorPage() {
     } finally {
       setLoading(false);
     }
-  }, [machines, machineId, userMount, username, loginNs, options]);
+  }, [subjectType, approleMount, roleName, machines, machineId, userMount, username, loginNs, options]);
 
   const profileNames: PermissionProfileName[] = useMemo(
     () => (report?.profiles ?? []).map((p) => p.name),
@@ -376,6 +416,11 @@ export function PermissionValidatorPage() {
     }));
   }, [report, filter, onlyWithAccess, view, profileNames]);
 
+  const approleMountOptions = (options?.approle_mounts ?? []).map((m) => ({ value: m, label: `auth/${m}` }));
+  const subjectOptions: { value: SubjectType; label: string }[] = [
+    { value: "userpass", label: "User (userpass)" },
+    ...(approleMountOptions.length > 0 ? [{ value: "approle" as SubjectType, label: "AppRole" }] : []),
+  ];
   const userMountOptions = (options?.user_mounts ?? []).map((m) => ({ value: m, label: `auth/${m}` }));
   const nsOptions = [
     { value: AUTO_NS, label: "Automatic (where the login lands)" },
@@ -397,8 +442,8 @@ export function PermissionValidatorPage() {
         <div>
           <h1 className="text-2xl font-bold">Permission Validator</h1>
           <p className="text-sm text-[var(--color-text-muted)]">
-            What a user can do on every mount of every namespace — alone, on a FerroGate machine, or the machine by
-            itself. Read-only; computed by the server&apos;s own policy evaluator.
+            What a user or an AppRole can do on every mount of every namespace — a user alone, on a FerroGate machine,
+            or the machine by itself. Read-only; computed by the server&apos;s own policy evaluator.
           </p>
         </div>
 
@@ -416,23 +461,57 @@ export function PermissionValidatorPage() {
               void validate();
             }}
           >
-            {userMountOptions.length > 1 && (
+            {subjectOptions.length > 1 && (
               <Select
-                label="User auth mount"
-                value={userMount}
-                onChange={(e) => setUserMount(e.target.value)}
-                options={userMountOptions}
+                label="Subject type"
+                value={subjectType}
+                onChange={(e) => setSubjectType(e.target.value as SubjectType)}
+                options={subjectOptions}
               />
             )}
-            {users.length > 0 ? (
-              <Select
-                label="User"
-                value={username}
-                onChange={(e) => setUsername(e.target.value)}
-                options={users.map((u) => ({ value: u, label: u }))}
-              />
-            ) : (
-              <Input label="User" value={username} onChange={(e) => setUsername(e.target.value)} />
+            {subjectType === "userpass" && (
+              <>
+                {userMountOptions.length > 1 && (
+                  <Select
+                    label="User auth mount"
+                    value={userMount}
+                    onChange={(e) => setUserMount(e.target.value)}
+                    options={userMountOptions}
+                  />
+                )}
+                {users.length > 0 ? (
+                  <Select
+                    label="User"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    options={users.map((u) => ({ value: u, label: u }))}
+                  />
+                ) : (
+                  <Input label="User" value={username} onChange={(e) => setUsername(e.target.value)} />
+                )}
+              </>
+            )}
+            {subjectType === "approle" && (
+              <>
+                {approleMountOptions.length > 1 && (
+                  <Select
+                    label="AppRole auth mount"
+                    value={approleMount}
+                    onChange={(e) => setApproleMount(e.target.value)}
+                    options={approleMountOptions}
+                  />
+                )}
+                {roles.length > 0 ? (
+                  <Select
+                    label="Role"
+                    value={roleName}
+                    onChange={(e) => setRoleName(e.target.value)}
+                    options={roles.map((r) => ({ value: r, label: r }))}
+                  />
+                ) : (
+                  <Input label="Role" value={roleName} onChange={(e) => setRoleName(e.target.value)} />
+                )}
+              </>
             )}
             <Select
               label="Login namespace"
@@ -440,7 +519,7 @@ export function PermissionValidatorPage() {
               onChange={(e) => setLoginNs(e.target.value)}
               options={nsOptions}
             />
-            {options?.machine_auth_available && (
+            {subjectType === "userpass" && options?.machine_auth_available && (
               <Select
                 label="Machine (FerroGate)"
                 value={machineId}
@@ -448,7 +527,7 @@ export function PermissionValidatorPage() {
                 options={machineOptions}
               />
             )}
-            {options?.machine_auth_available && machineId && (
+            {subjectType === "userpass" && options?.machine_auth_available && machineId && (
               <p className="col-span-2 text-xs text-[var(--color-text-muted)]">
                 The machine alone lands where its namespace assignment sends a login (root without one); the
                 combined session stays in the user&apos;s login namespace, and is refused when the machine is not
@@ -456,7 +535,11 @@ export function PermissionValidatorPage() {
               </p>
             )}
             <div className="col-span-2 flex justify-end">
-              <Button type="submit" loading={loading} disabled={!userMount || !username.trim()}>
+              <Button
+                type="submit"
+                loading={loading}
+                disabled={subjectType === "approle" ? !approleMount || !roleName.trim() : !userMount || !username.trim()}
+              >
                 Validate
               </Button>
             </div>
@@ -472,7 +555,7 @@ export function PermissionValidatorPage() {
         {!report && !error && (
           <EmptyState
             title="No report yet"
-            description="Pick a user (and optionally a machine), then press Validate."
+            description="Pick a user (and optionally a machine) or an AppRole role, then press Validate."
           />
         )}
 
@@ -496,11 +579,11 @@ export function PermissionValidatorPage() {
                   </div>
                 ))}
               </div>
-              {report.subject.user.group_policies.length > 0 && (
+              {(report.subject.user ?? report.subject.approle)?.group_policies.length ? (
                 <p className="mt-3 text-xs text-[var(--color-text-muted)]">
-                  From identity groups: {report.subject.user.group_policies.join(", ")}
+                  From identity groups: {(report.subject.user ?? report.subject.approle)?.group_policies.join(", ")}
                 </p>
-              )}
+              ) : null}
               {report.warnings.length > 0 && (
                 <ul className="mt-3 space-y-1 text-xs text-yellow-400">
                   {report.warnings.map((w) => (

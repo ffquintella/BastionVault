@@ -124,12 +124,51 @@ const REPORT = {
   ],
 };
 
-function serve(opts: { machineAuth: boolean; report?: unknown; reportError?: string }) {
+const APPROLE_REPORT = {
+  scope_namespace: "",
+  machine_auth_available: false,
+  subject: {
+    approle: {
+      mount: "approle/",
+      role_name: "payments",
+      login_namespace: "",
+      entity_id: null,
+      direct_policies: ["p-user"],
+      group_policies: ["p-group"],
+      token_policies: ["p-user", "p-group", "default"],
+      bypass_machine_binding: true,
+      bound_machines: 0,
+    },
+  },
+  profiles: [
+    { name: "approle", policies: ["p-user", "p-group", "default"], binding_namespace: "", child_visible: false, refused: null },
+  ],
+  warnings: [],
+  namespaces: [
+    {
+      path: "",
+      profiles: { approle: { operable: true, via: "binding", evaluated_policies: ["p-user"], missing_policies: [] } },
+      mounts: [
+        {
+          path: "secret/",
+          qualified_path: "secret/",
+          kind: "secret",
+          type: "kv-v2",
+          global: false,
+          results: { approle: result(["read", "list"]) },
+        },
+      ],
+    },
+  ],
+};
+
+function serve(opts: { machineAuth: boolean; report?: unknown; reportError?: string; approle?: boolean }) {
   mockInvoke.mockImplementation((cmd: string) => {
     switch (cmd) {
       case "permission_report_options":
         return Promise.resolve({
           user_mounts: ["userpass/"],
+          approle_mounts: opts.approle ? ["approle/"] : [],
           machine_mounts: opts.machineAuth ? ["ferrogate/"] : [],
           machine_auth_available: opts.machineAuth,
         });
@@ -137,6 +176,8 @@ function serve(opts: { machineAuth: boolean; report?: unknown; reportError?: str
         return Promise.resolve({ users: ["alice", "bob"] });
       case "list_namespaces":
         return Promise.resolve({ namespaces: ["tenant"] });
+      case "list_approles":
+        return Promise.resolve({ roles: ["payments", "billing"] });
       case "ferrogate_list_machines":
         return Promise.resolve([{ id: MACHINE_ID, spiffe_id: "spiffe://test/host/1", status: "approved", policies: [] }]);
       case "permission_report":
@@ -212,6 +253,37 @@ describe("PermissionValidatorPage", () => {
     expect(within(screen.getByTestId("mount-tenant-secret/")).getAllByText("unreachable").length).toBeGreaterThan(0);
     expect(screen.getByText(/locked out after failed logins/)).toBeInTheDocument();
     expect(screen.getByText("From identity groups: p-group")).toBeInTheDocument();
+  });
+
+  it("offers the AppRole subject only when an approle mount exists", async () => {
+    serve({ machineAuth: false });
+    renderPage();
+    await waitFor(() => expect(screen.getByLabelText("User")).toHaveValue("alice"));
+    expect(screen.queryByLabelText("Subject type")).not.toBeInTheDocument();
+  });
+
+  it("reports an AppRole role without a user or machine", async () => {
+    serve({ machineAuth: true, approle: true, report: APPROLE_REPORT });
+    renderPage();
+    const subject = await screen.findByLabelText("Subject type");
+    fireEvent.change(subject, { target: { value: "approle" } });
+    // The field is a text input until the role list arrives, then a select.
+    await waitFor(() => expect(screen.getByLabelText("Role")).toHaveValue("payments"));
+    expect(screen.queryByLabelText("User")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Machine (FerroGate)")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+
+    await screen.findByText("Namespace (root)");
+    expect(reportCalls()[0][1]).toMatchObject({
+      subjectType: "approle",
+      approleMount: "approle/",
+      roleName: "payments",
+      loginNamespace: null,
+      machineId: null,
+    });
+    expect(screen.getByRole("tab", { name: "AppRole session" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("From identity groups: p-group")).toBeInTheDocument();
+    expect(within(screen.getByTestId("mount--secret/")).getByText("read")).toBeInTheDocument();
   });
 
   it("expands a mount's rules with the granting policy", async () => {

@@ -2668,14 +2668,17 @@ export interface McpPairing {
 /** `GET sys/permission-report`: the pickers' inputs. */
 export interface PermissionReportOptions {
   user_mounts: string[];
+  /** AppRole mounts (`approle/`), for the AppRole subject. */
+  approle_mounts: string[];
   machine_mounts: string[];
   /** False when no FerroGate mount exists: the page hides the machine picker. */
   machine_auth_available: boolean;
 }
 
-/** `user` (the user's own session), `machine` (the machine alone) or
- *  `effective` (the combined machine+user session). */
-export type PermissionProfileName = "user" | "machine" | "effective";
+/** `user` (the user's own session), `machine` (the machine alone),
+ *  `effective` (the combined machine+user session) or `approle` (the session
+ *  an AppRole login of the role gets). */
+export type PermissionProfileName = "user" | "machine" | "effective" | "approle";
 
 export interface PermissionRule {
   /** The rule as written, with its trailing `*` when it has one. */
@@ -2737,7 +2740,8 @@ export interface PermissionReport {
   scope_namespace: string;
   machine_auth_available: boolean;
   subject: {
-    user: {
+    /** Present for a userpass report. */
+    user?: {
       mount: string;
       username: string;
       login_namespace: string;
@@ -2748,7 +2752,7 @@ export interface PermissionReport {
       group_policies: string[];
       token_policies: string[];
     };
-    machine: {
+    machine?: {
       mount: string;
       id: string;
       spiffe_id: string;
@@ -2756,6 +2760,18 @@ export interface PermissionReport {
       require_user_token: boolean;
       approved_policies: string[];
     } | null;
+    /** Present for an AppRole report. */
+    approle?: {
+      mount: string;
+      role_name: string;
+      login_namespace: string;
+      entity_id: string | null;
+      direct_policies: string[];
+      group_policies: string[];
+      token_policies: string[];
+      bypass_machine_binding: boolean;
+      bound_machines: number;
+    };
   };
   profiles: PermissionProfile[];
   warnings: string[];

@@ -5577,6 +5577,51 @@ mod namespace_route_tests {
         assert!(fields.contains(&"reason=credential-refused"), "a refused login is not a token problem: {fields:?}");
     }
 
+    /// A login rejected for bad credentials (AppID/approle, userpass, ...) is
+    /// answered 4xx but not 403, so the 403-only denial hook never saw it and
+    /// the Audit page's denied view stayed empty. It must now land there as a
+    /// `credential-refused` denial naming the full login path.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn test_rejected_credential_login_is_audited_as_denied() {
+        let mut server = TestHttpServer::new("test_rejected_credential_login_denial", true).await;
+        server.token = server.root_token.clone();
+        let root = server.root_token.clone();
+
+        assert!(server.mount_auth("userpass", "userpass").is_ok());
+        let (status, resp) = server
+            .write(
+                "auth/userpass/users/ana",
+                json!({ "password": "correct-horse-battery", "policies": "default" }).as_object().cloned(),
+                Some(&root),
+            )
+            .unwrap();
+        assert!(status == 200 || status == 204, "create user failed: {status} {resp:?}");
+
+        let (status, resp) = server
+            .login("auth/userpass/login/ana", json!({ "password": "wrong-password" }).as_object().cloned(), None)
+            .unwrap();
+        // Userpass answers a bad password with a 200 carrying `data.error` and no
+        // `auth`; approle answers with an error status. Either way no token issues.
+        assert!(
+            resp.get("auth").map_or(true, |a| a.is_null()),
+            "a wrong password must not issue a token: {status} {resp:?}"
+        );
+
+        let ret = server.read("sys/audit/events", Some(&root)).unwrap().1;
+        let events = ret.get("events").and_then(|v| v.as_array()).expect("events array");
+        let denial = events
+            .iter()
+            .filter(|e| e.get("op").and_then(|v| v.as_str()) == Some("denied"))
+            .find(|e| e.get("target").and_then(|v| v.as_str()) == Some("auth/userpass/login/ana"))
+            .unwrap_or_else(|| panic!("rejected login missing from the denied view: {events:?}"));
+        let fields = denial
+            .get("changed_fields")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|f| f.as_str()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        assert!(fields.contains(&"reason=credential-refused"), "wrong reason: {fields:?}");
+    }
+
     /// The root namespace (empty path) is configurable over HTTP through the
     /// self-config route — GET/POST `/v1/sys/namespaces/` with no path. The GUI
     /// addresses it exactly this way (`format!("sys/namespaces/{{path}}")` with

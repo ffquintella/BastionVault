@@ -5,7 +5,8 @@
 A read-only GUI tool (Admin → **Permission Validator**) and a v2 route behind it
 (`GET|POST /v2/sys/permission-report`) that answer one question: *what can this
 user do, on which mounts, in which namespaces?* The operator picks a userpass
-user and, when machine authentication (FerroGate) is enabled, a machine. The
+user and, when machine authentication (FerroGate) is enabled, a machine — or,
+since T580, an AppRole role (see "AppRole subject" below). The
 server reports, for every namespace in scope and every mount in it (secret
 engines and auth methods), what three sessions may do:
 
@@ -86,6 +87,31 @@ refused can be traced to the user, to the machine, or to the intersection.
   `root`, a namespace the machine's assignment excludes) is reported with
   `refused` and reaches nothing.
 
+### AppRole subject (T580)
+
+`subject_type: "approle"` with `role_name` (and `approle_mount`, default
+`approle/`) models the session an AppRole login of that role would get, as one
+`approle` profile. It reuses the same reachability, ACL and verdict code as the
+userpass path (`finish_report`).
+
+- **Role.** Read from the mount's storage (`role/<name>`) after checking the
+  caller may `read` `auth/<mount>role/<name>`. It is read as JSON because
+  `bv-kernel` does not depend on `bv-auth-approle`; the fields used are
+  `token_policies`, `token_no_default_policy`, `bypass_machine_binding` and
+  `bound_machines`. A change to the login's composition in
+  `bv-auth-approle/src/path_login.rs` (`login_inner`) must be mirrored in
+  `approle_report`.
+- **Session.** `token_policies` unioned with the identity app-groups listing the
+  role (`GroupKind::App`, in the login namespace; a failure is a 500, not a
+  silent fall back as at login), `default` added unless withheld, a `root`
+  policy refused. Bound to `login_namespace`, else the role's first assigned
+  namespace, else root; the assignment is keyed by `approle/`, as at login.
+- **Not modelled.** The credentials decide whether a login succeeds, not what
+  its token holds: secret-id environment scopes (`approle_env_*`), source
+  address bindings and the FerroGate machine token are not evaluated. A role
+  with no bound machine, no bypass, and the server's machine gate on is
+  reported as a warning, since no login against it would succeed.
+
 ### Security
 
 - Sudo-gated (`root_paths: "permission-report"`) for both GET and POST.
@@ -115,20 +141,26 @@ response shapes.
 |---|---|---|
 | 1 | `sys/permission-report` (GET options, POST report), FerroGate `v2/machines/{id}/login-preview`, shared login composition | Complete |
 | 2 | GUI page, Tauri commands `permission_report_options` / `permission_report` | Complete |
+| 3 | AppRole subject (T580): `subject_type: "approle"`, `approle_mounts`, GUI subject selector | Complete |
 
 - Rust tests: `bv-kernel` `modules::system::permission_report::tests` (user,
   group policies, deny precedence, user+machine intersection, pending and
   unknown machine, FerroGate disabled, namespace policy and binding, machine
   namespace assignment and the combined session's binding (T574), the
   combined session widened only by both assignments (T575), unknown
-  user, sudo and read gates) and `policy::acl::rules_under_mount_tests`;
+  user, sudo and read gates; AppRole role and app-group policies, deny
+  precedence, machine-gate warning, explicit errors, the role `read` gate (T580))
+  and `policy::acl::rules_under_mount_tests`;
   `bv-auth-userpass` `login_token_policies_tests`.
 - GUI test: `gui/src/routes/PermissionValidatorPage.test.tsx`.
 
 ### What Is Not Yet Implemented
 
-- Only userpass users (password or FIDO2 logins). AppRole, OIDC, SAML and
-  certificate principals derive policies differently and are refused with a 400.
+- Only userpass users (password or FIDO2 logins) and AppRole roles. OIDC, SAML
+  and certificate principals derive policies differently and are refused with a
+  400.
+- An AppRole role is reported alone: its login's FerroGate machine token is a
+  credential, not a policy source, so there is no machine or effective profile.
 - Group- and scope-qualified rules are listed with their qualifier and marked
   `conditional`; their outcome depends on the target object (asset-group
   membership, owner, shares) and is not resolved per object.

@@ -1309,7 +1309,12 @@ impl Core {
         // on the Audit page (the in-memory counter above is per-node and
         // lost on restart). Best-effort — the 403 is returned unchanged
         // whether or not the append succeeds.
-        if matches!(err.as_ref(), Some(RvError::ErrPermissionDenied)) {
+        //
+        // A credential rejected at a login endpoint is a denial too, but it never
+        // surfaces as a 403: approle answers 4xx via an error, userpass answers 200
+        // with `data.error` and no `auth`. Without the second arm the Audit page's
+        // denied view never showed a failed AppID/approle login.
+        if matches!(err.as_ref(), Some(RvError::ErrPermissionDenied)) || self.is_rejected_login(req, &resp, &err) {
             if let Some(sink) = self.kernel_services.denial_audit() {
                 sink.record_denial(req).await;
             }
@@ -1320,6 +1325,31 @@ impl Core {
         }
 
         Ok(resp)
+    }
+
+    /// `true` when `req` was a login attempt (an unauthenticated `…/login`
+    /// write) that issued no token — rejected credentials, whether the backend
+    /// signalled that as an error or as an error-bearing response.
+    ///
+    /// Scoped to paths with a `login` segment on purpose (userpass is `login/<user>`): `sys/unseal` and
+    /// the SSO callbacks are also unauth paths, but their failures are not
+    /// credential refusals and keep their existing handling.
+    fn is_rejected_login(&self, req: &Request, resp: &Option<Response>, err: &Option<RvError>) -> bool {
+        if req.operation != bv_logical::Operation::Write
+            || req.auth.is_some()
+            || !req.path.split('/').any(|seg| seg == "login")
+        {
+            return false;
+        }
+        if !matches!(self.router.is_unauth_path(&req.path), Ok(true)) {
+            return false;
+        }
+        match (err, resp) {
+            (Some(RvError::ErrPermissionDenied), _) => false, // already recorded by the caller
+            (Some(_), _) => true,
+            (None, Some(r)) => r.auth.is_none() && r.data.as_ref().is_some_and(|d| d.contains_key("error")),
+            (None, None) => false,
+        }
     }
 
     /// Bump the change epoch for the mount this request just mutated.

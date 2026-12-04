@@ -819,14 +819,17 @@ POST /v2/sys/permission-report
 `GET` returns the picker inputs:
 
 ~~~json
-{ "user_mounts": ["userpass/"], "machine_mounts": ["ferrogate/"], "machine_auth_available": true }
+{ "user_mounts": ["userpass/"], "approle_mounts": ["approle/"], "machine_mounts": ["ferrogate/"], "machine_auth_available": true }
 ~~~
 
 `POST` body:
 
 | Field | Required | Meaning |
 |---|---|---|
-| `username` | yes | userpass user |
+| `subject_type` | no | `userpass` (default) or `approle`; anything else is a 400 |
+| `role_name` | with `approle` | AppRole role; the caller needs `read` on `auth/<mount>role/<name>`. Reports one `approle` profile; `machine_id` is ignored |
+| `approle_mount` | no | AppRole mount, default `approle/`; any other auth type is a 400 |
+| `username` | with `userpass` | userpass user |
 | `user_mount` | no | userpass mount, default `userpass/`; any other auth type is a 400 |
 | `login_namespace` | no | namespace the modelled login lands in (`""` = root); omitted: the user's default (first assigned namespace, else root). One the user's namespace assignment excludes is a 400 |
 | `machine_id` | no | 64-hex FerroGate machine handle; adds the `machine` and `effective` profiles. Without a FerroGate mount it is a 400 (`machine_auth_available: false`) |
@@ -875,6 +878,14 @@ Response (abridged):
   `child_visible`, `assignment`, `root_policy`) or why not (`not_operable`,
   `login_refused`). `global` mounts (`sys/`, `auth/`, `identity/`, ...) are
   reachable from any binding.
+- An `approle` report returns `subject.approle` (`mount`, `role_name`,
+  `login_namespace`, `entity_id`, `direct_policies`, `group_policies`,
+  `token_policies`, `bypass_machine_binding`, `bound_machines`) in place of
+  `subject.user` / `subject.machine`, and a single `approle` profile. Secret-id
+  environment scopes, source-address bindings and the FerroGate machine token
+  restrict a login, not the policies it carries, and are not modelled;
+  `warnings` says so, and also flags a role the server's machine gate would
+  refuse for lack of a bound machine.
 - `refused` names why no login would mint the session (disabled user, machine
   not approved, `require_user_token`, a `root` policy, or a namespace the
   machine's assignment excludes); it then reaches nothing.

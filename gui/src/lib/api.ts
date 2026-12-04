@@ -731,18 +731,25 @@ export const permissionReportOptions = () =>
   invoke<PermissionReportOptions>("permission_report_options");
 /** `loginNamespace` `null` lets the server pick where the login would land. */
 export const permissionReport = (req: {
-  userMount: string;
-  username: string;
+  /** Defaults to `userpass`. */
+  subjectType?: "userpass" | "approle";
+  userMount?: string;
+  username?: string;
+  approleMount?: string;
+  roleName?: string;
   loginNamespace: string | null;
-  machineMount: string | null;
-  machineId: string | null;
+  machineMount?: string | null;
+  machineId?: string | null;
 }) =>
   invoke<PermissionReport>("permission_report", {
-    userMount: req.userMount,
-    username: req.username,
+    subjectType: req.subjectType ?? "userpass",
+    userMount: req.userMount ?? null,
+    username: req.username ?? null,
+    approleMount: req.approleMount ?? null,
+    roleName: req.roleName ?? null,
     loginNamespace: req.loginNamespace,
-    machineMount: req.machineMount,
-    machineId: req.machineId,
+    machineMount: req.machineMount ?? null,
+    machineId: req.machineId ?? null,
   });
 export const writePolicy = (name: string, policy: string) =>
   invoke<void>("write_policy", { name, policy });

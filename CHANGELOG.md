@@ -75,6 +75,8 @@ EXAMPLE ENTRY:
 
 #### Permission Validator
 
+- **Pick an AppRole role in Admin → Permission Validator to see what a login of that role may do on every mount of every namespace** (T580, S124)
+  -- New Subject type selector (shown when an AppRole mount exists) with a Role picker; `POST /v2/sys/permission-report` takes `subject_type: "approle"`, `role_name` and optionally `approle_mount` and `login_namespace`, and `GET` lists `approle_mounts`. The report applies the role's token policies plus the identity app-groups of the login namespace and `default`, bound to the namespace its assignment sends a login to, and warns when the role needs a FerroGate machine it has none bound to. Read-only; the caller needs `sudo` on the route and `read` on `auth/approle/role/<name>`. Secret-id environment scopes, source-address bindings and the machine token are not modelled.
 - **See what a user can do on every mount of every namespace, alone, on a FerroGate machine, and on the machine by itself, from Admin → Permission Validator** (T573, S124)
   -- Pick a userpass user, optionally the namespace their login lands in and, when machine authentication is enabled, a machine; the report shows, per namespace and mount, the capabilities on the mount path, whether the mount is listed for the session, and the policy rules under it with the policy that wrote each one. A Compare view puts the user, machine and combined sessions side by side, so a refusal on a machine can be traced to the user, to the machine, or to the intersection. Read-only and computed by the server's own evaluator: `GET|POST /v2/sys/permission-report` needs `sudo` there and `read` on the user record (`auth/<mount>users/<name>`); including a machine also needs `sudo` on FerroGate's machine routes, through the new read-only `v2/machines/{id}/login-preview`. Covers the namespace you are working in and those below it. Userpass users only; rules qualified by `groups` or `scopes` are listed as conditional, not resolved per object.
 
@@ -535,6 +537,11 @@ EXAMPLE ENTRY:
 - Store lease records as format version 1, which adds the lease's max_ttl and its revoke state: records written by earlier versions load unchanged and are rewritten on their next update, and an older server reading a new record ignores the new fields. (T62, S13)
 
 ### Fixed
+
+#### Audit: rejected logins show in the Denied view
+
+- **Show a login refused for bad credentials (AppID/approle, userpass and every other login backend) in Admin → Audit → Denied, with reason `credential-refused`** (T581, S6)
+  -- Only a 403 was recorded as a denial, and a rejected login is not one: approle answers with a 4xx error and userpass with a 200 carrying `data.error` and no token, so those attempts appeared only as `login-failed` (user `(unknown)` for approle) and the Denied view stayed empty. A write to a `…/login…` path that issues no token now also writes a denial with the full path and the caller's address. The `login-failed` row is kept, so each failed login appears in both views; `sys/unseal` and the SSO callbacks are unchanged.
 
 #### Non-admin GUI sessions: stop the `sys/cache/version` denials
 

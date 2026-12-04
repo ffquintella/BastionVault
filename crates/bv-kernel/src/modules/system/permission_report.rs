@@ -32,6 +32,7 @@ use crate::{
 
 const USERPASS_TYPE: &str = "userpass";
 const FERROGATE_TYPE: &str = "ferrogate";
+const APPROLE_TYPE: &str = "approle";
 /// The mount every userpass login stamps (`mount_path`) and keys namespace
 /// assignments and entity aliases by, whatever path the mount is enabled at.
 const USERPASS_LOGIN_MOUNT: &str = "userpass/";
@@ -69,6 +70,10 @@ struct MountRow {
     global: bool,
 }
 
+/// The mount every AppRole login stamps (`mount_path`) and keys namespace
+/// assignments, entity aliases and app-groups by, wherever it is enabled.
+const APPROLE_LOGIN_MOUNT: &str = "approle/";
+
 /// `""` → `"(root)"`, for messages.
 fn ns_label(ns: &str) -> String {
     if ns.is_empty() {
@@ -94,6 +99,17 @@ fn valid_username(name: &str) -> bool {
         && name.len() <= 256
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
         && !name.contains("..")
+}
+
+/// Role names go into a storage key and a request path; AppRole's own route
+/// pattern is `\w[\w-]+\w`, so anything else cannot name a role.
+fn valid_role_name(name: &str) -> bool {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    name.len() >= 3
+        && name.len() <= 256
+        && name.chars().all(|c| ok(c) || c == '-')
+        && name.starts_with(ok)
+        && name.ends_with(ok)
 }
 
 fn valid_machine_id(id: &str) -> bool {
@@ -141,15 +157,18 @@ impl SystemBackend {
     ) -> Result<Option<Response>, RvError> {
         let mut user_mounts = Vec::new();
         let mut machine_mounts = Vec::new();
+        let mut approle_mounts = Vec::new();
         for (path, logical_type) in self.auth_mount_types()? {
             match logical_type.as_str() {
                 USERPASS_TYPE => user_mounts.push(Value::String(path)),
+                APPROLE_TYPE => approle_mounts.push(Value::String(path)),
                 FERROGATE_TYPE => machine_mounts.push(Value::String(path)),
                 _ => {}
             }
         }
         let data = json!({
             "user_mounts": user_mounts,
+            "approle_mounts": approle_mounts,
             "machine_auth_available": !machine_mounts.is_empty(),
             "machine_mounts": machine_mounts,
         });
@@ -182,6 +201,21 @@ impl SystemBackend {
         let auth_types = self.auth_mount_types()?;
         let machine_auth_available = auth_types.iter().any(|(_, t)| t == FERROGATE_TYPE);
         let mut warnings: Vec<String> = Vec::new();
+
+        match text_field(req, "subject_type").as_deref().unwrap_or(USERPASS_TYPE) {
+            USERPASS_TYPE => {}
+            APPROLE_TYPE => {
+                return self
+                    .approle_report(req, &policy_store, &caller_acl, &scope_ns, &auth_types, machine_auth_available)
+                    .await;
+            }
+            other => {
+                return Err(bv_error_response_status!(
+                    400,
+                    &format!("`subject_type` must be \"userpass\" or \"approle\", not {other:?}")
+                ))
+            }
+        }
 
         // ── user ──────────────────────────────────────────────────────────
         let user_mount = normalize_mount(&text_field(req, "user_mount").unwrap_or_else(|| USERPASS_LOGIN_MOUNT.into()));
@@ -220,32 +254,8 @@ impl SystemBackend {
             }
         };
 
-        // The login namespace: as requested, else where a login with no
-        // namespace lands (the first assigned namespace, or root).
-        let ns_store = self.resolve_namespace_store()?;
-        let assignment = NsAssignmentStore::new(self.core.as_ref())?.get(USERPASS_LOGIN_MOUNT, &username).await?;
-        let login_ns = match text_field(req, "login_namespace") {
-            Some(raw) => crate::kernel_api::namespace::normalize_path(&raw)?,
-            None => assignment
-                .as_ref()
-                .and_then(|a| default_login_namespace(&a.namespaces))
-                .map(str::to_string)
-                .unwrap_or_default(),
-        };
-        let login_ns_record = ns_store
-            .get_by_path(&login_ns)
-            .await?
-            .ok_or_else(|| bv_error_response_status!(404, &format!("no such namespace: {login_ns:?}")))?;
-        if let Some(a) = assignment.as_ref().filter(|a| !namespace_allowed(&a.namespaces, &login_ns)) {
-            return Err(bv_error_response_status!(
-                400,
-                &format!(
-                    "user {username:?} may not log in to namespace {} (namespace assignment: {})",
-                    ns_label(&login_ns),
-                    a.namespaces.iter().map(|n| ns_label(n)).collect::<Vec<_>>().join(", ")
-                )
-            ));
-        }
+        let (login_ns, login_ns_record) =
+            self.report_login_namespace(req, USERPASS_LOGIN_MOUNT, &username, &format!("user {username:?}")).await?;
 
         // Group expansion as the login runs it, but a failure is an error
         // here: a report silently missing group policies would mislead.
@@ -384,10 +394,46 @@ impl SystemBackend {
             }
         }
 
+        self.finish_report(
+            &policy_store,
+            &scope_ns,
+            machine_auth_available,
+            profiles,
+            json!({
+                "user": {
+                    "mount": user_mount,
+                    "username": username,
+                    "login_namespace": login_ns,
+                    "entity_id": entity_id,
+                    "disabled": user.disabled,
+                    "locked": locked,
+                    "direct_policies": direct,
+                    "group_policies": group_policies,
+                    "token_policies": user_policies,
+                },
+                "machine": machine_subject,
+            }),
+            warnings,
+        )
+        .await
+    }
+
+    /// The part of the report every subject shares: each namespace in scope,
+    /// each mount in it, and what each modelled session may do there.
+    async fn finish_report(
+        &self,
+        policy_store: &PolicyStore,
+        scope_ns: &str,
+        machine_auth_available: bool,
+        profiles: Vec<Profile>,
+        subject: Value,
+        warnings: Vec<String>,
+    ) -> Result<Option<Response>, RvError> {
+        let ns_store = self.resolve_namespace_store()?;
         // ── evaluation ────────────────────────────────────────────────────
         let mut namespaces = ns_store.list_all().await?;
         namespaces.retain(|ns| {
-            scope_ns.is_empty() || ns.path == scope_ns || token_binding::is_descendant(&ns.path, &scope_ns)
+            scope_ns.is_empty() || ns.path == scope_ns || token_binding::is_descendant(&ns.path, scope_ns)
         });
         namespaces.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -398,7 +444,7 @@ impl SystemBackend {
         for p in &profiles {
             global.push(match p.refused {
                 Some(_) => None,
-                None => self.evaluate_profile(&policy_store, p, "", true).await?.acl,
+                None => self.evaluate_profile(policy_store, p, "", true).await?.acl,
             });
         }
 
@@ -407,7 +453,7 @@ impl SystemBackend {
             let mounts = self.report_mounts(&ns.uuid, &ns.path).await?;
             let mut evals: Vec<NsEval> = Vec::with_capacity(profiles.len());
             for p in &profiles {
-                evals.push(self.evaluate_profile(&policy_store, p, &ns.path, false).await?);
+                evals.push(self.evaluate_profile(policy_store, p, &ns.path, false).await?);
             }
 
             let mut status = Map::new();
@@ -459,25 +505,189 @@ impl SystemBackend {
         let data = json!({
             "scope_namespace": scope_ns,
             "machine_auth_available": machine_auth_available,
-            "subject": {
-                "user": {
-                    "mount": user_mount,
-                    "username": username,
-                    "login_namespace": login_ns,
-                    "entity_id": entity_id,
-                    "disabled": user.disabled,
-                    "locked": locked,
-                    "direct_policies": direct,
-                    "group_policies": group_policies,
-                    "token_policies": user_policies,
-                },
-                "machine": machine_subject,
-            },
+            "subject": subject,
             "profiles": profile_rows,
             "warnings": warnings,
             "namespaces": ns_rows,
         });
         Ok(Some(Response::data_response(data.as_object().cloned())))
+    }
+
+    /// The namespace a login by `name` on `mount` lands in: as requested
+    /// (`login_namespace`), else where a login naming none lands (the first
+    /// assigned namespace, or root). A namespace the principal's assignment
+    /// excludes is a 400, an unknown one a 404.
+    async fn report_login_namespace(
+        &self,
+        req: &Request,
+        mount: &str,
+        name: &str,
+        principal: &str,
+    ) -> Result<(String, crate::modules::namespace::Namespace), RvError> {
+        let ns_store = self.resolve_namespace_store()?;
+        let assignment = NsAssignmentStore::new(self.core.as_ref())?.get(mount, name).await?;
+        let login_ns = match text_field(req, "login_namespace") {
+            Some(raw) => crate::kernel_api::namespace::normalize_path(&raw)?,
+            None => assignment
+                .as_ref()
+                .and_then(|a| default_login_namespace(&a.namespaces))
+                .map(str::to_string)
+                .unwrap_or_default(),
+        };
+        let record = ns_store
+            .get_by_path(&login_ns)
+            .await?
+            .ok_or_else(|| bv_error_response_status!(404, &format!("no such namespace: {login_ns:?}")))?;
+        if let Some(a) = assignment.as_ref().filter(|a| !namespace_allowed(&a.namespaces, &login_ns)) {
+            return Err(bv_error_response_status!(
+                400,
+                &format!(
+                    "{principal} may not log in to namespace {} (namespace assignment: {})",
+                    ns_label(&login_ns),
+                    a.namespaces.iter().map(|n| ns_label(n)).collect::<Vec<_>>().join(", ")
+                )
+            ));
+        }
+        Ok((login_ns, record))
+    }
+
+    /// The `approle` subject: what the token an AppRole login of `role_name`
+    /// would get may do. The role is read from the mount's storage and the
+    /// session composed as `bv-auth-approle`'s login does (the role's
+    /// `token_policies` unioned with identity app-groups of the login
+    /// namespace, `default` added unless withheld). A login's credentials
+    /// (role id, secret id, FerroGate machine token, source address) decide
+    /// whether it succeeds, not what the token holds, so they are not modelled;
+    /// a role that cannot satisfy the machine gate is reported as a warning.
+    async fn approle_report(
+        &self,
+        req: &Request,
+        policy_store: &PolicyStore,
+        caller_acl: &ACL,
+        scope_ns: &str,
+        auth_types: &[(String, String)],
+        machine_auth_available: bool,
+    ) -> Result<Option<Response>, RvError> {
+        let mount = normalize_mount(&text_field(req, "approle_mount").unwrap_or_else(|| APPROLE_LOGIN_MOUNT.into()));
+        match auth_types.iter().find(|(p, _)| *p == mount) {
+            Some((_, t)) if t == APPROLE_TYPE => {}
+            Some((_, t)) => {
+                return Err(bv_error_response_status!(
+                    400,
+                    &format!("auth/{mount} is a {t:?} mount; `subject_type` \"approle\" needs an approle mount")
+                ))
+            }
+            None => return Err(bv_error_response_status!(400, &format!("no auth method is enabled at auth/{mount}"))),
+        }
+        let role_name = text_field(req, "role_name").map(|r| r.trim().to_lowercase()).unwrap_or_default();
+        if !valid_role_name(&role_name) {
+            return Err(bv_error_response_status!(
+                400,
+                "`role_name` is required and must be a valid AppRole role name"
+            ));
+        }
+        let role_path = format!("auth/{mount}role/{role_name}");
+        if !caller_acl.explain_capability(&role_path, Capability::Read).allowed {
+            return Err(bv_error_response_status!(
+                403,
+                &format!("permission denied: the caller has no `read` capability on {role_path}")
+            ));
+        }
+        let view = self
+            .core
+            .router()
+            .matching_view(&format!("auth/{mount}"))?
+            .ok_or_else(|| bv_error_response_status!(500, &format!("auth/{mount} has no storage view")))?;
+        let record: Value = match view.get(&format!("role/{role_name}")).await? {
+            Some(raw) => serde_json::from_slice(&raw.value)?,
+            None => return Err(bv_error_response_status!(404, &format!("unknown role {role_name:?} on auth/{mount}"))),
+        };
+
+        let (login_ns, login_ns_record) =
+            self.report_login_namespace(req, APPROLE_LOGIN_MOUNT, &role_name, &format!("role {role_name:?}")).await?;
+
+        let direct = strings(record.get("token_policies"));
+        let no_default = record.get("token_no_default_policy").and_then(Value::as_bool).unwrap_or(false);
+        let expanded = match VaultCtx::identity(self.core.as_ref()) {
+            Some(identity) => identity
+                .expand_group_policies(crate::kernel_api::identity::GroupKind::App, &role_name, &direct, &login_ns)
+                .await
+                .map_err(|e| {
+                    bv_error_response_status!(
+                        500,
+                        &format!("identity group expansion failed for role {role_name:?}: {e}; no report was produced")
+                    )
+                })?,
+            None => direct.clone(),
+        };
+        let group_policies: Vec<String> = expanded.iter().filter(|p| !direct.contains(p)).cloned().collect();
+        let (token_policies, root_refusal) = issued_policies(expanded, no_default);
+
+        let mut warnings: Vec<String> = Vec::new();
+        let entity_id = match self.get_module::<IdentityModule>("identity").ok().and_then(|m| m.entity_store()) {
+            Some(store) => store.get_by_alias_ns(APPROLE_LOGIN_MOUNT, &role_name, &login_ns).await?.map(|e| e.id),
+            None => None,
+        };
+        if entity_id.is_none() {
+            warnings.push(format!(
+                "role {role_name:?} has no identity entity in namespace {} yet (a login creates one); owner-scoped \
+                 rules and entity templates are evaluated without it",
+                ns_label(&login_ns)
+            ));
+        }
+        let bypass = record.get("bypass_machine_binding").and_then(Value::as_bool).unwrap_or(false);
+        let bound_machines = record.get("bound_machines").and_then(Value::as_array).map_or(0, Vec::len);
+        let machine_gate =
+            VaultCtx::approle_require_machine(self.core.as_ref()).load(std::sync::atomic::Ordering::Relaxed);
+        if machine_gate && !bypass && bound_machines == 0 {
+            warnings.push(format!(
+                "role {role_name:?} binds no FerroGate machine and the server requires one, so no login against it \
+                 succeeds until a machine is bound (or the role bypasses machine binding)"
+            ));
+        }
+        warnings.push(
+            "secret-id environment scopes and source-address bindings restrict a login further, not the policies; \
+             they are not modelled"
+                .into(),
+        );
+
+        let child_visible = token_binding::login_child_visible(&self.core, &login_ns).await;
+        let mut auth = Auth {
+            display_name: role_name.clone(),
+            policies: token_policies.clone(),
+            token_policies: token_policies.clone(),
+            ..Default::default()
+        };
+        auth.metadata.insert("role_name".into(), role_name.clone());
+        auth.metadata.insert("mount_path".into(), APPROLE_LOGIN_MOUNT.into());
+        if let Some(id) = entity_id.as_ref() {
+            auth.metadata.insert("entity_id".into(), id.clone());
+        }
+        token_binding::stamp_binding(&mut auth.metadata, &login_ns, &login_ns_record.uuid, child_visible);
+
+        let profiles =
+            vec![Profile { name: "approle", auth, binding_ns: login_ns.clone(), child_visible, refused: root_refusal }];
+        self.finish_report(
+            policy_store,
+            scope_ns,
+            machine_auth_available,
+            profiles,
+            json!({
+                "approle": {
+                    "mount": mount,
+                    "role_name": role_name,
+                    "login_namespace": login_ns,
+                    "entity_id": entity_id,
+                    "direct_policies": direct,
+                    "group_policies": group_policies,
+                    "token_policies": token_policies,
+                    "bypass_machine_binding": bypass,
+                    "bound_machines": bound_machines,
+                },
+            }),
+            warnings,
+        )
+        .await
     }
 
     /// Every auth mount as `(path, type)`, e.g. `("userpass/", "userpass")`.
@@ -1082,5 +1292,108 @@ mod tests {
         let (code, msg) = status(&e).expect("an explicit status");
         assert_eq!(code, 403);
         assert!(msg.contains("auth/userpass/users/frank"), "{msg}");
+    }
+
+    /// AppRole mount plus a role carrying `policies`; `bypass` skips the
+    /// FerroGate machine requirement, which these tests do not exercise.
+    #[maybe_async::maybe_async]
+    async fn approle_role(core: &Arc<Core>, root: &str, name: &str, policies: &str, bypass: bool) {
+        let body = json!({ "policies": policies, "bypass_machine_binding": bypass });
+        ok(core, root, Operation::Write, &format!("auth/approle/role/{name}"), None, body).await;
+    }
+
+    #[maybe_async::maybe_async]
+    async fn approle_vault(name: &str) -> (bastion_vault::BastionVault, Arc<Core>, String) {
+        let (bvault, core, root) = vault(name).await;
+        ok(&core, &root, Operation::Write, "sys/auth/approle", None, json!({ "type": "approle" })).await;
+        (bvault, core, root)
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn approle_report_lists_role_and_app_group_policies() {
+        let (_bv, core, root) = approle_vault("permission_report_approle").await;
+        approle_role(&core, &root, "payments", "p-user", true).await;
+        let body = json!({ "members": "payments", "policies": "p-group" });
+        ok(&core, &root, Operation::Write, "identity/group/app/apps", None, body).await;
+
+        let opts = ok(&core, &root, Operation::Read, "sys/permission-report", None, Value::Null).await;
+        assert_eq!(names(&opts["approle_mounts"]), vec!["approle/"]);
+
+        let r = report(&core, &root, json!({ "subject_type": "approle", "role_name": "Payments" })).await.unwrap();
+        let subject = &r["subject"]["approle"];
+        assert_eq!(subject["role_name"], "payments");
+        assert_eq!(subject["login_namespace"], "");
+        assert_eq!(names(&subject["direct_policies"]), vec!["p-user"]);
+        assert_eq!(names(&subject["group_policies"]), vec!["p-group"]);
+        let issued = names(&subject["token_policies"]);
+        for p in ["p-user", "p-group", "default"] {
+            assert!(issued.contains(&p.to_string()), "{p} must be issued: {issued:?}");
+        }
+        let profile_names: Vec<&str> =
+            r["profiles"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        assert_eq!(profile_names, ["approle"]);
+        assert!(r["subject"]["user"].is_null(), "no user subject on an approle report");
+
+        let c = caps(mount(&r, "", "secret/"), "approle");
+        assert!(c.contains(&"read".to_string()) && c.contains(&"list".to_string()), "secret/: {c:?}");
+        assert!(caps(mount(&r, "", "grp/"), "approle").contains(&"read".to_string()), "app-group policy reaches grp/");
+        assert_eq!(caps(mount(&r, "", "mkv/"), "approle"), vec!["deny"]);
+        assert_eq!(namespace(&r, "")["profiles"]["approle"]["via"], "binding");
+        let warnings = names(&r["warnings"]).join("\n");
+        assert!(!warnings.contains("binds no FerroGate machine"), "a bypassed role needs no machine: {warnings}");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn an_approle_deny_wins_and_a_missing_machine_is_warned_about() {
+        let (_bv, core, root) = approle_vault("permission_report_approle_deny").await;
+        approle_role(&core, &root, "locked", "p-user,p-deny", true).await;
+        let r = report(&core, &root, json!({ "subject_type": "approle", "role_name": "locked" })).await.unwrap();
+        assert_eq!(caps(mount(&r, "", "secret/"), "approle"), vec!["deny"]);
+
+        // Without the bypass the role needs a bound machine under the server's
+        // default machine gate; it has none.
+        approle_role(&core, &root, "nomachine", "p-user", false).await;
+        let r = report(&core, &root, json!({ "subject_type": "approle", "role_name": "nomachine" })).await;
+        let warnings = names(&r.unwrap()["warnings"]).join("\n");
+        assert!(warnings.contains("binds no FerroGate machine"), "{warnings}");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn approle_subjects_fail_explicitly() {
+        let (_bv, core, root) = approle_vault("permission_report_approle_errors").await;
+        let missing = report(&core, &root, json!({ "subject_type": "approle", "role_name": "ghost-role" })).await;
+        assert_eq!(status(&missing).map(|s| s.0), Some(404), "{missing:?}");
+        for bad in ["", "x", "../escape", "a b c", "-lead"] {
+            let r = report(&core, &root, json!({ "subject_type": "approle", "role_name": bad })).await;
+            assert_eq!(status(&r).map(|s| s.0), Some(400), "role {bad:?}: {r:?}");
+        }
+        let wrong_mount = report(
+            &core,
+            &root,
+            json!({ "subject_type": "approle", "role_name": "payments", "approle_mount": "userpass/" }),
+        )
+        .await;
+        assert_eq!(status(&wrong_mount).map(|s| s.0), Some(400), "{wrong_mount:?}");
+        let unknown_type = report(&core, &root, json!({ "subject_type": "oidc", "role_name": "payments" })).await;
+        assert_eq!(status(&unknown_type).map(|s| s.0), Some(400), "{unknown_type:?}");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn the_caller_needs_read_on_the_role() {
+        let (_bv, core, root) = approle_vault("permission_report_approle_authz").await;
+        approle_role(&core, &root, "payments", "p-user", true).await;
+        policy(
+            &core,
+            &root,
+            None,
+            "rep-sudo",
+            r#"path "sys/permission-report" { capabilities = ["read", "update", "sudo"] }"#,
+        )
+        .await;
+        let sudo = mint(&core, &root, "rep-sudo").await;
+        let e = report(&core, &sudo, json!({ "subject_type": "approle", "role_name": "payments" })).await;
+        let (code, msg) = status(&e).expect("an explicit status");
+        assert_eq!(code, 403);
+        assert!(msg.contains("auth/approle/role/payments"), "{msg}");
     }
 }

@@ -781,6 +781,18 @@ impl SystemBackend {
                     // sudo-gated via `root_paths`. HTTP shim under /v2/sys only.
                     pattern: "permission-report$",
                     fields: {
+                        "subject_type": {
+                            field_type: FieldType::Str,
+                            description: r#"`userpass` (default) or `approle`."#
+                        },
+                        "approle_mount": {
+                            field_type: FieldType::Str,
+                            description: r#"AppRole mount of the role (default `approle/`); `subject_type` `approle` only."#
+                        },
+                        "role_name": {
+                            field_type: FieldType::Str,
+                            description: r#"The AppRole role to report on; `subject_type` `approle` only."#
+                        },
                         "user_mount": {
                             field_type: FieldType::Str,
                             description: r#"Userpass mount of the user (default `userpass/`)."#
