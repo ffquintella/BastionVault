@@ -118,6 +118,35 @@ describe("NamespaceGuardBanner", () => {
     await waitFor(() => expect(reload).toHaveBeenCalled());
   });
 
+  it("names both keys of a combined machine+user session and offers no one-click grant", async () => {
+    mocked.capabilitiesSelf.mockResolvedValue({
+      paths: {},
+      namespace_operable: false,
+      token_namespace: "",
+      active_namespace: "dti",
+    });
+    const machine = "4f2a0c1e9b7d3a5f6e8c0b2d4a6f8e1c3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a";
+    mocked.sessionPrincipal.mockResolvedValue({
+      mount: "userpass/",
+      name: "felipe",
+      known: true,
+      machine: { mount: "ferrogate/", name: machine },
+    });
+
+    renderBanner();
+
+    const alert = await screen.findByRole("alert");
+    await waitFor(() => expect(alert).toHaveTextContent("userpass/felipe"));
+    expect(alert).toHaveTextContent(/needs an allowed-namespace entry for both/i);
+    expect(alert).toHaveTextContent(`ferrogate/${machine.slice(0, 12)}`);
+    expect(alert).not.toHaveTextContent(/cannot be matched/i);
+    // Writing the machine's entry would widen its machine-only sessions too.
+    expect(
+      screen.queryByRole("button", { name: /grant access/i }),
+    ).not.toBeInTheDocument();
+    expect(mocked.setNsAssignment).not.toHaveBeenCalled();
+  });
+
   it("explains without offering a grant when the token stamps no principal", async () => {
     mocked.capabilitiesSelf.mockResolvedValue({
       paths: {},

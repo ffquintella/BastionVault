@@ -97,7 +97,13 @@ export function NamespaceGuardBanner() {
   if (!state) return null;
 
   const label = (ns: string) => (ns === "" ? "root" : ns);
-  const canFix = principal?.known === true;
+  // A combined FerroGate machine+user session needs both the user's and the
+  // machine's entries. Writing the machine's from here would also widen every
+  // machine-only session of that machine, so it is left to the pages that
+  // show it; the banner names both keys instead.
+  const combined = principal?.known === true ? principal.machine ?? null : null;
+  const canFix = principal?.known === true && !combined;
+  const shortId = (id: string) => (id.length > 12 ? `${id.slice(0, 12)}…` : id);
 
   return (
     <div
@@ -108,7 +114,21 @@ export function NamespaceGuardBanner() {
       <span className="min-w-0 text-amber-400/90">
         Your session token is bound to the{" "}
         <code className="font-mono">{label(state.tokenNs)}</code> namespace and{" "}
-        {canFix ? (
+        {combined ? (
+          <>
+            this machine+user session needs an allowed-namespace entry for both{" "}
+            <code className="font-mono">
+              {principal?.mount}
+              {principal?.name}
+            </code>{" "}
+            and machine{" "}
+            <code className="font-mono" title={`${combined.mount}${combined.name}`}>
+              {combined.mount}
+              {shortId(combined.name)}
+            </code>{" "}
+            covering{" "}
+          </>
+        ) : canFix ? (
           <>
             <code className="font-mono">
               {principal.mount}
@@ -125,7 +145,9 @@ export function NamespaceGuardBanner() {
         browse this namespace but not read or write its data.{" "}
         {canFix
           ? "Granting it applies to this session immediately — no new sign-in."
-          : "An administrator can grant it under Admin → Users → Allowed namespaces."}
+          : combined
+            ? "An administrator can grant it under Admin → Users and Machines (FerroGate) → Allowed namespaces; it applies without a new sign-in."
+            : "An administrator can grant it under Admin → Users → Allowed namespaces."}
       </span>
       {canFix && (
         <button

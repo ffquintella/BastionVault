@@ -478,10 +478,25 @@ the others, with the machine id as the name. A combined machine+user login is
 bound to the user session's namespace instead (a header naming another one is
 a 403 `namespace_mismatch`), its `child_visible` is the user session's AND the
 namespace default, and the machine's assignment must still permit it. At
-request time `token_binding::assignment_principal` keys a `ferrogate/` token
-by its `machine_id` only, which only machine-only sessions carry: a combined
-session is never widened, and a user's name is never read under `ferrogate/`,
-so a user named like a machine id cannot reach the machine's record.
+request time `token_binding::assignment_principal` keys a machine-only
+`ferrogate/` token by its `machine_id`; a user's name is never read under
+`ferrogate/`, so a user named like a machine id cannot reach the machine's
+record.
+
+**Combined sessions at request time (T575).** A combined session has two
+principals, so `token_binding::combined_assignment_principals` keys it by both:
+the user as `(combined_user_mount, username)` — the user session's own
+`mount_path`, so the same record the user's own session is widened by — and the
+machine as `(ferrogate/, combined_machine_id)`. `token_operable_checked` widens
+it only where **both** records cover the namespace (each by the
+single-principal `namespace_allowed` rule), so it is never wider than either
+principal alone; a missing record for either keeps the strict verdict. The two
+keys are reserved (`bv_logical::RESERVED_TOKEN_META_KEYS`), are distinct from
+the machine-only `machine_id`, and are read only under `ferrogate/`. A user
+mount of `ferrogate/` (a FerroGate session bound as the user) is never
+recorded or read, so the user half cannot land in the machines' key space.
+Combined tokens minted before T575 lack the keys and stay strict until the
+next login; there is nothing to migrate.
 
 #### Unscoped login → the principal's default namespace
 
@@ -710,7 +725,7 @@ decisions and rationale.
 | `gui/src-tauri/src/commands/namespaces.rs` + `gui/src/lib/api.ts` | `get/set/delete_ns_assignment` Tauri commands (root-scoped via `make_request_root`) + api wrappers. | ✅ Done |
 | `gui/src-tauri/src/commands/auth.rs::session_principal` + `gui/src/components/NamespaceGuardBanner.tsx` | **Diagnose and repair, instead of "sign in again".** The banner reads the session's `(mount, name)` off `auth/token/lookup-self`, names the allowed-namespace entry that principal lacks, and offers a one-click grant that appends the active namespace to the principal's existing assignment. The write is the same root/sudo-gated route the Users page uses, so it creates no authority the caller did not already hold, and operability is resolved per request — the grant lands on the open session with no new token. A token that stamps no principal reports `known: false` and gets the explanation only, which is exactly the case where no assignment could be matched to it. | ✅ Done |
 | `gui/src/routes/UsersPage.tsx` + `gui/src/routes/AppRolePage.tsx` | "Allowed namespaces" multi-select (empty ⇒ unrestricted), shown only when child namespaces exist. Users page edits load/save the current assignment; AppRole page sets it at create. | ✅ Done |
-| `crates/bv-auth-ferrogate/src/path_machines.rs` (`machine_session_binding`, `combined_session_binding`) + `token_binding::assignment_principal` + `gui/src/routes/FerroGatePage.tsx` (T574) | Per-machine assignment keyed `(ferrogate/, <machine id>)`: machine-only sessions land in the machine's namespace and are widened by its record; combined sessions stay in the user's namespace, need the machine assigned there, and are never widened. Machines → Approve/Edit has the "Allowed namespaces" control, saved before the approval and never written when the current record could not be read. Login preview and `sys/permission-report` use the same binding functions. | ✅ Done |
+| `crates/bv-auth-ferrogate/src/path_machines.rs` (`machine_session_binding`, `combined_session_binding`) + `token_binding::assignment_principal` + `gui/src/routes/FerroGatePage.tsx` (T574) | Per-machine assignment keyed `(ferrogate/, <machine id>)`: machine-only sessions land in the machine's namespace and are widened by its record; combined sessions stay in the user's namespace, need the machine assigned there, and (since T575, `combined_assignment_principals`) are widened only where the user's and the machine's records both allow. Machines → Approve/Edit has the "Allowed namespaces" control, saved before the approval and never written when the current record could not be read. Login preview and `sys/permission-report` use the same binding functions. | ✅ Done |
 
 ### Not In Scope
 

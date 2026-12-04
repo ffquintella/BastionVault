@@ -274,10 +274,11 @@ async fn test_assignment_widening_covers_every_principal_mount() {
 }
 
 /// T574 regression: under `ferrogate/` assignments are keyed by machine id,
-/// so a combined machine+user session (which carries the user's `username`)
-/// is never widened — not by a record keyed by the user's name there, and not
-/// by the machine's own record, even when the user's name *is* the machine's
-/// id. A machine-only session never reaches a user's record either.
+/// so a combined machine+user session is never widened by one principal alone
+/// — not by a record keyed by the user's name there, and not by the machine's
+/// own record, even when the user's name *is* the machine's id. A machine-only
+/// session never reaches a user's record either. (A pre-T575 combined token,
+/// without the combined keys, stays strict even with both records.)
 #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
 async fn test_ferrogate_assignment_principal_isolation() {
     use crate::logical::Auth;
@@ -304,22 +305,42 @@ async fn test_ferrogate_assignment_principal_isolation() {
         }
         auth
     };
+    const OTHER_MACHINE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
     let machine_only = session(&[("spiffe_id", "spiffe://t/host/a"), ("machine_id", MACHINE)]);
-    let combined = session(&[("spiffe_id", "spiffe://t/host/a"), ("username", "felipe")]);
-    let combined_as_machine = session(&[("spiffe_id", "spiffe://t/host/a"), ("username", MACHINE)]);
+    // Pre-T575 combined sessions: the user's name, no combined keys.
+    let legacy_combined = session(&[("spiffe_id", "spiffe://t/host/a"), ("username", "felipe")]);
+    let legacy_as_machine = session(&[("spiffe_id", "spiffe://t/host/a"), ("username", MACHINE)]);
+    // A T575 combined session of a user named like MACHINE, on OTHER_MACHINE.
+    let combined_as_machine = session(&[
+        ("spiffe_id", "spiffe://t/host/b"),
+        ("username", MACHINE),
+        (COMBINED_USER_MOUNT_META, "userpass/"),
+        (COMBINED_MACHINE_ID_META, OTHER_MACHINE),
+    ]);
 
     // A legacy record keyed by a user's name under `ferrogate/` widens nothing.
     store.set(&ns_store, "ferrogate/", "felipe", vec!["dti/esi".into()]).await.unwrap().unwrap();
-    assert!(!token_operable_resolved(&core, &combined, "dti/esi").await, "user name under ferrogate/ must not widen");
+    store.set(&ns_store, "userpass/", "felipe", vec!["dti/esi".into()]).await.unwrap().unwrap();
+    assert!(
+        !token_operable_resolved(&core, &legacy_combined, "dti/esi").await,
+        "a pre-T575 combined token stays strict, whatever records exist"
+    );
 
     // The machine's record widens the machine-only session...
     store.set(&ns_store, "ferrogate/", MACHINE, vec!["dti/esi".into()]).await.unwrap().unwrap();
     assert!(token_operable_resolved(&core, &machine_only, "dti/esi").await);
-    // ...and neither combined session, whatever the user is called.
-    assert!(!token_operable_resolved(&core, &combined, "dti/esi").await, "combined session must not be widened");
+    // ...but not the pre-T575 combined token, though the user's and the
+    // machine's records now both cover dti/esi: it names no machine to key on.
+    assert!(!token_operable_resolved(&core, &legacy_combined, "dti/esi").await, "old combined tokens stay strict");
+    // ...and no combined session on the strength of its user's name.
+    assert!(
+        !token_operable_resolved(&core, &legacy_as_machine, "dti/esi").await,
+        "a user named like the machine must not inherit its assignment"
+    );
+    store.set(&ns_store, "ferrogate/", OTHER_MACHINE, vec!["dti".into()]).await.unwrap().unwrap();
     assert!(
         !token_operable_resolved(&core, &combined_as_machine, "dti/esi").await,
-        "a user named like the machine must not inherit its assignment"
+        "the user half is read under userpass/ (no record), never as the machine named like the user"
     );
 
     // A user's own record is keyed under the user's mount; the machine-only
@@ -327,6 +348,95 @@ async fn test_ferrogate_assignment_principal_isolation() {
     store.delete("ferrogate/", MACHINE).await.unwrap();
     store.set(&ns_store, "userpass/", MACHINE, vec!["dti".into()]).await.unwrap().unwrap();
     assert!(!token_operable_resolved(&core, &machine_only, "dti").await, "a machine must not inherit a user's record");
+}
+
+/// T575: a combined FerroGate machine+user session reaches a namespace through
+/// assignment only when the user's record **and** the machine's record each
+/// cover it. Never wider than either alone: denied with neither, with only
+/// one, and where the two records cover different namespaces.
+#[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+async fn test_combined_session_needs_both_assignments() {
+    use crate::logical::Auth;
+    use crate::modules::namespace::ns_assignment::NsAssignmentStore;
+    use crate::modules::namespace::store::NamespaceQuotas;
+    use crate::modules::namespace::{NamespaceModule, NAMESPACE_MODULE_NAME};
+    use crate::test_utils::new_unseal_test_bastion_vault;
+
+    const MACHINE: &str = "4f2a0c1e9b7d3a5f6e8c0b2d4a6f8e1c3b5d7f9a0c2e4b6d8f1a3c5e7b9d0f2a";
+
+    let (_bvault, core, _root) = new_unseal_test_bastion_vault("test_combined_needs_both").await;
+    let ns_store =
+        core.module_manager().get_module::<NamespaceModule>(NAMESPACE_MODULE_NAME).and_then(|m| m.store()).unwrap();
+    for ns in ["dti", "dti/esi", "other"] {
+        ns_store.create(ns, NamespaceQuotas::default(), false).await.unwrap();
+    }
+    let store = NsAssignmentStore::new(&core).unwrap();
+
+    // felipe's combined session at root, as FerroGate's login stamps it.
+    let mut combined = Auth { policies: vec!["administrator".into()], ..Default::default() };
+    stamp_binding(&mut combined.metadata, "", "", false);
+    for (k, v) in [
+        (MOUNT_PATH_META, FERROGATE_MOUNT),
+        ("spiffe_id", "spiffe://t/host/a"),
+        ("username", "felipe"),
+        (COMBINED_USER_MOUNT_META, "userpass/"),
+        (COMBINED_MACHINE_ID_META, MACHINE),
+    ] {
+        combined.metadata.insert(k.into(), v.into());
+    }
+    #[maybe_async::maybe_async]
+    async fn operable(core: &Core, auth: &crate::logical::Auth, ns: &str) -> bool {
+        token_operable_checked(core, auth, ns).await.expect("the assignment store is readable")
+    }
+    let c = &combined;
+
+    // Its own binding is unaffected by assignments.
+    assert!(operable(&core, c, "").await);
+    // Neither record: strict.
+    assert!(!operable(&core, c, "dti").await, "no record for either principal");
+    // Only the machine: strict.
+    store.set(&ns_store, "ferrogate/", MACHINE, vec!["dti".into()]).await.unwrap().unwrap();
+    assert!(!operable(&core, c, "dti").await, "the machine's record alone must not widen");
+    // Only the user: strict.
+    store.delete("ferrogate/", MACHINE).await.unwrap();
+    store.set(&ns_store, "userpass/", "felipe", vec!["dti".into()]).await.unwrap().unwrap();
+    assert!(!operable(&core, c, "dti").await, "the user's record alone must not widen");
+    // Both: widened, descendants included, the parent and siblings not.
+    store.set(&ns_store, "ferrogate/", MACHINE, vec!["dti".into()]).await.unwrap().unwrap();
+    assert!(operable(&core, c, "dti").await, "both records cover dti");
+    assert!(operable(&core, c, "dti/esi").await, "both records cover dti's descendants");
+    assert!(!operable(&core, c, "other").await);
+    // Narrower machine: the intersection, never the user's wider reach.
+    store.set(&ns_store, "ferrogate/", MACHINE, vec!["dti/esi".into()]).await.unwrap().unwrap();
+    assert!(operable(&core, c, "dti/esi").await);
+    assert!(!operable(&core, c, "dti").await, "the machine does not cover dti");
+    // Disjoint records: nothing.
+    store.set(&ns_store, "userpass/", "felipe", vec!["other".into()]).await.unwrap().unwrap();
+    assert!(!operable(&core, c, "dti/esi").await, "disjoint records cover nothing together");
+    assert!(!operable(&core, c, "other").await, "disjoint records cover nothing together");
+    // Live: removing one record takes effect on the next check.
+    store.set(&ns_store, "userpass/", "felipe", vec!["dti".into()]).await.unwrap().unwrap();
+    assert!(operable(&core, c, "dti/esi").await);
+    store.delete("userpass/", "felipe").await.unwrap();
+    assert!(!operable(&core, c, "dti/esi").await, "removing the user's record narrows the open session");
+}
+
+/// T575: the combined-session keys can only come from FerroGate's login. A
+/// caller with a grant on `auth/token/create` (root included) cannot write
+/// them, so it cannot mint itself a token the two-record check would key.
+#[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+async fn test_combined_session_keys_cannot_be_forged_on_token_create() {
+    use crate::test_utils::new_unseal_test_bastion_vault;
+
+    let (_bvault, core, root) = new_unseal_test_bastion_vault("test_combined_keys_forgery").await;
+    for key in [COMBINED_MACHINE_ID_META, COMBINED_USER_MOUNT_META] {
+        let mut req = Request::new("auth/token/create");
+        req.operation = Operation::Write;
+        req.client_token = root.clone();
+        req.body = serde_json::json!({ "policies": ["default"], "meta": { key: "forged" } }).as_object().cloned();
+        let err = core.handle_request(&mut req).await.expect_err(&format!("`meta.{key}` must be refused"));
+        assert!(err.to_string().contains(key), "the refusal must name {key}: {err}");
+    }
 }
 
 #[test]

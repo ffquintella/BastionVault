@@ -229,21 +229,32 @@ pub async fn logout(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdRes
 /// principal by — the same pair a namespace assignment is keyed on.
 ///
 /// Read straight off `auth/token/lookup-self`, which every valid token may
-/// call, and keyed by the server's own `token_binding::assignment_principal`
-/// (`username` / `role_name`; a machine-only FerroGate session by its machine
-/// id). A token it cannot key (a raw root token, a legacy token, a combined
-/// FerroGate session, which is never widened) reports `known: false` — the
-/// caller must then explain the situation rather than offer a fix that cannot
-/// be applied, because `token_operable_resolved` cannot match an assignment
-/// to such a token either.
+/// call, and keyed by the server's own `token_binding` functions (`username` /
+/// `role_name`; a machine-only FerroGate session by its machine id; a combined
+/// one by the user *and* the machine, T575). A token it cannot key (a raw root
+/// token, a legacy token, a combined session minted before T575) reports
+/// `known: false` — the caller must then explain the situation rather than
+/// offer a fix that cannot be applied, because `token_operable_resolved`
+/// cannot match an assignment to such a token either.
 #[derive(Serialize)]
 pub struct SessionPrincipal {
     /// Auth mount with its trailing slash (`"userpass/"`, `"approle/"`, …).
+    /// For a combined FerroGate session, the user's mount.
     pub mount: String,
     /// Principal name within that mount.
     pub name: String,
     /// Both fields are non-empty and usable as an assignment key.
     pub known: bool,
+    /// A combined FerroGate session's machine (`ferrogate/`, machine id); its
+    /// assignment must cover a namespace as well as the user's. `None` otherwise.
+    pub machine: Option<PrincipalKey>,
+}
+
+/// One namespace-assignment key.
+#[derive(Serialize)]
+pub struct PrincipalKey {
+    pub mount: String,
+    pub name: String,
 }
 
 #[tauri::command]
@@ -259,8 +270,17 @@ pub async fn session_principal(state: State<'_, AppState>) -> CmdResult<SessionP
         .unwrap_or_default();
     let meta: std::collections::HashMap<String, String> =
         meta.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.trim().to_string()))).collect();
-    let (mount, name) =
-        bastion_vault::modules::namespace::token_binding::assignment_principal(&meta).unwrap_or_default();
+    use bastion_vault::modules::namespace::token_binding::{assignment_principal, combined_assignment_principals};
+    if let Some(combined) = combined_assignment_principals(&meta) {
+        let ((mount, name), (machine_mount, machine_name)) = (combined.user, combined.machine);
+        return Ok(SessionPrincipal {
+            mount,
+            name,
+            known: true,
+            machine: Some(PrincipalKey { mount: machine_mount, name: machine_name }),
+        });
+    }
+    let (mount, name) = assignment_principal(&meta).unwrap_or_default();
     let known = !mount.is_empty() && !name.is_empty();
-    Ok(SessionPrincipal { mount, name, known })
+    Ok(SessionPrincipal { mount, name, known, machine: None })
 }

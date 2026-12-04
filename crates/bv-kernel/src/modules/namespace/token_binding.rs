@@ -84,13 +84,17 @@ pub const FERROGATE_MOUNT: &str = "ferrogate/";
 /// machine-bound logins, so it is read only under [`FERROGATE_MOUNT`].
 pub const MACHINE_ID_META: &str = "machine_id";
 
+/// The two principals of a combined FerroGate session (T575): reserved like
+/// [`MACHINE_ID_META`] and read only by [`combined_assignment_principals`].
+pub use crate::logical::{COMBINED_MACHINE_ID_META, COMBINED_USER_MOUNT_META};
+
 /// Recover the `(mount, principal_name)` an assignment record is keyed by from a
 /// token's metadata. `userpass`/FIDO2 stamp the principal under `username`;
 /// `approle` stamps it under `role_name`; both stamp the mount under
 /// [`MOUNT_PATH_META`]. `None` when the token lacks these keys (a legacy or
-/// non-principal token), in which case the caller keeps the strict binding
-/// verdict rather than widening access. Public so the GUI host's
-/// `session_principal` gives the same answer.
+/// non-principal token, or a combined FerroGate session, which has two — see
+/// [`combined_assignment_principals`]): the caller keeps the strict verdict.
+/// Public so the GUI host's `session_principal` gives the same answer.
 pub fn assignment_principal(meta: &HashMap<String, String>) -> Option<(String, String)> {
     let mount = meta.get(MOUNT_PATH_META)?.clone();
     if mount == FERROGATE_MOUNT {
@@ -100,17 +104,60 @@ pub fn assignment_principal(meta: &HashMap<String, String>) -> Option<(String, S
     Some((mount, name))
 }
 
-/// A FerroGate session's principal: its machine, named only by a machine-only
-/// session. A combined machine+user session carries the user's `username` and
-/// is never widened: its login bound it inside both principals' reach, and
-/// widening by either one alone could take it where the other may not go.
-/// `username` is never read here, so a user named like a machine id cannot
-/// match that machine's record.
+/// A FerroGate session's single principal: its machine, named only by a
+/// machine-only session. A combined session carries `username` and has none
+/// here, since widening it by either principal alone could take it where the
+/// other may not go. `username` is never read here, so a user named like a
+/// machine id cannot match that machine's record.
 fn ferrogate_assignment_principal(meta: &HashMap<String, String>) -> Option<String> {
     if meta.contains_key("username") {
         return None;
     }
     meta.get(MACHINE_ID_META).filter(|id| !id.is_empty()).cloned()
+}
+
+/// The two `(mount, name)` assignment keys of a combined FerroGate session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CombinedPrincipals {
+    /// The user, keyed as the user's own session was: `("userpass/", "felipe")`.
+    pub user: (String, String),
+    /// The machine: `("ferrogate/", <machine id>)`.
+    pub machine: (String, String),
+}
+
+/// The principals whose assignments must **both** cover a namespace for a
+/// combined FerroGate session to operate there by assignment (T575). `None`
+/// (strict verdict) unless the token is `ferrogate/` with a `username` and
+/// both combined keys; pre-T575 combined tokens lack them and stay strict until
+/// the next login (nothing to migrate: the keys come only from a fresh login).
+/// A user mount of `ferrogate/` is refused, so the user half never reads the
+/// machines' key space, and `machine_id` is never read here.
+pub fn combined_assignment_principals(meta: &HashMap<String, String>) -> Option<CombinedPrincipals> {
+    if meta.get(MOUNT_PATH_META).map(String::as_str) != Some(FERROGATE_MOUNT) {
+        return None;
+    }
+    let username = meta.get(crate::logical::USERNAME_META).filter(|u| !u.is_empty())?;
+    let user_mount = meta.get(COMBINED_USER_MOUNT_META).filter(|m| !m.is_empty() && m.as_str() != FERROGATE_MOUNT)?;
+    let machine_id = meta.get(COMBINED_MACHINE_ID_META).filter(|id| !id.is_empty())?;
+    Some(CombinedPrincipals {
+        user: (user_mount.clone(), username.clone()),
+        machine: (FERROGATE_MOUNT.to_string(), machine_id.clone()),
+    })
+}
+
+/// Whether `(mount, name)`'s record covers `request_ns_path`. No record is
+/// `false`: "no record ⇒ unrestricted" applies to login only, never here.
+#[maybe_async::maybe_async]
+async fn assignment_covers(
+    store: &super::ns_assignment::NsAssignmentStore,
+    mount: &str,
+    name: &str,
+    request_ns_path: &str,
+) -> Result<bool, crate::errors::RvError> {
+    match store.get(mount, name).await? {
+        Some(assignment) => Ok(super::ns_assignment::namespace_allowed(&assignment.namespaces, request_ns_path)),
+        None => Ok(false),
+    }
 }
 
 /// Request-time operability verdict that also honors the principal's
@@ -161,7 +208,9 @@ pub async fn token_operable_resolved(
 ///
 /// `Ok(false)` means the token's binding does not cover `request_ns_path` and
 /// no assignment record grants it. `Err` means the record could not be read
-/// (e.g. the storage cluster timed out), so the answer is unknown.
+/// (e.g. the storage cluster timed out), so the answer is unknown. A combined
+/// FerroGate session needs the user's and the machine's records to cover it,
+/// each by the single-principal rule, so it is never wider than either alone.
 #[maybe_async::maybe_async]
 pub async fn token_operable_checked(
     core: &crate::core::Core,
@@ -171,16 +220,21 @@ pub async fn token_operable_checked(
     if token_operable(auth, request_ns_path) {
         return Ok(true);
     }
-    let Some((mount, name)) = assignment_principal(&auth.metadata) else {
-        return Ok(false);
-    };
-    let store = super::ns_assignment::NsAssignmentStore::new(core)?;
-    match store.get(&mount, &name).await? {
-        Some(assignment) => Ok(super::ns_assignment::namespace_allowed(&assignment.namespaces, request_ns_path)),
-        // No record (unrestricted for *login*): no explicit cross-namespace
-        // grant, so keep the strict binding verdict.
-        None => Ok(false),
+    if let Some((mount, name)) = assignment_principal(&auth.metadata) {
+        let store = super::ns_assignment::NsAssignmentStore::new(core)?;
+        return assignment_covers(&store, &mount, &name, request_ns_path).await;
     }
+    if let Some(combined) = combined_assignment_principals(&auth.metadata) {
+        let store = super::ns_assignment::NsAssignmentStore::new(core)?;
+        let (user_mount, user_name) = &combined.user;
+        if !assignment_covers(&store, user_mount, user_name, request_ns_path).await? {
+            return Ok(false);
+        }
+        let (machine_mount, machine_id) = &combined.machine;
+        return assignment_covers(&store, machine_mount, machine_id, request_ns_path).await;
+    }
+    // No principal an assignment could be keyed on: strict binding verdict.
+    Ok(false)
 }
 
 /// Extract `(namespace_path, child_visible)` from a token/auth metadata map.
@@ -382,9 +436,9 @@ pub async fn login_child_visible(core: &crate::core::Core, ns_path: &str) -> boo
     store.get_by_path(ns_path).await.ok().flatten().map(|ns| ns.child_visible_default).unwrap_or(false)
 }
 
-/// Which principal a token's namespace assignment is looked up under. The
+/// Which principal(s) a token's namespace assignment is looked up under. The
 /// store-backed widening is exercised in `src/engine_tests/kernel_token_binding.rs`
-/// (it needs a whole vault); these pin the key itself.
+/// (it needs a whole vault); these pin the keys themselves.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,14 +472,84 @@ mod tests {
         assert_eq!(assignment_principal(&machine), principal(FERROGATE_MOUNT, MACHINE));
     }
 
+    /// A combined session as FerroGate's login stamps it since T575.
+    fn combined(username: &str, user_mount: &str, machine: &str) -> HashMap<String, String> {
+        meta(&[
+            (MOUNT_PATH_META, FERROGATE_MOUNT),
+            ("spiffe_id", "spiffe://t/host/a"),
+            ("username", username),
+            (COMBINED_USER_MOUNT_META, user_mount),
+            (COMBINED_MACHINE_ID_META, machine),
+        ])
+    }
+
+    fn both(user: (&str, &str), machine: &str) -> Option<CombinedPrincipals> {
+        Some(CombinedPrincipals {
+            user: (user.0.to_string(), user.1.to_string()),
+            machine: (FERROGATE_MOUNT.to_string(), machine.to_string()),
+        })
+    }
+
     #[test]
-    fn a_combined_ferrogate_session_has_no_assignment_principal() {
-        // The combined session carries the user's name and no machine id.
-        let combined = meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), ("username", "felipe")]);
-        assert_eq!(assignment_principal(&combined), None);
-        // Even with both keys, the user's presence wins: never widened.
-        let both = meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), ("username", "felipe"), (MACHINE_ID_META, MACHINE)]);
-        assert_eq!(assignment_principal(&both), None);
+    fn a_combined_ferrogate_session_has_no_single_assignment_principal() {
+        // Neither principal alone may widen it, so no single key exists.
+        assert_eq!(assignment_principal(&combined("felipe", "userpass/", MACHINE)), None);
+        // Not even with the machine-only key present: the user's presence wins.
+        let with_machine_id =
+            meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), ("username", "felipe"), (MACHINE_ID_META, MACHINE)]);
+        assert_eq!(assignment_principal(&with_machine_id), None);
+    }
+
+    #[test]
+    fn a_combined_ferrogate_session_is_keyed_by_the_user_and_the_machine() {
+        let felipe = combined("felipe", "userpass/", MACHINE);
+        assert_eq!(combined_assignment_principals(&felipe), both(("userpass/", "felipe"), MACHINE));
+        // The user mount is whatever the user's session carried.
+        let sso = combined("felipe@fgv.br", "oidc/", MACHINE);
+        assert_eq!(combined_assignment_principals(&sso), both(("oidc/", "felipe@fgv.br"), MACHINE));
+        // Machine-only, user-only and AppRole sessions are not combined.
+        let machine_only = meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), (MACHINE_ID_META, MACHINE)]);
+        assert_eq!(combined_assignment_principals(&machine_only), None);
+        let user = meta(&[(MOUNT_PATH_META, "userpass/"), ("username", "felipe")]);
+        assert_eq!(combined_assignment_principals(&user), None);
+    }
+
+    #[test]
+    fn a_combined_session_without_both_keys_stays_strict() {
+        // Minted before T575: the user's name and no combined keys.
+        let legacy = meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), ("username", "felipe")]);
+        assert_eq!(combined_assignment_principals(&legacy), None);
+        // One key missing or empty, or no user name: not keyed.
+        for drop in [COMBINED_USER_MOUNT_META, COMBINED_MACHINE_ID_META, "username"] {
+            let mut m = combined("felipe", "userpass/", MACHINE);
+            m.remove(drop);
+            assert_eq!(combined_assignment_principals(&m), None, "without {drop}");
+            m.insert(drop.to_string(), String::new());
+            assert_eq!(combined_assignment_principals(&m), None, "with an empty {drop}");
+        }
+        // The machine-only key never stands in for the combined one.
+        let mut m = combined("felipe", "userpass/", MACHINE);
+        m.remove(COMBINED_MACHINE_ID_META);
+        m.insert(MACHINE_ID_META.to_string(), MACHINE.to_string());
+        assert_eq!(combined_assignment_principals(&m), None);
+    }
+
+    #[test]
+    fn combined_keys_on_a_non_ferrogate_token_are_ignored() {
+        let mut m = combined("felipe", "userpass/", MACHINE);
+        m.insert(MOUNT_PATH_META.to_string(), "userpass/".to_string());
+        assert_eq!(combined_assignment_principals(&m), None);
+        assert_eq!(assignment_principal(&m), principal("userpass/", "felipe"));
+    }
+
+    #[test]
+    fn the_combined_keys_are_reserved() {
+        // Reserved keys are refused on `auth/token/create` and as IdP claim
+        // mapping targets, so they can only come from FerroGate's login.
+        for key in [COMBINED_MACHINE_ID_META, COMBINED_USER_MOUNT_META] {
+            assert!(crate::logical::is_reserved_token_meta_key(key), "{key} must be reserved");
+        }
+        assert_ne!(COMBINED_MACHINE_ID_META, MACHINE_ID_META, "a combined session must not look machine-only");
     }
 
     #[test]
@@ -434,9 +558,15 @@ mod tests {
         // `userpass/`, not the machine's `ferrogate/` record.
         let user = meta(&[(MOUNT_PATH_META, "userpass/"), ("username", MACHINE)]);
         assert_eq!(assignment_principal(&user), principal("userpass/", MACHINE));
-        // The same user in a combined FerroGate session is not keyed at all.
-        let combined = meta(&[(MOUNT_PATH_META, FERROGATE_MOUNT), ("username", MACHINE)]);
-        assert_eq!(assignment_principal(&combined), None);
+        // In a combined session the user half stays under the user's mount,
+        // and the machine half is the session's own machine, not the name.
+        let other_machine = "0".repeat(64);
+        let as_machine = combined(MACHINE, "userpass/", &other_machine);
+        assert_eq!(assignment_principal(&as_machine), None);
+        assert_eq!(combined_assignment_principals(&as_machine), both(("userpass/", MACHINE), &other_machine));
+        // A user mount of `ferrogate/` would put the user half in the
+        // machines' key space: refused.
+        assert_eq!(combined_assignment_principals(&combined(MACHINE, FERROGATE_MOUNT, MACHINE)), None);
     }
 
     #[test]

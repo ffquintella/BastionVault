@@ -35,6 +35,23 @@ pub const USERNAME_META: &str = "username";
 /// principal.
 pub const ENTITY_ID_META: &str = "entity_id";
 
+/// Token metadata key naming the machine (64-hex machine id) of a **combined**
+/// FerroGate machine+user session. Set only by the FerroGate login handler.
+///
+/// Deliberately not `machine_id`: that key lets a *machine-only* session be
+/// widened by the machine's namespace assignment alone, which a combined
+/// session must never be. This key is read only together with
+/// [`COMBINED_USER_MOUNT_META`] and [`USERNAME_META`], so the combined session
+/// is widened only where the user's and the machine's assignments both allow.
+pub const COMBINED_MACHINE_ID_META: &str = "combined_machine_id";
+
+/// Token metadata key holding the `mount_path` of the user session a combined
+/// FerroGate session replaced (`"userpass/"`, `"oidc/"`, ...). With
+/// [`USERNAME_META`] it is the key of the user's namespace assignment, which
+/// the combined session's own `mount_path` (`"ferrogate/"`) cannot name. Set
+/// only by the FerroGate login handler.
+pub const COMBINED_USER_MOUNT_META: &str = "combined_user_mount";
+
 /// Token metadata keys that only an auth backend may write.
 ///
 /// Everything above the token store reads a token's `meta` map as trusted
@@ -49,7 +66,10 @@ pub const ENTITY_ID_META: &str = "entity_id";
 ///   policy grants;
 /// * `mount_path` + `username`/`role_name` name the principal whose
 ///   operator-authored namespace assignment
-///   `namespace::token_binding::assignment_principal` will widen access with;
+///   `namespace::token_binding::assignment_principal` will widen access with,
+///   and [`COMBINED_USER_MOUNT_META`] + [`COMBINED_MACHINE_ID_META`] name the
+///   two principals of a combined FerroGate session
+///   (`namespace::token_binding::combined_assignment_principals`);
 /// * `approle_env_*` is the AppRole environment scope `bv-engine-kv`'s
 ///   `enforce_env_scope` applies;
 /// * `spiffe_id`, `username` and `entity_id` are also what
@@ -93,6 +113,9 @@ pub const RESERVED_TOKEN_META_KEYS: &[&str] = &[
     // Machine identity — the `require_machine_identity` gate.
     SPIFFE_ID_META,
     "machine_id",
+    // Combined FerroGate session principals — namespace assignment widening.
+    COMBINED_MACHINE_ID_META,
+    COMBINED_USER_MOUNT_META,
     "approle_machine_bypass",
     "machine_identity_exempt",
     // MCP binding — same forgery vector as `machine_identity_exempt`.
@@ -540,7 +563,16 @@ mod reserved_meta_tests {
     fn every_key_constant_in_this_module_is_reserved() {
         // The list is built from these constants; this fails if one is
         // renamed out of the list rather than in it.
-        for key in [SPIFFE_ID_META, USERNAME_META, ENTITY_ID_META, NS_PATH_META, NS_ID_META, CHILD_VISIBLE_META] {
+        for key in [
+            SPIFFE_ID_META,
+            USERNAME_META,
+            ENTITY_ID_META,
+            COMBINED_MACHINE_ID_META,
+            COMBINED_USER_MOUNT_META,
+            NS_PATH_META,
+            NS_ID_META,
+            CHILD_VISIBLE_META,
+        ] {
             assert!(is_reserved_token_meta_key(key), "{key} must be reserved");
         }
     }

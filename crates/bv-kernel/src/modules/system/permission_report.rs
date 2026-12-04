@@ -367,7 +367,9 @@ impl SystemBackend {
                 let (policies, root_refusal) = issued_policies(strings(session.get("policies")), false);
                 // The binding FerroGate's login would stamp (T574): a machine
                 // session lands where its namespace assignment sends an
-                // unscoped login, a combined one in the user's namespace.
+                // unscoped login, a combined one in the user's namespace. The
+                // metadata also names the principals the assignment widening
+                // is keyed by (T575), so `evaluate_profile` mirrors the login.
                 let (binding_ns, child_visible) = token_binding::binding_from_metadata(&metadata);
                 let namespace_refusal = session.get("refused").and_then(Value::as_str).map(str::to_string);
                 let auth = Auth {
@@ -620,6 +622,9 @@ impl SystemBackend {
         body.insert("user_namespace".into(), Value::String(user_namespace.to_string()));
         body.insert("user_child_visible".into(), Value::Bool(user_child_visible));
         body.insert("user_entity_id".into(), Value::String(user_entity_id.clone().unwrap_or_default()));
+        // The mount a userpass login stamps, so the combined session is keyed
+        // by the same user assignment as the `user` profile (T575).
+        body.insert("user_mount".into(), Value::String(USERPASS_LOGIN_MOUNT.to_string()));
         let mut sub = Request::new(path.clone());
         sub.operation = Operation::Write;
         sub.client_token = caller.client_token.clone();
@@ -967,8 +972,8 @@ mod tests {
 
     /// T574: the machine session lands where the machine's namespace
     /// assignment sends an unscoped login, the combined one in the user's
-    /// namespace, and the combined one is never widened by the machine's
-    /// assignment.
+    /// namespace. T575: the combined one is widened only where the user's and
+    /// the machine's assignments both allow, never by either alone.
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
     async fn machine_namespace_assignment_binds_the_machine_and_the_combined_session() {
         let (_bv, core, root) = vault("permission_report_machine_ns").await;
@@ -1011,13 +1016,41 @@ mod tests {
 
         // Assigned to root and `tenant`: the machine stays at root and reaches
         // `tenant` through its assignment; the combined session at root does
-        // not, because only the machine (not the user) is assigned there.
+        // not, because the user has no assignment record (missing ⇒ strict).
         ok(&core, &root, Operation::Write, &assignment, None, json!({ "namespaces": ["", "tenant"] })).await;
-        let r = report(&core, &root, at_root).await.unwrap();
+        let r = report(&core, &root, at_root.clone()).await.unwrap();
         assert_eq!(profile(&r, 1)["binding_namespace"], "");
         let tenant = namespace(&r, "tenant");
         assert_eq!(tenant["profiles"]["machine"]["via"], "assignment");
         assert_eq!(tenant["profiles"]["effective"]["operable"], false, "{tenant}");
+
+        // The user assigned to root and `tenant` too: both principals allow
+        // `tenant`, so the combined session reaches it through assignment, with
+        // the intersection of their policies (`t-read`).
+        let user_assignment = "sys/identity/ns-assignment/userpass/gina";
+        ok(&core, &root, Operation::Write, user_assignment, None, json!({ "namespaces": ["", "tenant"] })).await;
+        let r = report(&core, &root, at_root.clone()).await.unwrap();
+        assert_eq!(profile(&r, 2)["binding_namespace"], "", "the combined session stays bound at root");
+        let tenant = namespace(&r, "tenant");
+        assert_eq!(tenant["profiles"]["user"]["via"], "assignment");
+        assert_eq!(tenant["profiles"]["effective"]["via"], "assignment", "{tenant}");
+        assert!(caps(mount(&r, "tenant", "secret/"), "effective").contains(&"read".to_string()));
+
+        // Bound in `tenant` instead (root covers every namespace, so a root
+        // binding cannot show a narrower machine): the user may also use the
+        // sibling `other`, the machine only `tenant`. The user alone reaches
+        // `other`; the combined session does not until the machine may too.
+        ok(&core, &root, Operation::Write, "sys/namespaces/other", None, json!({})).await;
+        ok(&core, &root, Operation::Write, user_assignment, None, json!({ "namespaces": ["tenant", "other"] })).await;
+        ok(&core, &root, Operation::Write, &assignment, None, json!({ "namespaces": ["tenant"] })).await;
+        let r = report(&core, &root, body.clone()).await.unwrap();
+        assert_eq!(profile(&r, 2)["binding_namespace"], "tenant");
+        let other = namespace(&r, "other");
+        assert_eq!(other["profiles"]["user"]["via"], "assignment");
+        assert_eq!(other["profiles"]["effective"]["operable"], false, "the machine is not allowed in `other`: {other}");
+        ok(&core, &root, Operation::Write, &assignment, None, json!({ "namespaces": ["tenant", "other"] })).await;
+        let r = report(&core, &root, body).await.unwrap();
+        assert_eq!(namespace(&r, "other")["profiles"]["effective"]["via"], "assignment");
     }
 
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]

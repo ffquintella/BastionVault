@@ -843,6 +843,10 @@ export interface SessionPrincipal {
   mount: string;
   name: string;
   known: boolean;
+  /** A combined FerroGate machine+user session: `mount`/`name` are the
+   *  user's, this is the machine's (`ferrogate/`, machine id). Both
+   *  assignments must cover a namespace for the session to operate there. */
+  machine?: { mount: string; name: string } | null;
 }
 export const sessionPrincipal = () =>
   invoke<SessionPrincipal>("session_principal");

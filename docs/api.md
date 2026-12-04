@@ -880,7 +880,9 @@ Response (abridged):
   machine's assignment excludes); it then reaches nothing.
 - `binding_namespace` of `machine` is where a login naming no namespace lands
   (the machine's first assigned namespace, else root); `effective` is always
-  the user's login namespace (see FerroGate below).
+  the user's login namespace (see FerroGate below). `effective` reaches another
+  namespace `via: "assignment"` only where the user's and the machine's
+  assignments both cover it.
 - Errors: 400 (bad field, wrong mount type, FerroGate not enabled, login
   namespace not allowed), 403 (no sudo; no `read` on
   `auth/<mount>users/<name>`; no sudo on the machine preview), 404 (unknown
@@ -895,8 +897,11 @@ POST /v2/auth/ferrogate/v2/machines/{id}/login-preview
 ```
 
 Body: `username`, `user_policies`, `user_namespace`, `user_child_visible`,
-`user_entity_id` (all optional; without `username` only the machine-only
-session is returned). Returns `id`, `spiffe_id`, `status`, `approved`,
+`user_entity_id`, `user_mount` (all optional; without `username` only the
+machine-only session is returned). `user_mount` is the `mount_path` the user's
+session carries (`sys/permission-report` sends `userpass/`); it is stamped on
+the combined session as `combined_user_mount`, and without it no assignment
+widens the combined session. Returns `id`, `spiffe_id`, `status`, `approved`,
 `require_user_token`, `machine_policies`, `machine_session` and, with a user,
 `combined_session`, each `{ policies, metadata, namespace, refused }`:
 `metadata` carries the namespace binding the login would stamp, `namespace` is
@@ -919,8 +924,15 @@ root/sudo route as users and AppRoles):
   user's.
 - **Combined login** (`user_token`): bound to the user session's namespace
   (and never more child-visible than it). A header naming another namespace
-  is a 403 `namespace_mismatch`. The token carries the user's `username` and no
-  `machine_id`, so no assignment widens it.
+  is a 403 `namespace_mismatch`. The token carries the user's `username`,
+  `combined_user_mount` (the user session's `mount_path`) and
+  `combined_machine_id`, and no `machine_id`. At request time it reaches
+  another namespace through assignment only where the user's record
+  (`<combined_user_mount><username>`) **and** the machine's record
+  (`ferrogate/<id>`) both cover it; a missing record for either keeps the
+  strict binding. Combined tokens minted before T575 carry neither key and
+  stay strict until the next login. Both keys are reserved: `auth/token/create`
+  and IdP claim mappings refuse them.
 - Either way the machine's assignment must permit the namespace: otherwise a
   403 `namespace_not_assigned`, an unknown namespace a 404. A refused combined
   login leaves the user token valid.

@@ -904,7 +904,10 @@ mod test {
         assert_eq!(bound_ns(&auth), "dti/esi", "the combined session must not fall back to root");
         assert!(auth.policies.contains(&"esi-admin".to_string()), "{:?}", auth.policies);
         assert_eq!(auth.metadata.get("username").map(String::as_str), Some("alice"));
-        assert!(!auth.metadata.contains_key("machine_id"), "a combined session must not name the machine");
+        assert!(!auth.metadata.contains_key("machine_id"), "a combined session must not look machine-only");
+        // T575: both principals, so the kernel can require both assignments.
+        assert_eq!(auth.metadata.get("combined_machine_id"), Some(&id));
+        assert_eq!(auth.metadata.get("combined_user_mount").map(String::as_str), Some("userpass/"));
         assert!(!token_is_live(&core, &user_token).await, "the bound user token is revoked");
 
         // Machine assigned elsewhere: refused, and the user's session survives.
@@ -922,5 +925,59 @@ mod test {
         let auth =
             login_in(&core, &jws, &proof, Some("dti/esi"), Some(&user_token)).await.unwrap().unwrap().auth.unwrap();
         assert_eq!(bound_ns(&auth), "dti/esi");
+    }
+
+    /// `sys/capabilities-self`'s `namespace_operable` for `token` in `ns`: the
+    /// request pipeline's own operability verdict.
+    #[maybe_async::maybe_async]
+    async fn operable_in(core: &dyn VaultCtx, token: &str, ns: &str) -> bool {
+        let mut req = Request::new("sys/capabilities-self");
+        req.operation = Operation::Write;
+        req.client_token = token.to_string();
+        req.body = json!({ "paths": ["sys/mounts"] }).as_object().cloned();
+        req.headers = Some(HashMap::from([("x-bastionvault-namespace".to_string(), ns.to_string())]));
+        let data = core.handle_request(&mut req).await.unwrap().and_then(|r| r.data).expect("capabilities-self data");
+        data["namespace_operable"].as_bool().expect("namespace_operable is a bool")
+    }
+
+    /// T575, end to end: a combined session bound in `dti` reaches the sibling
+    /// `other` through assignment only while the user's and the machine's
+    /// records both cover it, and the open session follows the records live.
+    /// (Bound in a tenant, not at root: a root entry covers every namespace.)
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn test_ferrogate_combined_session_reaches_a_namespace_both_principals_allow() {
+        let (_bvault, core, root_token) = new_unseal_test_bastion_vault("test_ferrogate_combined_both").await;
+        test_mount_auth_api(&core, &root_token, "ferrogate", "ferrogate").await;
+        test_mount_auth_api(&core, &root_token, "userpass", "userpass").await;
+        let ns_store =
+            core.module_manager().get_module::<NamespaceModule>(NAMESPACE_MODULE_NAME).and_then(|m| m.store()).unwrap();
+        for ns in ["dti", "other", "third"] {
+            ns_store.create(ns, NamespaceQuotas::default(), false).await.unwrap();
+        }
+        let assignments = NsAssignmentStore::new(&core).unwrap();
+        // felipe may use dti and other; his unscoped login lands in dti.
+        assignments.set(&ns_store, "userpass/", "felipe", vec!["dti".into(), "other".into()]).await.unwrap().unwrap();
+        let (jws, proof, id) =
+            approved_machine(&core, &root_token, "spiffe://ferrogate.test/host/ns-b", 23, "esi-admin").await;
+        assignments.set(&ns_store, "ferrogate/", &id, vec!["dti".into()]).await.unwrap().unwrap();
+
+        let user_token = make_user_token(&core, &root_token, "felipe", "esi-admin").await;
+        let resp = login_in(&core, &jws, &proof, None, Some(&user_token)).await.unwrap().unwrap();
+        let auth = resp.auth.unwrap();
+        assert_eq!(bound_ns(&auth), "dti", "the combined session follows the user's login namespace");
+        let token = auth.client_token.clone();
+        assert!(operable_in(&core, &token, "dti").await);
+
+        // Only the user may use `other`: the combined session may not.
+        assert!(!operable_in(&core, &token, "other").await, "the user's record alone must not widen");
+
+        // Both may: widened, on the open session, without a new login.
+        assignments.set(&ns_store, "ferrogate/", &id, vec!["dti".into(), "other".into()]).await.unwrap().unwrap();
+        assert!(operable_in(&core, &token, "other").await, "both principals allow other");
+        assert!(!operable_in(&core, &token, "third").await, "neither record covers third");
+
+        // The user's record gone: only the machine's remains, strict again.
+        assignments.delete("userpass/", "felipe").await.unwrap();
+        assert!(!operable_in(&core, &token, "other").await, "the machine's record alone must not widen");
     }
 }

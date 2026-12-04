@@ -431,6 +431,11 @@ EXAMPLE ENTRY:
 
 ### Changed
 
+#### FerroGate machines: combined sessions follow both namespace assignments
+
+- **Work in another namespace from a FerroGate machine+user session when both the user and the machine are allowed there, without signing in again** (T575, S25, S27, S124)
+  -- A combined session bound at root (or any namespace) now reaches `dti` when the user's Allowed namespaces and the machine's Allowed namespaces both cover `dti`, and never anywhere only one of them covers; it no longer shows "principal cannot be matched", and the Permission Validator's Effective (machine + user) column reports the same. The combined token records the machine and the user's sign-in method under two new reserved metadata keys (`combined_machine_id`, `combined_user_mount`), which `auth/token/create` and SSO claim mappings refuse. Combined sessions created before this change keep the old behaviour until the user signs in again. The read-only banner names both entries for a combined session and leaves granting them to Users and Machines (FerroGate).
+
 #### CLI: `bvault cluster status` shows the members
 
 - **`bvault cluster status` prints a summary and a table of the Raft members (role, state, which node answered) instead of the raw JSON, and exits non-zero when the server is unreachable or answers with an error** (T568, S66)

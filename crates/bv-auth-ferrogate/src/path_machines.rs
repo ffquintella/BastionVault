@@ -16,7 +16,9 @@
 //! Namespaces (T574): a machine is a namespace-assignment principal keyed
 //! `(ferrogate/, <machine id>)`. A machine-only session is bound like any other
 //! login; a combined machine+user session is bound to the user session's
-//! namespace. Either way the machine's assignment must permit it.
+//! namespace. Either way the machine's assignment must permit it. At request
+//! time (T575) a combined session reaches another namespace only where the
+//! user's and the machine's assignments both allow it.
 
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -50,6 +52,9 @@ struct BoundUser {
     policies: Vec<String>,
     entity_id: String,
     username: String,
+    /// The user session's `mount_path`: with `username`, the user's
+    /// namespace-assignment key, stamped on the combined session (T575).
+    mount: String,
     /// Time the user's own session had left when it was bound. The combined
     /// token replaces that session, so it inherits this lifetime.
     user_ttl_remaining: Duration,
@@ -175,7 +180,20 @@ pub const FERROGATE_MOUNT: &str = "ferrogate/";
 
 /// Token metadata key naming the machine of a machine-only session. Read back
 /// by the kernel's `token_binding::assignment_principal` (`MACHINE_ID_META`).
+/// A combined session names its machine under [`COMBINED_MACHINE_ID_META`]
+/// instead, so the machine's assignment alone never widens it.
 pub const MACHINE_ID_META: &str = "machine_id";
+
+use crate::logical::{COMBINED_MACHINE_ID_META, COMBINED_USER_MOUNT_META};
+
+/// The user a combined session is bound to, as its token metadata records it.
+#[derive(Debug, Clone, Copy)]
+struct SessionUser<'a> {
+    entity_id: &'a str,
+    username: &'a str,
+    /// The `mount_path` the user's own session carried (`"userpass/"`, ...).
+    mount: &'a str,
+}
 
 /// The namespace binding a FerroGate session is stamped with.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -314,27 +332,34 @@ pub async fn combined_session_binding(
 }
 
 /// Metadata a FerroGate session token carries, minus the presented token's key
-/// id. `user` is the bound user's `(entity_id, username)`; empty values are
-/// left out. Only a machine-only session names its machine ([`MACHINE_ID_META`]),
-/// which is what lets the machine's namespace assignment widen it. Shared by
-/// the login and the login preview (T573), so the two cannot drift.
+/// id; empty values are left out. A machine-only session names its machine
+/// under [`MACHINE_ID_META`] (its assignment alone widens it). A combined one
+/// names the machine under [`COMBINED_MACHINE_ID_META`] and the user's mount
+/// under [`COMBINED_USER_MOUNT_META`], so it is widened only where both
+/// assignments allow (T575). Shared by the login and the login preview (T573).
 fn session_metadata(
     spiffe_id: &str,
     machine_id: &str,
-    user: Option<(&str, &str)>,
+    user: Option<SessionUser<'_>>,
     binding: &SessionBinding,
 ) -> HashMap<String, String> {
     let mut meta = HashMap::new();
     meta.insert("spiffe_id".to_string(), spiffe_id.to_string());
     meta.insert("mount_path".to_string(), FERROGATE_MOUNT.to_string());
     match user {
-        Some((entity_id, username)) => {
-            if !entity_id.is_empty() {
-                meta.insert("entity_id".to_string(), entity_id.to_string());
+        Some(user) => {
+            if !user.entity_id.is_empty() {
+                meta.insert("entity_id".to_string(), user.entity_id.to_string());
             }
-            if !username.is_empty() {
-                meta.insert("username".to_string(), username.to_string());
+            if !user.username.is_empty() {
+                meta.insert("username".to_string(), user.username.to_string());
             }
+            // A user session minted by FerroGate itself has no user mount to
+            // key on; leaving it out keeps the combined session strict.
+            if !user.mount.is_empty() && user.mount != FERROGATE_MOUNT {
+                meta.insert(COMBINED_USER_MOUNT_META.to_string(), user.mount.to_string());
+            }
+            meta.insert(COMBINED_MACHINE_ID_META.to_string(), machine_id.to_string());
         }
         None => {
             meta.insert(MACHINE_ID_META.to_string(), machine_id.to_string());
@@ -361,7 +386,7 @@ fn preview_refusal(e: RvError) -> Result<String, RvError> {
 fn preview_session(
     spiffe_id: &str,
     machine_id: &str,
-    user: Option<(&str, &str)>,
+    user: Option<SessionUser<'_>>,
     policies: &[String],
     binding: Result<SessionBinding, RvError>,
 ) -> Result<Value, RvError> {
@@ -576,6 +601,11 @@ impl FerroGateBackend {
                     field_type: FieldType::Str,
                     required: false,
                     description: "Entity id of that user's session, stamped on the combined session."
+                },
+                "user_mount": {
+                    field_type: FieldType::Str,
+                    required: false,
+                    description: "The `mount_path` that user's session carries (\"userpass/\", ...), stamped on the combined session as the user's namespace-assignment key. Omitted: none, so no assignment widens the combined session."
                 }
             },
             operations: [
@@ -875,6 +905,7 @@ impl FerroGateBackendInner {
         let username = text("username");
         let user_namespace = crate::kernel_api::namespace::normalize_path(&text("user_namespace"))?;
         let user_entity_id = text("user_entity_id");
+        let user_mount = text("user_mount");
         let user_child_visible = req.get_data("user_child_visible").ok().and_then(|v| v.as_bool()).unwrap_or(false);
         let user_policies = string_list_field(req, "user_policies")?;
 
@@ -896,9 +927,10 @@ impl FerroGateBackendInner {
                     .await;
             let combined_binding =
                 combined_session_binding(self.core.as_ref(), &id, &user_namespace, user_child_visible, None).await;
+            let user = SessionUser { entity_id: &user_entity_id, username: &username, mount: &user_mount };
             data.insert(
                 "combined_session".to_string(),
-                preview_session(&m.spiffe_id, &id, Some((&user_entity_id, &username)), &combined, combined_binding)?,
+                preview_session(&m.spiffe_id, &id, Some(user), &combined, combined_binding)?,
             );
         }
         Ok(Some(Response::data_response(Some(data))))
@@ -998,12 +1030,13 @@ impl FerroGateBackendInner {
 
         let entity_id = te.meta_or_empty("entity_id");
         let username = te.meta_or_empty("username");
+        let mount = te.meta_or_empty("mount_path");
 
         // Remaining, not configured, lifetime: never grant the combined
         // session longer than the user's own token had left.
         let user_ttl_remaining = te.remaining_ttl;
 
-        Ok(Some(BoundUser { policies, entity_id, username, user_ttl_remaining, namespace, child_visible }))
+        Ok(Some(BoundUser { policies, entity_id, username, mount, user_ttl_remaining, namespace, child_visible }))
     }
 
     /// Drop the broader intermediate user token once the combined login is
@@ -1328,7 +1361,11 @@ impl FerroGateBackendInner {
                 auth.metadata = session_metadata(
                     &spiffe_id,
                     &id,
-                    bound.as_ref().map(|b| (b.entity_id.as_str(), b.username.as_str())),
+                    bound.as_ref().map(|b| SessionUser {
+                        entity_id: &b.entity_id,
+                        username: &b.username,
+                        mount: &b.mount,
+                    }),
                     &binding,
                 );
                 if !kid.is_empty() {
@@ -1451,16 +1488,38 @@ mod tests {
         assert_eq!(meta.get(crate::kernel_api::namespace::NS_ID_META).map(String::as_str), Some("uuid-dti/esi"));
     }
 
+    fn user<'a>(username: &'a str, mount: &'a str) -> Option<SessionUser<'a>> {
+        Some(SessionUser { entity_id: "ent-1", username, mount })
+    }
+
     #[test]
-    fn combined_metadata_names_the_user_and_never_the_machine() {
-        // Without `machine_id` the kernel never widens the combined session by
-        // the machine's assignment.
+    fn combined_metadata_names_both_principals_and_is_never_machine_only() {
+        // Without `machine_id` the machine's assignment alone never widens the
+        // combined session; the two combined keys let the kernel require the
+        // user's and the machine's assignments together (T575).
         let meta =
-            session_metadata("spiffe://t/host/a", &machine(), Some(("ent-1", "felipe")), &binding("dti/esi", false));
+            session_metadata("spiffe://t/host/a", &machine(), user("felipe", "userpass/"), &binding("dti/esi", false));
         assert_eq!(meta.get("username").map(String::as_str), Some("felipe"));
         assert_eq!(meta.get("entity_id").map(String::as_str), Some("ent-1"));
-        assert!(!meta.contains_key(MACHINE_ID_META), "a combined session must not name the machine");
+        assert!(!meta.contains_key(MACHINE_ID_META), "a combined session must not look machine-only");
+        assert_eq!(meta.get(COMBINED_MACHINE_ID_META), Some(&machine()));
+        assert_eq!(meta.get(COMBINED_USER_MOUNT_META).map(String::as_str), Some("userpass/"));
         assert_eq!(crate::kernel_api::namespace::binding_from_metadata(&meta).0, "dti/esi");
+    }
+
+    #[test]
+    fn combined_metadata_records_no_user_mount_it_cannot_key_on() {
+        // A user session that was itself a FerroGate session, or that carried
+        // no mount: the user half stays unkeyed, so the kernel keeps the
+        // combined session strict.
+        for mount in [FERROGATE_MOUNT, ""] {
+            let meta = session_metadata("spiffe://t/host/a", &machine(), user("felipe", mount), &binding("", false));
+            assert!(!meta.contains_key(COMBINED_USER_MOUNT_META), "user mount {mount:?} must not be recorded");
+            assert_eq!(meta.get(COMBINED_MACHINE_ID_META), Some(&machine()));
+        }
+        // A machine-only session carries neither combined key.
+        let meta = session_metadata("spiffe://t/host/a", &machine(), None, &binding("", false));
+        assert!(!meta.contains_key(COMBINED_MACHINE_ID_META) && !meta.contains_key(COMBINED_USER_MOUNT_META));
     }
 
     #[test]

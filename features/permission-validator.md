@@ -57,7 +57,11 @@ refused can be traced to the user, to the machine, or to the intersection.
   combined session in the user's login namespace with a `child_visible` no
   wider than the user's. A namespace the machine's assignment excludes makes
   that session `refused`. The machine session carries `machine_id`, so its
-  assignment widens it (`via: assignment`); the combined one does not.
+  assignment widens it (`via: assignment`). Since T575 the report sends
+  `user_mount: "userpass/"` to the preview, so the combined session carries
+  `combined_user_mount` + `combined_machine_id` exactly as a real login does
+  and is widened (`via: assignment`) only where the user's and the machine's
+  assignments both cover the namespace.
 - **Reachability.** Per namespace, `token_operable` / `token_operable_checked`
   decide whether the session may operate there (`via`: `binding`,
   `child_visible`, `assignment`, `root_policy`, `not_operable`). A store error
@@ -115,7 +119,8 @@ response shapes.
 - Rust tests: `bv-kernel` `modules::system::permission_report::tests` (user,
   group policies, deny precedence, user+machine intersection, pending and
   unknown machine, FerroGate disabled, namespace policy and binding, machine
-  namespace assignment and the combined session's binding (T574), unknown
+  namespace assignment and the combined session's binding (T574), the
+  combined session widened only by both assignments (T575), unknown
   user, sudo and read gates) and `policy::acl::rules_under_mount_tests`;
   `bv-auth-userpass` `login_token_policies_tests`.
 - GUI test: `gui/src/routes/PermissionValidatorPage.test.tsx`.
