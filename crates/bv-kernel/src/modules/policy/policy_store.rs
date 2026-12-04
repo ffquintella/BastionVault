@@ -171,6 +171,17 @@ path "sys/dashboard/summary" {
     capabilities = ["read"]
 }
 
+# Allow a token to poll the change epochs the GUI uses for cross-client cache
+# invalidation (`gui/src/lib/changeWatcher.ts`, every 10 s while a page that
+# watches a mount is open). The caller must name its topics — the route cannot
+# enumerate — and the handler checks each named topic against the caller's own
+# capabilities before reporting its counter, so this reveals nothing beyond
+# what the caller already reaches. Without it every non-admin GUI session
+# writes a `denied` audit event per poll.
+path "sys/cache/version" {
+    capabilities = ["read"]
+}
+
 # Allow a token to look up its own entity by id or name
 path "identity/entity/id/{{identity.entity.id}}" {
   capabilities = ["read"]
@@ -538,6 +549,13 @@ path "sys/namespaces-self"            { capabilities = ["read"] }
 # counters from anyone who cannot read `sys/audit/events` — which no tenant token
 # can, so this grant exposes nothing beyond what the caller already reaches.
 path "sys/dashboard/summary"          { capabilities = ["read"] }
+
+# --- GUI cross-client cache invalidation ---
+# Must be granted here as well as in `default`, for the same reason as the
+# dashboard summary above: a namespace-bound token never loads `default`. The
+# route needs named topics and checks each against the caller's own
+# capabilities, so it cannot reveal a mount the caller does not already reach.
+path "sys/cache/version"              { capabilities = ["read"] }
 
 # --- The GUI's plugin menu ---
 # The bundle of plugin pages the GUI draws its menu from (names, routes and the
@@ -917,6 +935,7 @@ path "auth/token/audit-login"             { capabilities = ["create", "read", "u
 path "sys/capabilities-self"              { capabilities = ["create", "read", "update", "delete", "list", "sudo"] }
 path "sys/namespaces-self"                { capabilities = ["create", "read", "update", "delete", "list", "sudo"] }
 path "sys/dashboard/summary"              { capabilities = ["create", "read", "update", "delete", "list", "sudo"] }
+path "sys/cache/version"                  { capabilities = ["create", "read", "update", "delete", "list", "sudo"] }
 path "identity/entity/self"               { capabilities = ["create", "read", "update", "delete", "list", "sudo"] }
 path "sys/identity/profile/self"          { capabilities = ["create", "read", "update", "delete", "list", "sudo"] }
 path "sys/identity/profile/self/password" { capabilities = ["create", "read", "update", "delete", "list", "sudo"] }
@@ -5249,6 +5268,23 @@ mod implicit_rustion_grant_tests {
         );
         for r in p.paths.iter().filter(|r| r.path.starts_with("ssh-broker")) {
             assert!(!r.capabilities.contains(&Capability::Sudo), "{} must not carry sudo", r.path);
+        }
+    }
+
+    /// Regression: the GUI polls `sys/cache/version` every 10 s, and neither
+    /// baseline granted it, so every non-admin session (root and tenant alike)
+    /// logged a `denied` audit event per poll. Read only — the route is a
+    /// point-in-time read and nothing here may widen it.
+    #[test]
+    fn baselines_grant_cache_version_read_only() {
+        let default = Policy::from_str(DEFAULT_POLICY).expect("built-in default policy must parse");
+        for (name, p) in [("default", &default), ("namespace-self", &*NAMESPACE_SELF_POLICY_PARSED)] {
+            let r = rule(p, "sys/cache/version").unwrap_or_else(|| panic!("{name} must grant sys/cache/version"));
+            assert!(r.capabilities.contains(&Capability::Read), "{name}: read");
+            for cap in [Capability::Create, Capability::Update, Capability::Delete, Capability::Sudo] {
+                assert!(!r.capabilities.contains(&cap), "{name}: {cap:?} must not be granted");
+            }
+            assert!(!r.is_prefix, "{name}: exact path, not a prefix");
         }
     }
 

@@ -536,6 +536,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### Non-admin GUI sessions: stop the `sys/cache/version` denials
+
+- **Grant `read` on `sys/cache/version` in the built-in `default` policy and the implicit tenant `namespace-self` policy** (T579, S6)
+  -- The GUI polls it every 10 s for cross-client cache invalidation, and without the grant every non-admin session logged a `denied` audit event per poll and never received invalidations. The grant is read-only and the route still checks each named topic against the caller's own capabilities. It takes effect on the next start, since `default` is reloaded at every unseal.
+
 #### Hiqlite cluster TLS: `pq_only` works with your own certificates
 
 - **Run `tls_kx_policy = "pq_only"` on Raft and API channels that use operator-supplied certificates with verification on (`tls_*_no_verify = false`)** (T577, S16)
