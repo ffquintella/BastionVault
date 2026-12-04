@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "bv-auth-ferrogate"
-version = "0.41.7"
+version = "0.41.8"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1740,7 +1740,7 @@ dependencies = [
 
 [[package]]
 name = "bv-auth-userpass"
-version = "0.41.8"
+version = "0.41.9"
 dependencies = [
  "async-trait",
  "bcrypt",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "bv-kernel"
-version = "0.42.11"
+version = "0.42.12"
 dependencies = [
  "actix-rt",
  "arc-swap",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "bv-logical"
-version = "0.42.5"
+version = "0.42.6"
 dependencies = [
  "actix-rt",
  "async-trait",
@@ -2496,7 +2496,7 @@ dependencies = [
 
 [[package]]
 name = "bv-storage"
-version = "0.41.10"
+version = "0.41.11"
 dependencies = [
  "aes-gcm 0.11.1",
  "arc-swap",
