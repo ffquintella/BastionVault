@@ -111,6 +111,15 @@ userpass path (`finish_report`).
   address bindings and the FerroGate machine token are not evaluated. A role
   with no bound machine, no bypass, and the server's machine gate on is
   reported as a warning, since no login against it would succeed.
+- **Machine.** With `machine_id` the report adds `machine` (FerroGate's own
+  machine-only session, as for a user) and `effective`: the role's own policies
+  on that machine. An AppRole login does not intersect policies with the machine;
+  the token keeps the role's policies and gains `machine_id` / `spiffe_id`, which
+  is what lets the machine's namespace assignment widen it. `effective` is
+  refused when the machine is not approved, is not in the role's
+  `bound_machines`, or the role bypasses machine binding (a machine token is
+  then ignored). The machine's environment scope for the role is reported in
+  `subject.machine.environments`, not applied.
 
 ### Security
 
@@ -141,7 +150,7 @@ response shapes.
 |---|---|---|
 | 1 | `sys/permission-report` (GET options, POST report), FerroGate `v2/machines/{id}/login-preview`, shared login composition | Complete |
 | 2 | GUI page, Tauri commands `permission_report_options` / `permission_report` | Complete |
-| 3 | AppRole subject (T580): `subject_type: "approle"`, `approle_mounts`, GUI subject selector | Complete |
+| 3 | AppRole subject (T580): `subject_type: "approle"`, `approle_mounts`, optional `machine_id`, GUI subject selector | Complete |
 
 - Rust tests: `bv-kernel` `modules::system::permission_report::tests` (user,
   group policies, deny precedence, user+machine intersection, pending and
@@ -149,7 +158,8 @@ response shapes.
   namespace assignment and the combined session's binding (T574), the
   combined session widened only by both assignments (T575), unknown
   user, sudo and read gates; AppRole role and app-group policies, deny
-  precedence, machine-gate warning, explicit errors, the role `read` gate (T580))
+  precedence, machine-gate warning, explicit errors, the role `read` gate, the
+  machine and effective sessions with bound, unbound and pending machines (T580))
   and `policy::acl::rules_under_mount_tests`;
   `bv-auth-userpass` `login_token_policies_tests`.
 - GUI test: `gui/src/routes/PermissionValidatorPage.test.tsx`.
@@ -159,8 +169,6 @@ response shapes.
 - Only userpass users (password or FIDO2 logins) and AppRole roles. OIDC, SAML
   and certificate principals derive policies differently and are refused with a
   400.
-- An AppRole role is reported alone: its login's FerroGate machine token is a
-  credential, not a policy source, so there is no machine or effective profile.
 - Group- and scope-qualified rules are listed with their qualifier and marked
   `conditional`; their outcome depends on the target object (asset-group
   membership, owner, shares) and is not resolved per object.

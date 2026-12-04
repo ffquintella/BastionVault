@@ -29,7 +29,7 @@ const ROOT_NS = "__root__";
 const PROFILE_LABELS: Record<PermissionProfileName, string> = {
   user: "User only",
   machine: "Machine only",
-  effective: "Effective (machine + user)",
+  effective: "Effective (with machine)",
   approle: "AppRole session",
 };
 
@@ -354,7 +354,13 @@ export function PermissionValidatorPage() {
     setLoading(true);
     setError(null);
     try {
-      const machine = subjectType === "userpass" ? machines.find((m) => m.id === machineId) : undefined;
+      const machine = machines.find((m) => m.id === machineId);
+      // The machine list comes from `auth/ferrogate/`, so prefer that mount.
+      const machineMount = machine
+        ? options?.machine_mounts.includes("ferrogate/")
+          ? "ferrogate/"
+          : (options?.machine_mounts[0] ?? null)
+        : null;
       const loginNamespace = loginNs === AUTO_NS ? null : loginNs === ROOT_NS ? "" : loginNs;
       if (subjectType === "approle") {
         const r = await api.permissionReport({
@@ -362,9 +368,11 @@ export function PermissionValidatorPage() {
           approleMount,
           roleName: roleName.trim(),
           loginNamespace,
+          machineMount,
+          machineId: machine ? machine.id : null,
         });
         setReport(r);
-        setView("approle");
+        setView(r.profiles.some((p) => p.name === "effective") ? "effective" : "approle");
         return;
       }
       const r = await api.permissionReport({
@@ -372,12 +380,7 @@ export function PermissionValidatorPage() {
         userMount,
         username: username.trim(),
         loginNamespace,
-        // The machine list comes from `auth/ferrogate/`, so prefer that mount.
-        machineMount: machine
-          ? options?.machine_mounts.includes("ferrogate/")
-            ? "ferrogate/"
-            : (options?.machine_mounts[0] ?? null)
-          : null,
+        machineMount,
         machineId: machine ? machine.id : null,
       });
       setReport(r);
@@ -428,7 +431,7 @@ export function PermissionValidatorPage() {
     ...namespaces.map((n) => ({ value: n, label: n })),
   ];
   const machineOptions = [
-    { value: "", label: "None (user only)" },
+    { value: "", label: subjectType === "approle" ? "None (role only)" : "None (user only)" },
     ...machines.map((m) => ({ value: m.id, label: `${m.spiffe_id || m.id} (${m.status})` })),
   ];
   const viewTabs: { id: View; label: string }[] = [
@@ -519,7 +522,7 @@ export function PermissionValidatorPage() {
               onChange={(e) => setLoginNs(e.target.value)}
               options={nsOptions}
             />
-            {subjectType === "userpass" && options?.machine_auth_available && (
+            {options?.machine_auth_available && (
               <Select
                 label="Machine (FerroGate)"
                 value={machineId}
@@ -527,11 +530,11 @@ export function PermissionValidatorPage() {
                 options={machineOptions}
               />
             )}
-            {subjectType === "userpass" && options?.machine_auth_available && machineId && (
+            {options?.machine_auth_available && machineId && (
               <p className="col-span-2 text-xs text-[var(--color-text-muted)]">
-                The machine alone lands where its namespace assignment sends a login (root without one); the
-                combined session stays in the user&apos;s login namespace, and is refused when the machine is not
-                assigned there.
+                {subjectType === "approle"
+                  ? "The machine alone lands where its namespace assignment sends a login (root without one). The effective session is the role's own policies on that machine; it is refused when the machine is not approved or not bound to the role."
+                  : "The machine alone lands where its namespace assignment sends a login (root without one); the combined session stays in the user's login namespace, and is refused when the machine is not assigned there."}
               </p>
             )}
             <div className="col-span-2 flex justify-end">

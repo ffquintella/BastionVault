@@ -368,29 +368,12 @@ impl SystemBackend {
                 ("machine", "machine_session", machine_only_refusal),
                 ("effective", "combined_session", user_refused.clone()),
             ] {
-                let session = field(key);
-                let metadata: HashMap<String, String> = session
-                    .get("metadata")
-                    .and_then(Value::as_object)
-                    .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
-                    .unwrap_or_default();
-                let (policies, root_refusal) = issued_policies(strings(session.get("policies")), false);
-                // The binding FerroGate's login would stamp (T574): a machine
-                // session lands where its namespace assignment sends an
-                // unscoped login, a combined one in the user's namespace. The
-                // metadata also names the principals the assignment widening
-                // is keyed by (T575), so `evaluate_profile` mirrors the login.
-                let (binding_ns, child_visible) = token_binding::binding_from_metadata(&metadata);
-                let namespace_refusal = session.get("refused").and_then(Value::as_str).map(str::to_string);
-                let auth = Auth {
-                    display_name: spiffe_id.clone(),
-                    policies: policies.clone(),
-                    token_policies: policies,
-                    metadata,
-                    ..Default::default()
-                };
-                let refused = not_approved.clone().or(extra_refusal).or(namespace_refusal).or(root_refusal);
-                profiles.push(Profile { name, auth, binding_ns, child_visible, refused });
+                profiles.push(machine_session_profile(
+                    name,
+                    &field(key),
+                    &spiffe_id,
+                    not_approved.clone().or(extra_refusal),
+                ));
             }
         }
 
@@ -559,6 +542,8 @@ impl SystemBackend {
     /// (role id, secret id, FerroGate machine token, source address) decide
     /// whether it succeeds, not what the token holds, so they are not modelled;
     /// a role that cannot satisfy the machine gate is reported as a warning.
+    /// Given a `machine_id`, the machine-only and the role-on-that-machine
+    /// (`effective`) sessions are reported too.
     async fn approle_report(
         &self,
         req: &Request,
@@ -665,8 +650,91 @@ impl SystemBackend {
         }
         token_binding::stamp_binding(&mut auth.metadata, &login_ns, &login_ns_record.uuid, child_visible);
 
-        let profiles =
-            vec![Profile { name: "approle", auth, binding_ns: login_ns.clone(), child_visible, refused: root_refusal }];
+        let mut profiles = vec![Profile {
+            name: "approle",
+            auth: auth.clone(),
+            binding_ns: login_ns.clone(),
+            child_visible,
+            refused: root_refusal.clone(),
+        }];
+
+        // ── machine ───────────────────────────────────────────────────────
+        // An AppRole login does not intersect policies with the machine: the
+        // token keeps the role's policies and gains the machine's identity,
+        // provided the machine is approved and bound to the role. So the
+        // machine adds the machine-only session and an `effective` one (the
+        // role's session on that machine).
+        let mut machine_subject = Value::Null;
+        let machine_id = text_field(req, "machine_id").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        if let Some(machine_id) = machine_id {
+            if !valid_machine_id(&machine_id) {
+                return Err(bv_error_response_status!(400, "`machine_id` must be the machine's 64-character hex id"));
+            }
+            let machine_mount =
+                normalize_mount(&text_field(req, "machine_mount").unwrap_or_else(|| "ferrogate/".to_string()));
+            if !auth_types.iter().any(|(p, t)| *p == machine_mount && t == FERROGATE_TYPE) {
+                return Err(bv_error_response_status!(
+                    400,
+                    &format!(
+                        "machine authentication (FerroGate) is not enabled at auth/{machine_mount}; omit `machine_id` \
+                         to report the role alone"
+                    )
+                ));
+            }
+            let preview =
+                self.machine_login_preview(req, &machine_mount, &machine_id, "", &[], ("", false), &None).await?;
+            let field = |k: &str| preview.get(k).cloned().unwrap_or(Value::Null);
+            let status = field("status").as_str().unwrap_or_default().to_string();
+            let approved = field("approved").as_bool().unwrap_or(false);
+            let require_user_token = field("require_user_token").as_bool().unwrap_or(false);
+            let spiffe_id = field("spiffe_id").as_str().unwrap_or_default().to_string();
+            let binding = record
+                .get("bound_machines")
+                .and_then(Value::as_array)
+                .and_then(|a| a.iter().find(|m| m.get("machine_id").and_then(Value::as_str) == Some(&machine_id)));
+            let environments = strings(binding.and_then(|b| b.get("environments")));
+            machine_subject = json!({
+                "mount": machine_mount,
+                "id": machine_id,
+                "spiffe_id": spiffe_id,
+                "status": status,
+                "require_user_token": require_user_token,
+                "approved_policies": field("machine_policies"),
+                "bound_to_role": binding.is_some(),
+                "environments": environments,
+            });
+            let not_approved = (!approved)
+                .then(|| format!("machine status is {status:?}; FerroGate refuses its logins until it is approved"));
+            let machine_only_refusal = require_user_token
+                .then(|| "the FerroGate mount requires a user token (require_user_token)".to_string());
+            profiles.push(machine_session_profile(
+                "machine",
+                &field("machine_session"),
+                &spiffe_id,
+                not_approved.clone().or(machine_only_refusal),
+            ));
+
+            // The role's login on this machine: same policies, the machine's
+            // identity on the token (which is what widens it by the machine's
+            // namespace assignment, as for any machine-bound session).
+            let role_refusal = if bypass {
+                Some("the role bypasses machine binding; its logins ignore a machine token".to_string())
+            } else if binding.is_none() {
+                Some(format!("machine {spiffe_id} is not bound to role {role_name}"))
+            } else {
+                None
+            };
+            let mut machine_auth = auth.clone();
+            machine_auth.metadata.insert("machine_id".into(), machine_id.clone());
+            machine_auth.metadata.insert("spiffe_id".into(), spiffe_id.clone());
+            profiles.push(Profile {
+                name: "effective",
+                auth: machine_auth,
+                binding_ns: login_ns.clone(),
+                child_visible,
+                refused: not_approved.or(role_refusal).or(root_refusal),
+            });
+        }
         self.finish_report(
             policy_store,
             scope_ns,
@@ -684,6 +752,7 @@ impl SystemBackend {
                     "bypass_machine_binding": bypass,
                     "bound_machines": bound_machines,
                 },
+                "machine": machine_subject,
             }),
             warnings,
         )
@@ -855,6 +924,34 @@ impl SystemBackend {
             Err(e) => Err(e),
         }
     }
+}
+
+/// A machine-side session from FerroGate's `login-preview` (`machine_session`
+/// or `combined_session`) as a profile. `refused` is a reason known before the
+/// session's own (a namespace the machine's assignment excludes, or a `root`
+/// policy set).
+fn machine_session_profile(name: &'static str, session: &Value, spiffe_id: &str, refused: Option<String>) -> Profile {
+    let metadata: HashMap<String, String> = session
+        .get("metadata")
+        .and_then(Value::as_object)
+        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+        .unwrap_or_default();
+    let (policies, root_refusal) = issued_policies(strings(session.get("policies")), false);
+    // The binding FerroGate's login would stamp (T574): a machine session lands
+    // where its namespace assignment sends an unscoped login, a combined one in
+    // the user's namespace. The metadata also names the principals the
+    // assignment widening is keyed by (T575), so `evaluate_profile` mirrors the
+    // login.
+    let (binding_ns, child_visible) = token_binding::binding_from_metadata(&metadata);
+    let namespace_refusal = session.get("refused").and_then(Value::as_str).map(str::to_string);
+    let auth = Auth {
+        display_name: spiffe_id.to_string(),
+        policies: policies.clone(),
+        token_policies: policies,
+        metadata,
+        ..Default::default()
+    };
+    Profile { name, auth, binding_ns, child_visible, refused: refused.or(namespace_refusal).or(root_refusal) }
 }
 
 /// One profile's answer for one mount. `acl` is `None` when the profile cannot
@@ -1395,5 +1492,50 @@ mod tests {
         let (code, msg) = status(&e).expect("an explicit status");
         assert_eq!(code, 403);
         assert!(msg.contains("auth/approle/role/payments"), "{msg}");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn an_approle_on_a_machine_reports_machine_and_effective_sessions() {
+        let (_bv, core, root) = approle_vault("permission_report_approle_machine").await;
+        ok(&core, &root, Operation::Write, "sys/auth/ferrogate", None, json!({ "type": "ferrogate" })).await;
+        approle_role(&core, &root, "payments", "p-user", false).await;
+        let bound = register_machine(&core, &root, "bound", Some("p-machine")).await;
+        let other = register_machine(&core, &root, "other", Some("p-machine")).await;
+        let pending = register_machine(&core, &root, "pending", None).await;
+        let path = "auth/approle/role/payments/machine";
+        ok(&core, &root, Operation::Write, path, None, json!({ "machine_id": bound, "environments": "prod-*" })).await;
+        ok(&core, &root, Operation::Write, path, None, json!({ "machine_id": pending })).await;
+
+        let body = |id: &str| json!({ "subject_type": "approle", "role_name": "payments", "machine_id": id });
+        let r = report(&core, &root, body(&bound)).await.unwrap();
+        let profiles: Vec<&str> = r["profiles"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        assert_eq!(profiles, ["approle", "machine", "effective"]);
+        assert_eq!(r["subject"]["machine"]["bound_to_role"], true);
+        assert_eq!(names(&r["subject"]["machine"]["environments"]), vec!["prod-*"]);
+        let profile = |n: &str| r["profiles"].as_array().unwrap().iter().find(|p| p["name"] == n).unwrap().clone();
+        assert!(profile("effective")["refused"].is_null(), "{}", profile("effective"));
+        // The machine does not narrow the role's policies; it is a separate session.
+        assert!(names(&profile("effective")["policies"]).contains(&"p-user".to_string()));
+        assert!(names(&profile("machine")["policies"]).contains(&"p-machine".to_string()));
+        assert!(caps(mount(&r, "", "secret/"), "effective").contains(&"read".to_string()));
+        assert!(caps(mount(&r, "", "mkv/"), "machine").contains(&"read".to_string()));
+        assert_eq!(caps(mount(&r, "", "mkv/"), "effective"), vec!["deny"]);
+
+        let r = report(&core, &root, body(&other)).await.unwrap();
+        assert_eq!(r["subject"]["machine"]["bound_to_role"], false);
+        let refused = r["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "effective").unwrap()["refused"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(refused.contains("not bound to role"), "{refused}");
+        assert!(!caps(mount(&r, "", "secret/"), "approle").is_empty(), "the role alone is still reported");
+        assert_eq!(caps(mount(&r, "", "secret/"), "effective"), Vec::<String>::new());
+
+        let r = report(&core, &root, body(&pending)).await.unwrap();
+        let refused = r["profiles"].as_array().unwrap().iter().find(|p| p["name"] == "effective").unwrap()["refused"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(refused.contains("\"pending\""), "{refused}");
     }
 }

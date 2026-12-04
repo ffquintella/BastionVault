@@ -827,12 +827,12 @@ POST /v2/sys/permission-report
 | Field | Required | Meaning |
 |---|---|---|
 | `subject_type` | no | `userpass` (default) or `approle`; anything else is a 400 |
-| `role_name` | with `approle` | AppRole role; the caller needs `read` on `auth/<mount>role/<name>`. Reports one `approle` profile; `machine_id` is ignored |
+| `role_name` | with `approle` | AppRole role; the caller needs `read` on `auth/<mount>role/<name>`. Reports the `approle` profile; with `machine_id`, also `machine` and `effective` (the role's policies on that machine; refused when the machine is not approved or not bound to the role) |
 | `approle_mount` | no | AppRole mount, default `approle/`; any other auth type is a 400 |
 | `username` | with `userpass` | userpass user |
 | `user_mount` | no | userpass mount, default `userpass/`; any other auth type is a 400 |
 | `login_namespace` | no | namespace the modelled login lands in (`""` = root); omitted: the user's default (first assigned namespace, else root). One the user's namespace assignment excludes is a 400 |
-| `machine_id` | no | 64-hex FerroGate machine handle; adds the `machine` and `effective` profiles. Without a FerroGate mount it is a 400 (`machine_auth_available: false`) |
+| `machine_id` | no | 64-hex FerroGate machine handle; adds the `machine` and `effective` profiles (for `approle`, `subject.machine` also reports `bound_to_role` and `environments`). Without a FerroGate mount it is a 400 (`machine_auth_available: false`) |
 | `machine_mount` | no | FerroGate mount, default `ferrogate/` |
 
 Response (abridged):

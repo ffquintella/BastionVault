@@ -235,7 +235,7 @@ describe("PermissionValidatorPage", () => {
     });
 
     // The effective view is selected when a machine was reported.
-    expect(screen.getByRole("tab", { name: "Effective (machine + user)" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Effective (with machine)" })).toHaveAttribute("aria-selected", "true");
     const mkv = screen.getByTestId("mount--mkv/");
     expect(within(mkv).getByText("no access")).toBeInTheDocument();
 
@@ -270,7 +270,10 @@ describe("PermissionValidatorPage", () => {
     // The field is a text input until the role list arrives, then a select.
     await waitFor(() => expect(screen.getByLabelText("Role")).toHaveValue("payments"));
     expect(screen.queryByLabelText("User")).not.toBeInTheDocument();
-    expect(screen.queryByLabelText("Machine (FerroGate)")).not.toBeInTheDocument();
+    // The machine picker is offered for a role too.
+    const machine = await screen.findByLabelText("Machine (FerroGate)");
+    await waitFor(() => expect(within(machine).getByText(/spiffe:\/\/test\/host\/1/)).toBeInTheDocument());
+    fireEvent.change(machine, { target: { value: MACHINE_ID } });
     fireEvent.click(screen.getByRole("button", { name: "Validate" }));
 
     await screen.findByText("Namespace (root)");
@@ -279,7 +282,8 @@ describe("PermissionValidatorPage", () => {
       approleMount: "approle/",
       roleName: "payments",
       loginNamespace: null,
-      machineId: null,
+      machineMount: "ferrogate/",
+      machineId: MACHINE_ID,
     });
     expect(screen.getByRole("tab", { name: "AppRole session" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByText("From identity groups: p-group")).toBeInTheDocument();
