@@ -252,6 +252,9 @@ Next-up list recorded before the migration, in its order:
 - [x] T581 Record a login refused for bad credentials in the denial audit trail, so AppID/approle failures show in the Audit page's Denied view (S6)
   - source: operator report — the audit does not show appid/approle denied requests
   - note: only `ErrPermissionDenied` (403) reached `record_denial`; approle rejects with a 4xx error and userpass with a 200 carrying `data.error`. `Core::is_rejected_login` now also records an unauthenticated write to a `…/login…` unauth path that issues no token, reason `credential-refused`; the `login-failed` row stays. Verified: `test_rejected_credential_login_is_audited_as_denied` (userpass shape) and bv-core + bv-server lib tests. Not covered by a test: the approle error-result branch.
+- [x] T582 Stop the Permission Validator showing a share-scoped grant as plain access on a mount (S124)
+  - source: operator report — an AppRole with only `default` and a KV policy showed read/update/list/connect on `resources/`
+  - note: a capability probe is a LIST, which skips a layered rule's gate, so `default`'s `resources/*` and `secret/*` rules with `scopes = ["shared"]` landed in `capabilities` as if held. `capabilities` is now the ungated verdict (`ACL::capabilities_ungated`); the share- or group-only remainder is `conditional_capabilities`, rendered as "only via share/group". Proven by `a_share_scoped_grant_is_reported_apart_from_the_verdict`. GUI change not type-checked or run (`gui/node_modules` absent); `make test-release` not run
 
 ## [M5] Resources
 > outcome: Done when operators can inventory resources and files, connect to them in-app over SSH/RDP and web without seeing credentials, query and change data on database resources under SQL grants that BastionVault enforces, and work in a tabbed session workspace.

@@ -81,7 +81,10 @@ refused can be traced to the user, to the machine, or to the intersection.
 - **Rules.** `ACL::rules_under_mount` lists the rules of the built ACL that can
   govern a path under the mount (inside it, on it, or a glob covering it), with
   merged capabilities, the policies that wrote them, and the `groups` / `scopes`
-  qualifier. `granted_below` is a summary of those rules, not a verdict.
+  qualifier. `granted_below` is a summary of those rules, not a verdict. The
+  mount verdict (`capabilities`) counts ungated rules only (`ACL::capabilities_ungated`):
+  a probe is a LIST, which skips a scoped rule's gate, so what only a share or
+  group grants is reported as `conditional_capabilities` (T582).
 - **Refusals.** A session no login would mint (disabled user, machine not
   approved, `require_user_token` for the machine-only login, a policy set holding
   `root`, a namespace the machine's assignment excludes) is reported with

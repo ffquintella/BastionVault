@@ -961,6 +961,7 @@ fn mount_result(acl: Option<&ACL>, qualified: &str) -> Value {
         return json!({
             "reachable": false,
             "capabilities": [],
+            "conditional_capabilities": [],
             "visible": false,
             "granted_below": [],
             "conditional": false,
@@ -977,6 +978,16 @@ fn mount_result(acl: Option<&ACL>, qualified: &str) -> Value {
             .flat_map(|r| r.capabilities.iter().cloned()),
     );
     let conditional = rules.iter().any(|r| r.qualifier.is_some());
+    // The verdict at the mount path counts only ungated rules. A capability
+    // probe is a LIST, which skips a layered rule's gate, so the plain probe
+    // reports share- and group-scoped grants (`default`'s `resources/*` with
+    // `scopes = ["shared"]`) as held; those are listed apart instead.
+    let verdict = acl.capabilities_ungated(qualified);
+    let conditional_capabilities: Vec<String> =
+        canonical_caps(acl.capabilities(qualified).into_iter().filter(|c| c != "deny" && !verdict.contains(c)));
+    let held = verdict.iter().any(|c| c != "deny");
+    let visible =
+        acl.has_mount_access(qualified) && (held || !granted_below.is_empty() || conditional_capabilities.is_empty());
     let rule_rows: Vec<Value> = rules
         .iter()
         .map(|r| {
@@ -991,8 +1002,9 @@ fn mount_result(acl: Option<&ACL>, qualified: &str) -> Value {
         .collect();
     json!({
         "reachable": true,
-        "capabilities": acl.capabilities(qualified),
-        "visible": acl.has_mount_access(qualified),
+        "capabilities": verdict,
+        "conditional_capabilities": conditional_capabilities,
+        "visible": visible,
         "granted_below": granted_below,
         "conditional": conditional,
         "rules": rule_rows,
@@ -1167,6 +1179,31 @@ mod tests {
         let auth = mount(&r, "", "userpass/");
         assert_eq!(auth["kind"], "auth");
         assert_eq!(auth["qualified_path"], "auth/userpass/");
+    }
+
+    /// A share-scoped rule (`default`'s `secret/*` with `scopes = ["shared"]`)
+    /// is not a grant on the mount: it is reported apart, so a session that
+    /// holds no share is not shown as able to read.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn a_share_scoped_grant_is_reported_apart_from_the_verdict() {
+        let (_bv, core, root) = vault("permission_report_shared_only").await;
+        policy(&core, &root, None, "p-shared", r#"path "kv-none/*" { capabilities = ["read"] }"#).await;
+        user(&core, &root, "dave", "p-shared").await;
+        let r = report(&core, &root, json!({ "username": "dave" })).await.unwrap();
+        let secret = mount(&r, "", "secret/");
+        let res = &secret["results"]["user"];
+        let c = caps(secret, "user");
+        assert!(!c.contains(&"read".to_string()), "no share, no read on secret/: {c:?}");
+        let scoped = names(&res["conditional_capabilities"]);
+        assert!(scoped.contains(&"read".to_string()), "default's shared rule is listed apart: {scoped:?}");
+        assert_eq!(res["conditional"], true);
+
+        // An ungated grant still lands in the verdict and not in the conditional list.
+        user(&core, &root, "erin", "p-user").await;
+        let r = report(&core, &root, json!({ "username": "erin" })).await.unwrap();
+        let res = &mount(&r, "", "secret/")["results"]["user"];
+        assert!(names(&res["capabilities"]).contains(&"read".to_string()));
+        assert!(!names(&res["conditional_capabilities"]).contains(&"read".to_string()));
     }
 
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]

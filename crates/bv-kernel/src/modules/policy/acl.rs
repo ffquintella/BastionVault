@@ -745,6 +745,42 @@ impl ACL {
         path_capabilities
     }
 
+    /// [`Self::capabilities`] over the ungated rules alone: what the policies
+    /// grant `path` with no group filter and no `scopes = [owner|shared]` rule
+    /// in play. A capability probe is a LIST, which never consults a layered
+    /// rule's gate, so `capabilities` reports a share-only grant as if held;
+    /// the difference between the two is what is conditional. Diagnostics
+    /// only (the permission validator): never an authorization decision.
+    pub fn capabilities_ungated<S: Into<String>>(&self, path: S) -> Vec<String> {
+        let mut req = Request::new(path);
+        req.operation = Operation::List;
+        let deny_response: Vec<String> = vec![Capability::Deny.to_string()];
+
+        let query = Query { acl_is_root: self.root, op: core_bridge::core_op(req.operation), probe: true };
+        let path = ensure_no_leading_slash(&req.path);
+        let mut payload = Payload::new(self);
+        let decision = bv_policy_core::decide(
+            &query,
+            &UngatedIndex { acl: self, path: &path, req: &req },
+            &GatedLayer { rules: &[], path: &path, req: &req },
+            &ScopedLayer { rules: &[], path: &path, req: &req },
+            &mut payload,
+        );
+        let res = payload.into_results(decision);
+        if res.is_root {
+            return vec![Capability::Root.to_string()];
+        }
+        if res.capabilities_bitmap & Capability::Deny.to_bits() > 0 {
+            return deny_response;
+        }
+        let caps = to_granting_capabilities(res.capabilities_bitmap);
+        if caps.is_empty() {
+            deny_response
+        } else {
+            caps
+        }
+    }
+
     pub fn has_mount_access(&self, path: &str) -> bool {
         // If a policy is giving us direct access to the mount path then we can do a fast return.
         let capabilities = self.capabilities(path);

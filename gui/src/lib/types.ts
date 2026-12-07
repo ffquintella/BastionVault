@@ -2693,8 +2693,13 @@ export interface PermissionRule {
 export interface PermissionMountResult {
   /** False when the session cannot reach this mount at all. */
   reachable: boolean;
-  /** The verdict on the mount path itself (`["deny"]` when nothing grants). */
+  /** The verdict on the mount path itself, ungated rules only (`["deny"]` when nothing grants). */
   capabilities: string[];
+  /**
+   * Held only through a share- or group-scoped rule (e.g. `default`'s
+   * `resources/*` with `scopes = ["shared"]`): usable per target, not blanket.
+   */
+  conditional_capabilities?: string[];
   /** Whether the mount is listed for the session (has access below it). */
   visible: boolean;
   /** What some ungated rule under the mount grants. A summary, not a verdict. */

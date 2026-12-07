@@ -91,12 +91,21 @@ function ResultCell({ result }: { result: PermissionMountResult | undefined }) {
   if (!result) return <span className="text-xs text-[var(--color-text-muted)]">—</span>;
   if (!result.reachable) return <Badge variant="neutral" label="unreachable" />;
   const below = result.granted_below.filter((c) => !result.capabilities.includes(c));
+  const scoped = result.conditional_capabilities ?? [];
   return (
     <div className="space-y-1 min-w-0">
       <CapBadges caps={result.capabilities} />
       {below.length > 0 && (
         <div className="text-xs text-[var(--color-text-muted)] truncate" title={`granted below: ${below.join(", ")}`}>
           below: {below.join(", ")}
+        </div>
+      )}
+      {scoped.length > 0 && (
+        <div
+          className="text-xs text-[var(--color-text-muted)] truncate"
+          title="Granted only on a target the session holds a share on (or in a listed asset group), not on the whole mount"
+        >
+          only via share/group: {scoped.join(", ")}
         </div>
       )}
       {result.conditional && <Badge variant="warning" label="conditional" />}

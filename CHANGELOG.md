@@ -538,6 +538,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### Permission Validator: a share-only grant is no longer shown as access
+
+- **Report a capability held only through a share- or group-scoped rule (such as `default`'s `resources/*`) apart from the mount's verdict, as `conditional_capabilities`** (T582, S124)
+  -- The probe behind `capabilities` is a LIST, which skips a scoped rule's gate, so a session holding no share showed read, update, list and connect on `resources/` and `secret/`. `capabilities` now counts ungated rules only and the page lists the rest as "only via share/group"; a mount reachable only that way is no longer marked visible.
+
 #### Audit: rejected logins show in the Denied view
 
 - **Show a login refused for bad credentials (AppID/approle, userpass and every other login backend) in Admin → Audit → Denied, with reason `credential-refused`** (T581, S6)

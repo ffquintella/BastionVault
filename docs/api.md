@@ -869,7 +869,9 @@ Response (abridged):
 ~~~
 
 - `capabilities` is the verdict on the mount path itself (`ACL::capabilities`;
-  `["deny"]` when nothing grants there). `visible` is whether the mount is
+  `["deny"]` when nothing grants there) over ungated rules only;
+  `conditional_capabilities` are those held solely through a share- or
+  group-scoped rule. `visible` is whether the mount is
   listed for the session. `rules` are the ACL's rules that can govern a path
   under the mount; `granted_below` summarises their ungated grants and is not a
   verdict. `conditional` marks a `groups`/`scopes` rule, which applies per
