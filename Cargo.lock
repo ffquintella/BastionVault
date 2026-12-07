@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "bv-core"
-version = "0.42.8"
+version = "0.42.9"
 dependencies = [
  "aes-gcm 0.11.1",
  "arc-swap",
@@ -2296,7 +2296,7 @@ dependencies = [
 
 [[package]]
 name = "bv-kernel"
-version = "0.42.12"
+version = "0.42.13"
 dependencies = [
  "actix-rt",
  "arc-swap",
