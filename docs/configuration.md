@@ -50,7 +50,7 @@ listener "tcp" {
   tls_key_file                       = "/etc/bvault/tls/server.key"
   tls_client_ca_file                 = "/etc/bvault/tls/ca.pem"
   tls_require_and_verify_client_cert = false
-  tls_min_version                    = "tls12"
+  tls_min_version                    = "tls13"
   tls_max_version                    = "tls13"
 }
 
@@ -102,10 +102,18 @@ listener "tcp" {
 | `tls_client_ca_file` | | Path to PEM-encoded CA certificate for client verification |
 | `tls_disable_client_certs` | `false` | Disable client certificate validation entirely |
 | `tls_require_and_verify_client_cert` | `false` | Require and verify client certificates (mTLS) |
-| `tls_min_version` | `tls12` | Minimum TLS version: `tls12` or `tls13` |
-| `tls_max_version` | `tls13` | Maximum TLS version: `tls12` or `tls13` |
+| `tls_min_version` | `tls13` | Accepted for compatibility; **ignored**. The listener is TLS 1.3 only. A `tls12` / `tls12` pair is logged as an error at startup |
+| `tls_max_version` | `tls13` | Accepted for compatibility; **ignored** (see above) |
 
-TLS is provided by `rustls` (pure Rust). When TLS is enabled, both `tls_cert_file` and `tls_key_file` are required.
+TLS is provided by `rustls`. The public HTTPS listener is **TLS 1.3 only with
+post-quantum key exchange mandatory**: `X25519MLKEM768` is the only key-exchange
+group it offers, so a client without ML-KEM (including any TLS 1.2 client) fails
+the handshake instead of negotiating classical ECDHE. The GUI, the `bvault` CLI
+and `bv-client` use the same group list, so a connection to a server that cannot
+do ML-KEM fails. Only key exchange is post-quantum: the certificate signature
+keeps its own algorithm. `tls_disable = true` listeners and `http://` addresses
+carry no key exchange at all and remain a deliberate opt-out for local
+development. When TLS is enabled, both `tls_cert_file` and `tls_key_file` are required.
 
 ## Storage
 

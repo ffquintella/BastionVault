@@ -473,14 +473,18 @@ impl Server {
     }
 }
 
+/// The public HTTPS listener is TLS 1.3 only with `X25519MLKEM768` as its only
+/// key-exchange group. Both are mandatory: `tls_min_version` / `tls_max_version`
+/// cannot widen them, and a client without ML-KEM fails the handshake rather
+/// than negotiating classical ECDHE.
 fn build_rustls_server_config(listener: &config::Listener) -> Result<ServerConfig, RvError> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cert_chain = load_rustls_cert_chain(Path::new(&listener.tls_cert_file))?;
     let private_key = load_rustls_private_key(Path::new(&listener.tls_key_file))?;
-    let versions = rustls_versions(listener.tls_min_version, listener.tls_max_version)?;
+    warn_on_ignored_tls_versions(listener);
 
-    let builder = ServerConfig::builder_with_protocol_versions(versions.as_slice());
+    let builder = pq_only_server_builder()?;
     let mut config = if listener.tls_require_and_verify_client_cert {
         let ca_file = Path::new(&listener.tls_client_ca_file);
         if listener.tls_client_ca_file.is_empty() {
@@ -500,31 +504,33 @@ fn build_rustls_server_config(listener: &config::Listener) -> Result<ServerConfi
             .with_single_cert(cert_chain, private_key)?
     };
 
+    log::info!("tls (rustls): TLS 1.3 only, key exchange X25519MLKEM768 only (post-quantum mandatory)");
     log::info!("tls_cipher_suites (rustls): {}", listener.tls_cipher_suites);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(config)
 }
 
-fn rustls_versions(
-    min: TlsVersion,
-    max: TlsVersion,
-) -> Result<Vec<&'static rustls::SupportedProtocolVersion>, RvError> {
-    if min == TlsVersion::Tls13 && max == TlsVersion::Tls12 {
-        log::error!("invalid TLS version range");
-        return Err(RvError::ErrConfigLoadFailed);
+fn pq_only_server_builder() -> Result<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>, RvError> {
+    ServerConfig::builder_with_provider(bv_client::tls::pq_crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| {
+            log::error!("cannot build the TLS 1.3 post-quantum listener config: {e}");
+            RvError::ErrConfigLoadFailed
+        })
+}
+
+/// `tls_min_version` / `tls_max_version` can no longer select TLS 1.2. A value
+/// that asked for it is reported at startup instead of being obeyed or hidden.
+fn warn_on_ignored_tls_versions(listener: &config::Listener) {
+    if listener.tls_min_version == TlsVersion::Tls12 && listener.tls_max_version == TlsVersion::Tls12 {
+        log::error!(
+            "listener {}: tls_min_version/tls_max_version = tls12, but TLS 1.2 is no longer served; the listener \
+             is TLS 1.3 only and clients without X25519MLKEM768 are refused",
+            listener.address
+        );
+    } else if listener.tls_min_version == TlsVersion::Tls12 {
+        log::debug!("listener {}: tls_min_version = tls12 is ignored; TLS 1.3 is the only version", listener.address);
     }
-
-    let versions = match (min, max) {
-        (TlsVersion::Tls12, TlsVersion::Tls12) => vec![&rustls::version::TLS12],
-        (TlsVersion::Tls13, TlsVersion::Tls13) => vec![&rustls::version::TLS13],
-        (TlsVersion::Tls12, TlsVersion::Tls13) => vec![&rustls::version::TLS13, &rustls::version::TLS12],
-        _ => {
-            log::error!("rustls server mode only supports tls12 and tls13");
-            return Err(RvError::ErrConfigLoadFailed);
-        }
-    };
-
-    Ok(versions)
 }
 
 /// Publish the serving certificate to `tls_publish_ca_path` (if configured)
@@ -577,4 +583,137 @@ fn load_rustls_root_store(path: &Path) -> Result<RootCertStore, RvError> {
         roots.add(cert)?;
     }
     Ok(roots)
+}
+
+#[cfg(test)]
+mod pq_listener_tests {
+    use std::sync::Arc;
+
+    use rustls::{
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime},
+        ClientConfig, ClientConnection, DigitallySignedStruct, NamedGroup, ProtocolVersion, ServerConfig,
+        ServerConnection, SignatureScheme,
+    };
+
+    use super::pq_only_server_builder;
+
+    /// The test talks to a throwaway self-signed server; what is under test is
+    /// the negotiated version and key-exchange group, not certificate trust.
+    #[derive(Debug)]
+    struct AcceptAnyCert;
+
+    impl ServerCertVerifier for AcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &CertificateDer<'_>,
+            _: &[CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            aws_lc_rs::default_provider().signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    fn server_config() -> Arc<ServerConfig> {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
+        let config = pq_only_server_builder()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![ck.cert.der().clone()], key)
+            .unwrap();
+        Arc::new(config)
+    }
+
+    fn client(
+        provider: rustls::crypto::CryptoProvider,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> ClientConnection {
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+            .with_no_client_auth();
+        ClientConnection::new(Arc::new(config), "localhost".try_into().unwrap()).unwrap()
+    }
+
+    /// Drive both ends in memory until the handshake finishes or one side errors.
+    fn handshake(client: &mut ClientConnection, server: &mut ServerConnection) -> Result<(), rustls::Error> {
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut moved = false;
+            let mut buf = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut buf).unwrap();
+                moved = true;
+            }
+            if !buf.is_empty() {
+                server.read_tls(&mut buf.as_slice()).unwrap();
+                server.process_new_packets()?;
+            }
+            let mut buf = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut buf).unwrap();
+                moved = true;
+            }
+            if !buf.is_empty() {
+                client.read_tls(&mut buf.as_slice()).unwrap();
+                client.process_new_packets()?;
+            }
+            assert!(moved, "handshake stalled");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pq_client_negotiates_tls13_with_x25519mlkem768() {
+        let mut c = client(
+            (*bv_client::tls::pq_crypto_provider()).clone(),
+            &[&rustls::version::TLS13, &rustls::version::TLS12],
+        );
+        let mut s = ServerConnection::new(server_config()).unwrap();
+        handshake(&mut c, &mut s).expect("PQ handshake must succeed");
+        assert_eq!(c.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+        assert_eq!(c.negotiated_key_exchange_group().map(|g| g.name()), Some(NamedGroup::X25519MLKEM768));
+    }
+
+    #[test]
+    fn classical_only_client_is_refused() {
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+        let mut c = client(provider, &[&rustls::version::TLS13]);
+        let mut s = ServerConnection::new(server_config()).unwrap();
+        assert!(handshake(&mut c, &mut s).is_err(), "a client without ML-KEM must not complete a handshake");
+    }
+
+    #[test]
+    fn tls12_client_is_refused() {
+        // Default group list, TLS 1.2 only: the classical group is on offer but
+        // the listener serves TLS 1.3 only.
+        let mut c = client(aws_lc_rs::default_provider(), &[&rustls::version::TLS12]);
+        let mut s = ServerConnection::new(server_config()).unwrap();
+        assert!(handshake(&mut c, &mut s).is_err(), "a TLS 1.2 client must not complete a handshake");
+    }
 }

@@ -471,7 +471,7 @@ where
 }
 
 fn default_tls_min_version() -> TlsVersion {
-    TlsVersion::Tls12
+    TlsVersion::Tls13
 }
 
 fn default_tls_max_version() -> TlsVersion {

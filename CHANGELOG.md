@@ -438,6 +438,11 @@ EXAMPLE ENTRY:
 
 ### Changed
 
+#### TLS: TLS 1.3 with post-quantum key exchange is mandatory between the GUI, the CLI and the server
+
+- **Serve the HTTPS listener on TLS 1.3 only with `X25519MLKEM768` as its single key-exchange group, and make the GUI, `bvault` CLI and `bv-client` offer nothing else** (T583, S16)
+  -- a peer without ML-KEM, or a TLS 1.2 client, now fails the handshake instead of negotiating classical ECDHE; `tls_min_version` / `tls_max_version` can no longer select TLS 1.2 (a tls12-only pair is logged as an error) and `tls_min_version` now defaults to `tls13`. Only key exchange is post-quantum, the certificate signature is unchanged. Plain `http://` / `tls_disable = true` remains for local development.
+
 #### Storage: hiqlite 0.17.0 (openraft 0.10) — stop the whole cluster to upgrade
 
 - **Move the embedded Raft and SQLite engine from hiqlite 0.16.0 to 0.17.0; upgrade a cluster by stopping every node, upgrading all of them and starting them again** (T578, S16)

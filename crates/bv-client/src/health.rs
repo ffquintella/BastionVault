@@ -198,9 +198,11 @@ fn build_probe_agent(timeout: Duration, tls: Option<&ClientTlsConfig>, use_syste
         .timeout_connect(Some(timeout))
         .timeout_global(Some(timeout))
         .http_status_as_error(false);
-    if let Some(t) = tls {
-        cfg = cfg.tls_config(t.tls_config.clone());
-    }
+    // Probes must not be the one link that negotiates classical key exchange.
+    cfg = cfg.tls_config(match tls {
+        Some(t) => t.tls_config.clone(),
+        None => crate::tls::default_tls_config(),
+    });
     // ureq picks up the system proxy from the environment (and the Windows
     // registry) by default; clear it unless opted in so probes match the
     // data-plane client's routing. When opted in, also resolve the OS-level

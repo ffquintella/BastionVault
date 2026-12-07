@@ -255,6 +255,9 @@ Next-up list recorded before the migration, in its order:
 - [x] T582 Stop the Permission Validator showing a share-scoped grant as plain access on a mount (S124)
   - source: operator report — an AppRole with only `default` and a KV policy showed read/update/list/connect on `resources/`
   - note: a capability probe is a LIST, which skips a layered rule's gate, so `default`'s `resources/*` and `secret/*` rules with `scopes = ["shared"]` landed in `capabilities` as if held. `capabilities` is now the ungated verdict (`ACL::capabilities_ungated`); the share- or group-only remainder is `conditional_capabilities`, rendered as "only via share/group". Proven by `a_share_scoped_grant_is_reported_apart_from_the_verdict`. GUI change not type-checked or run (`gui/node_modules` absent); `make test-release` not run
+- [x] T583 Require TLS 1.3 with post-quantum key exchange between the GUI/CLI and the server (S16)
+  - source: operator request — only use TLS 1.3 with PQC mandatory for the GUI-to-server connection
+  - note: the listener builds its rustls config from `bv_client::tls::pq_crypto_provider()` (X25519MLKEM768 only) and TLS 1.3 only; every ureq agent in `bv-client`, the facade `Client` and the CLI uses the same provider. Cluster channels keep `tls_kx_policy`.
 
 ## [M5] Resources
 > outcome: Done when operators can inventory resources and files, connect to them in-app over SSH/RDP and web without seeing credentials, query and change data on database resources under SQL grants that BastionVault enforces, and work in a tabbed session workspace.

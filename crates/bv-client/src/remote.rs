@@ -461,9 +461,12 @@ impl RemoteBackendBuilder {
             .http_status_as_error(false)
             .allow_non_standard_methods(true);
 
-        if let Some(tls) = &self.tls {
-            config_builder = config_builder.tls_config(tls.tls_config.clone());
-        }
+        // Always set a TLS config: with none, ureq falls back to the process
+        // default provider, which would allow a classical key exchange.
+        config_builder = config_builder.tls_config(match &self.tls {
+            Some(tls) => tls.tls_config.clone(),
+            None => crate::tls::default_tls_config(),
+        });
 
         // ureq picks up the system proxy from the environment (and the
         // Windows registry) by default; clear it unless the caller opted

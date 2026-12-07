@@ -126,6 +126,8 @@ ureq = { version = "3.3", features = ["json", "socks-proxy", "win-system-proxy"]
 bastion_vault = { path = "../..", features = ["test-support"] }
 bv-server = { path = "../bv-server", features = ["test-support"] }
 serial_test = "4"
+# `command::server`'s handshake tests mint a throwaway server certificate.
+rcgen = "0.14"
 
 [features]
 default = ["storage_hiqlite", "ssh_pqc", "mcp_sessions_ssh", "oidc_legacy_tls"]

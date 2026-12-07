@@ -126,7 +126,8 @@ impl TLSConfigBuilder {
     }
 
     pub fn build(self) -> Result<TLSConfig, RvError> {
-        let mut tls_builder = TlsConfig::builder();
+        let mut tls_builder =
+            TlsConfig::builder().unversioned_rustls_crypto_provider(bv_client::tls::pq_crypto_provider());
 
         if self.insecure {
             log::debug!("Certificate verification disabled");
@@ -227,9 +228,12 @@ impl Client {
             .http_status_as_error(false)
             .allow_non_standard_methods(true);
 
-        if let Some(tls_config) = &self.tls_config {
-            config_builder = config_builder.tls_config(tls_config.tls_config.clone());
-        }
+        // Always set a TLS config so the mandatory post-quantum provider
+        // applies even when the caller supplied no certificates.
+        config_builder = config_builder.tls_config(match &self.tls_config {
+            Some(tls_config) => tls_config.tls_config.clone(),
+            None => bv_client::tls::default_tls_config(),
+        });
 
         // ureq picks up the system proxy from the environment (and the
         // Windows registry) by default; clear it unless the operator
