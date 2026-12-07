@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-vault-gui"
-version = "0.51.0"
+version = "0.51.1"
 dependencies = [
  "arboard",
  "argon2",
@@ -1105,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "bastion_vault"
-version = "0.51.0"
+version = "0.51.1"
 dependencies = [
  "actix-rt",
  "anyhow",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "bvault-cli"
-version = "0.51.0"
+version = "0.51.1"
 dependencies = [
  "actix-rt",
  "actix-web",
