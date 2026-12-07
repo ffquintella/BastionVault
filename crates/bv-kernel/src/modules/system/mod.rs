@@ -783,7 +783,11 @@ impl SystemBackend {
                     fields: {
                         "subject_type": {
                             field_type: FieldType::Str,
-                            description: r#"`userpass` (default) or `approle`."#
+                            description: r#"`userpass` (default), `approle` or `sso`."#
+                        },
+                        "sso_mount": {
+                            field_type: FieldType::Str,
+                            description: r#"OIDC or SAML auth mount whose roles the principal logs in through; `subject_type` `sso` only."#
                         },
                         "approle_mount": {
                             field_type: FieldType::Str,
@@ -791,7 +795,7 @@ impl SystemBackend {
                         },
                         "role_name": {
                             field_type: FieldType::Str,
-                            description: r#"The AppRole role to report on; `subject_type` `approle` only."#
+                            description: r#"The AppRole role to report on; `subject_type` `approle` only. For `sso`, the OIDC/SAML role the principal logs in through (default: the role of its last login)."#
                         },
                         "user_mount": {
                             field_type: FieldType::Str,
@@ -799,7 +803,7 @@ impl SystemBackend {
                         },
                         "username": {
                             field_type: FieldType::Str,
-                            description: r#"The user to report on."#
+                            description: r#"The user to report on; for `sso`, the principal's exact SSO name."#
                         },
                         "login_namespace": {
                             field_type: FieldType::Str,

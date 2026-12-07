@@ -2670,6 +2670,8 @@ export interface PermissionReportOptions {
   user_mounts: string[];
   /** AppRole mounts (`approle/`), for the AppRole subject. */
   approle_mounts: string[];
+  /** OIDC and SAML mounts, for the SSO subject. */
+  sso_mounts: { path: string; type: "oidc" | "saml" }[];
   machine_mounts: string[];
   /** False when no FerroGate mount exists: the page hides the machine picker. */
   machine_auth_available: boolean;
@@ -2677,8 +2679,9 @@ export interface PermissionReportOptions {
 
 /** `user` (the user's own session), `machine` (the machine alone),
  *  `effective` (the combined machine+user session) or `approle` (the session
- *  an AppRole login of the role gets). */
-export type PermissionProfileName = "user" | "machine" | "effective" | "approle";
+ *  an AppRole login of the role gets) or `sso` (the session an OIDC/SAML login
+ *  of the principal gets). */
+export type PermissionProfileName = "user" | "machine" | "effective" | "approle" | "sso";
 
 export interface PermissionRule {
   /** The rule as written, with its trailing `*` when it has one. */
@@ -2776,6 +2779,20 @@ export interface PermissionReport {
       token_policies: string[];
       bypass_machine_binding: boolean;
       bound_machines: number;
+    };
+    /** Present for an SSO (OIDC/SAML) report. */
+    sso?: {
+      mount: string;
+      auth_method: "oidc" | "saml";
+      username: string;
+      role_name: string;
+      login_namespace: string;
+      entity_id: string | null;
+      /** False until the principal's first login: no assigned policies apply. */
+      has_directory_record: boolean;
+      role_policies: string[];
+      assigned_policies: string[];
+      token_policies: string[];
     };
   };
   profiles: PermissionProfile[];

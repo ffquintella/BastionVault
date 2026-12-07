@@ -162,13 +162,57 @@ const APPROLE_REPORT = {
   ],
 };
 
-function serve(opts: { machineAuth: boolean; report?: unknown; reportError?: string; approle?: boolean }) {
+const SSO_REPORT = {
+  ...APPROLE_REPORT,
+  subject: {
+    sso: {
+      mount: "oidc/",
+      auth_method: "oidc",
+      username: "felipe@fgv.br",
+      role_name: "staff",
+      login_namespace: "",
+      entity_id: null,
+      has_directory_record: true,
+      role_policies: ["p-user"],
+      assigned_policies: ["p-group"],
+      token_policies: ["p-user", "p-group", "default"],
+    },
+  },
+  profiles: [
+    { name: "sso", policies: ["p-user", "p-group", "default"], binding_namespace: "", child_visible: false, refused: null },
+  ],
+  namespaces: [
+    {
+      path: "",
+      profiles: { sso: { operable: true, via: "binding", evaluated_policies: ["p-user"], missing_policies: [] } },
+      mounts: [
+        {
+          path: "secret/",
+          qualified_path: "secret/",
+          kind: "secret",
+          type: "kv-v2",
+          global: false,
+          results: { sso: result(["read", "list"]) },
+        },
+      ],
+    },
+  ],
+};
+
+function serve(opts: {
+  machineAuth: boolean;
+  report?: unknown;
+  reportError?: string;
+  approle?: boolean;
+  sso?: boolean;
+}) {
   mockInvoke.mockImplementation((cmd: string) => {
     switch (cmd) {
       case "permission_report_options":
         return Promise.resolve({
           user_mounts: ["userpass/"],
           approle_mounts: opts.approle ? ["approle/"] : [],
+          sso_mounts: opts.sso ? [{ path: "oidc/", type: "oidc" }] : [],
           machine_mounts: opts.machineAuth ? ["ferrogate/"] : [],
           machine_auth_available: opts.machineAuth,
         });
@@ -176,6 +220,11 @@ function serve(opts: { machineAuth: boolean; report?: unknown; reportError?: str
         return Promise.resolve({ users: ["alice", "bob"] });
       case "list_namespaces":
         return Promise.resolve({ namespaces: ["tenant"] });
+      case "list_sso_users":
+        return Promise.resolve([
+          { username: "felipe@fgv.br", mount: "oidc/", auth_method: "oidc", role: "staff", email: "felipe@fgv.br", policies: [] },
+          { username: "bob", mount: "saml/", auth_method: "saml", role: "ops", email: "", policies: [] },
+        ]);
       case "list_approles":
         return Promise.resolve({ roles: ["payments", "billing"] });
       case "ferrogate_list_machines":
@@ -287,6 +336,35 @@ describe("PermissionValidatorPage", () => {
     });
     expect(screen.getByRole("tab", { name: "AppRole session" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByText("From identity groups: p-group")).toBeInTheDocument();
+    expect(within(screen.getByTestId("mount--secret/")).getByText("read")).toBeInTheDocument();
+  });
+
+  it("reports an SSO user from the directory, with the role of its last login", async () => {
+    serve({ machineAuth: true, sso: true, report: SSO_REPORT });
+    renderPage();
+    const subject = await screen.findByLabelText("Subject type");
+    fireEvent.change(subject, { target: { value: "sso" } });
+    // Only principals of the mount's method (oidc) are offered.
+    // A text input until the directory list arrives, then a select.
+    await waitFor(() => expect(within(screen.getByLabelText("SSO user")).getByText("felipe@fgv.br")).toBeInTheDocument());
+    const user = screen.getByLabelText("SSO user");
+    expect(within(user).queryByText("bob")).not.toBeInTheDocument();
+    fireEvent.change(user, { target: { value: "felipe@fgv.br" } });
+    expect(screen.getByLabelText("Login role")).toHaveValue("staff");
+    // A machine is not modelled for an SSO login.
+    expect(screen.queryByLabelText("Machine (FerroGate)")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+
+    await screen.findByText("Namespace (root)");
+    expect(reportCalls()[0][1]).toMatchObject({
+      subjectType: "sso",
+      ssoMount: "oidc/",
+      username: "felipe@fgv.br",
+      roleName: "staff",
+      loginNamespace: null,
+      machineId: null,
+    });
+    expect(screen.getByRole("tab", { name: "SSO session" })).toHaveAttribute("aria-selected", "true");
     expect(within(screen.getByTestId("mount--secret/")).getByText("read")).toBeInTheDocument();
   });
 

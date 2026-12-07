@@ -6,7 +6,8 @@ A read-only GUI tool (Admin → **Permission Validator**) and a v2 route behind 
 (`GET|POST /v2/sys/permission-report`) that answer one question: *what can this
 user do, on which mounts, in which namespaces?* The operator picks a userpass
 user and, when machine authentication (FerroGate) is enabled, a machine — or,
-since T580, an AppRole role (see "AppRole subject" below). The
+since T580, an AppRole role (see "AppRole subject" below) or, since T584, an
+OIDC/SAML (SSO) user (see "SSO subject" below). The
 server reports, for every namespace in scope and every mount in it (secret
 engines and auth methods), what three sessions may do:
 
@@ -124,6 +125,39 @@ userpass path (`finish_report`).
   then ignored). The machine's environment scope for the role is reported in
   `subject.machine.environments`, not applied.
 
+### SSO subject (T584)
+
+`subject_type: "sso"` with `sso_mount` (an `oidc` or `saml` auth mount),
+`username` and optionally `role_name` models the session an OIDC or SAML login
+of that principal would get, as one `sso` profile, through the same reachability,
+ACL and verdict code (`finish_report`).
+
+- **Principal.** The IdP's own string (an e-mail address, a `sub`), kept exactly:
+  not lowercased, since the callbacks key the entity and the namespace assignment
+  on the exact name. Padding, control characters and `/` are a 400; `/` would let
+  the name address another `sys/sso/users/<method>/<name>` path than the one the
+  `read` gate is checked on.
+- **Role.** `role_name`, else the role of the principal's most recent login from
+  the SSO user directory; with neither (never signed in) a 400. Read as JSON from
+  the mount's `role/<name>` because `bv-kernel` depends on neither
+  `bv-auth-oidc` nor `bv-auth-saml`; the field used is `policies`.
+- **Session.** `merge_sso_policies(role.policies, assigned)` from
+  `bv_auth_audit::sso_users` (the function the callbacks use), `default` added by
+  `sanitize_policies`, a `root` policy refused. An assigned-policies record that
+  cannot be read is a 500, as it refuses the login. Bound to `login_namespace`,
+  else the principal's first assigned namespace, else root; the assignment, the
+  entity alias and the directory record are keyed by the method's own name
+  (`oidc/`, `saml/`), wherever the mount is enabled.
+- **No group expansion.** Unlike userpass, FIDO2 and AppRole, the OIDC and SAML
+  callbacks do not call `expand_group_policies`; a policy reachable only through
+  an identity group is not part of the token, and the report says so as a warning.
+- **Not modelled.** The IdP's claims (`bound_claims`, `bound_audiences`) decide
+  whether a login succeeds, not what its token holds. FerroGate machine identity
+  is not modelled for an SSO login (`machine_id` is ignored).
+- **Authorization.** The caller needs `read` on `sys/sso/users/<method>/<name>`
+  (the directory record, which holds the assigned policies) and on
+  `auth/<mount>role/<role>`.
+
 ### Security
 
 - Sudo-gated (`root_paths: "permission-report"`) for both GET and POST.
@@ -154,6 +188,7 @@ response shapes.
 | 1 | `sys/permission-report` (GET options, POST report), FerroGate `v2/machines/{id}/login-preview`, shared login composition | Complete |
 | 2 | GUI page, Tauri commands `permission_report_options` / `permission_report` | Complete |
 | 3 | AppRole subject (T580): `subject_type: "approle"`, `approle_mounts`, optional `machine_id`, GUI subject selector | Complete |
+| 4 | SSO subject (T584): `subject_type: "sso"`, `sso_mounts`, directory picker in the GUI | Complete |
 
 - Rust tests: `bv-kernel` `modules::system::permission_report::tests` (user,
   group policies, deny precedence, user+machine intersection, pending and
@@ -162,16 +197,18 @@ response shapes.
   combined session widened only by both assignments (T575), unknown
   user, sudo and read gates; AppRole role and app-group policies, deny
   precedence, machine-gate warning, explicit errors, the role `read` gate, the
-  machine and effective sessions with bound, unbound and pending machines (T580))
+  machine and effective sessions with bound, unbound and pending machines (T580);
+  SSO role plus assigned policies, no group expansion, a principal without a
+  directory record, explicit errors and the directory and role `read` gates (T584))
   and `policy::acl::rules_under_mount_tests`;
   `bv-auth-userpass` `login_token_policies_tests`.
 - GUI test: `gui/src/routes/PermissionValidatorPage.test.tsx`.
 
 ### What Is Not Yet Implemented
 
-- Only userpass users (password or FIDO2 logins) and AppRole roles. OIDC, SAML
-  and certificate principals derive policies differently and are refused with a
-  400.
+- Only userpass users (password or FIDO2 logins), AppRole roles and OIDC/SAML
+  principals. Certificate principals derive policies differently and are refused
+  with a 400.
 - Group- and scope-qualified rules are listed with their qualifier and marked
   `conditional`; their outcome depends on the target object (asset-group
   membership, owner, shares) and is not resolved per object.

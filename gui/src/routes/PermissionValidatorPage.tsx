@@ -19,6 +19,7 @@ import type {
   PermissionProfileName,
   PermissionReport,
   PermissionReportOptions,
+  SsoUserInfo,
 } from "../lib/types";
 
 /** Select value for "let the server pick where the login lands". */
@@ -31,9 +32,10 @@ const PROFILE_LABELS: Record<PermissionProfileName, string> = {
   machine: "Machine only",
   effective: "Effective (with machine)",
   approle: "AppRole session",
+  sso: "SSO session",
 };
 
-type SubjectType = "userpass" | "approle";
+type SubjectType = "userpass" | "approle" | "sso";
 
 const VIA_LABELS: Record<string, string> = {
   binding: "session namespace",
@@ -283,6 +285,10 @@ export function PermissionValidatorPage() {
   const [approleMount, setApproleMount] = useState("");
   const [roles, setRoles] = useState<string[]>([]);
   const [roleName, setRoleName] = useState("");
+  const [ssoMount, setSsoMount] = useState("");
+  const [ssoUsers, setSsoUsers] = useState<SsoUserInfo[]>([]);
+  const [ssoUsername, setSsoUsername] = useState("");
+  const [ssoRole, setSsoRole] = useState("");
   const [userMount, setUserMount] = useState("");
   const [users, setUsers] = useState<string[]>([]);
   const [username, setUsername] = useState("");
@@ -306,6 +312,7 @@ export function PermissionValidatorPage() {
         setOptions(o);
         setUserMount(o.user_mounts[0] ?? "");
         setApproleMount(o.approle_mounts?.[0] ?? "");
+        setSsoMount(o.sso_mounts?.[0]?.path ?? "");
         if (o.machine_auth_available) {
           api
             .ferrogateListMachines()
@@ -359,6 +366,21 @@ export function PermissionValidatorPage() {
     };
   }, [subjectType, approleMount]);
 
+  // The directory lists principals that have logged in; it is only a picker
+  // (a principal that never logged in can still be typed), so a failure leaves
+  // the free-text field.
+  useEffect(() => {
+    if (subjectType !== "sso") return;
+    let cancelled = false;
+    api
+      .listSsoUsers()
+      .then((u) => !cancelled && setSsoUsers(u ?? []))
+      .catch(() => !cancelled && setSsoUsers([]));
+    return () => {
+      cancelled = true;
+    };
+  }, [subjectType]);
+
   const validate = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -371,6 +393,18 @@ export function PermissionValidatorPage() {
           : (options?.machine_mounts[0] ?? null)
         : null;
       const loginNamespace = loginNs === AUTO_NS ? null : loginNs === ROOT_NS ? "" : loginNs;
+      if (subjectType === "sso") {
+        const r = await api.permissionReport({
+          subjectType,
+          ssoMount,
+          username: ssoUsername.trim(),
+          roleName: ssoRole.trim(),
+          loginNamespace,
+        });
+        setReport(r);
+        setView("sso");
+        return;
+      }
       if (subjectType === "approle") {
         const r = await api.permissionReport({
           subjectType,
@@ -400,7 +434,20 @@ export function PermissionValidatorPage() {
     } finally {
       setLoading(false);
     }
-  }, [subjectType, approleMount, roleName, machines, machineId, userMount, username, loginNs, options]);
+  }, [
+    subjectType,
+    approleMount,
+    roleName,
+    ssoMount,
+    ssoUsername,
+    ssoRole,
+    machines,
+    machineId,
+    userMount,
+    username,
+    loginNs,
+    options,
+  ]);
 
   const profileNames: PermissionProfileName[] = useMemo(
     () => (report?.profiles ?? []).map((p) => p.name),
@@ -429,9 +476,18 @@ export function PermissionValidatorPage() {
   }, [report, filter, onlyWithAccess, view, profileNames]);
 
   const approleMountOptions = (options?.approle_mounts ?? []).map((m) => ({ value: m, label: `auth/${m}` }));
+  const ssoMountOptions = (options?.sso_mounts ?? []).map((m) => ({
+    value: m.path,
+    label: `auth/${m.path} (${m.type.toUpperCase()})`,
+  }));
+  // A directory record keys on the login method's name (`oidc/`, `saml/`), not
+  // on where the mount is enabled.
+  const ssoMethod = options?.sso_mounts?.find((m) => m.path === ssoMount)?.type;
+  const ssoCandidates = ssoUsers.filter((u) => u.mount === `${ssoMethod}/`);
   const subjectOptions: { value: SubjectType; label: string }[] = [
     { value: "userpass", label: "User (userpass)" },
     ...(approleMountOptions.length > 0 ? [{ value: "approle" as SubjectType, label: "AppRole" }] : []),
+    ...(ssoMountOptions.length > 0 ? [{ value: "sso" as SubjectType, label: "SSO user (OIDC / SAML)" }] : []),
   ];
   const userMountOptions = (options?.user_mounts ?? []).map((m) => ({ value: m, label: `auth/${m}` }));
   const nsOptions = [
@@ -454,7 +510,7 @@ export function PermissionValidatorPage() {
         <div>
           <h1 className="text-2xl font-bold">Permission Validator</h1>
           <p className="text-sm text-[var(--color-text-muted)]">
-            What a user or an AppRole can do on every mount of every namespace — a user alone, on a FerroGate machine,
+            What a user, an SSO user or an AppRole can do on every mount of every namespace — a user alone, on a FerroGate machine,
             or the machine by itself. Read-only; computed by the server&apos;s own policy evaluator.
           </p>
         </div>
@@ -503,6 +559,45 @@ export function PermissionValidatorPage() {
                 )}
               </>
             )}
+            {subjectType === "sso" && (
+              <>
+                {ssoMountOptions.length > 1 && (
+                  <Select
+                    label="SSO auth mount"
+                    value={ssoMount}
+                    onChange={(e) => setSsoMount(e.target.value)}
+                    options={ssoMountOptions}
+                  />
+                )}
+                {ssoCandidates.length > 0 ? (
+                  <Select
+                    label="SSO user"
+                    value={ssoUsername}
+                    onChange={(e) => {
+                      const picked = ssoCandidates.find((u) => u.username === e.target.value);
+                      setSsoUsername(e.target.value);
+                      setSsoRole(picked?.role ?? "");
+                    }}
+                    options={[
+                      { value: "", label: "Select a user" },
+                      ...ssoCandidates.map((u) => ({ value: u.username, label: u.email || u.username })),
+                    ]}
+                  />
+                ) : (
+                  <Input label="SSO user" value={ssoUsername} onChange={(e) => setSsoUsername(e.target.value)} />
+                )}
+                <Input
+                  label="Login role"
+                  value={ssoRole}
+                  placeholder="Role of the user's last login"
+                  onChange={(e) => setSsoRole(e.target.value)}
+                />
+                <p className="col-span-2 text-xs text-[var(--color-text-muted)]">
+                  The session is the login role&apos;s policies plus any assigned to the user in Admin → Users. An SSO
+                  login does not expand identity groups, and the identity provider&apos;s claims are not evaluated.
+                </p>
+              </>
+            )}
             {subjectType === "approle" && (
               <>
                 {approleMountOptions.length > 1 && (
@@ -531,7 +626,7 @@ export function PermissionValidatorPage() {
               onChange={(e) => setLoginNs(e.target.value)}
               options={nsOptions}
             />
-            {options?.machine_auth_available && (
+            {options?.machine_auth_available && subjectType !== "sso" && (
               <Select
                 label="Machine (FerroGate)"
                 value={machineId}
@@ -539,7 +634,7 @@ export function PermissionValidatorPage() {
                 options={machineOptions}
               />
             )}
-            {options?.machine_auth_available && machineId && (
+            {options?.machine_auth_available && subjectType !== "sso" && machineId && (
               <p className="col-span-2 text-xs text-[var(--color-text-muted)]">
                 {subjectType === "approle"
                   ? "The machine alone lands where its namespace assignment sends a login (root without one). The effective session is the role's own policies on that machine; it is refused when the machine is not approved or not bound to the role."
@@ -550,7 +645,13 @@ export function PermissionValidatorPage() {
               <Button
                 type="submit"
                 loading={loading}
-                disabled={subjectType === "approle" ? !approleMount || !roleName.trim() : !userMount || !username.trim()}
+                disabled={
+                  subjectType === "sso"
+                    ? !ssoMount || !ssoUsername.trim()
+                    : subjectType === "approle"
+                      ? !approleMount || !roleName.trim()
+                      : !userMount || !username.trim()
+                }
               >
                 Validate
               </Button>
@@ -567,7 +668,7 @@ export function PermissionValidatorPage() {
         {!report && !error && (
           <EmptyState
             title="No report yet"
-            description="Pick a user (and optionally a machine) or an AppRole role, then press Validate."
+            description="Pick a user (and optionally a machine), an SSO user or an AppRole role, then press Validate."
           />
         )}
 

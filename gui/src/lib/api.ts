@@ -732,10 +732,12 @@ export const permissionReportOptions = () =>
 /** `loginNamespace` `null` lets the server pick where the login would land. */
 export const permissionReport = (req: {
   /** Defaults to `userpass`. */
-  subjectType?: "userpass" | "approle";
+  subjectType?: "userpass" | "approle" | "sso";
   userMount?: string;
   username?: string;
   approleMount?: string;
+  /** OIDC/SAML auth mount, for the `sso` subject (`username` is the principal). */
+  ssoMount?: string;
   roleName?: string;
   loginNamespace: string | null;
   machineMount?: string | null;
@@ -746,6 +748,7 @@ export const permissionReport = (req: {
     userMount: req.userMount ?? null,
     username: req.username ?? null,
     approleMount: req.approleMount ?? null,
+    ssoMount: req.ssoMount ?? null,
     roleName: req.roleName ?? null,
     loginNamespace: req.loginNamespace,
     machineMount: req.machineMount ?? null,

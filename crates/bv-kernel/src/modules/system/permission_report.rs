@@ -33,6 +33,8 @@ use crate::{
 const USERPASS_TYPE: &str = "userpass";
 const FERROGATE_TYPE: &str = "ferrogate";
 const APPROLE_TYPE: &str = "approle";
+const OIDC_TYPE: &str = "oidc";
+const SAML_TYPE: &str = "saml";
 /// The mount every userpass login stamps (`mount_path`) and keys namespace
 /// assignments and entity aliases by, whatever path the mount is enabled at.
 const USERPASS_LOGIN_MOUNT: &str = "userpass/";
@@ -112,6 +114,21 @@ fn valid_role_name(name: &str) -> bool {
         && name.ends_with(ok)
 }
 
+/// An SSO role name is stored under `role/<name>`; the OIDC and SAML route
+/// pattern is `[\w-]+`, so anything else cannot name a role.
+fn valid_sso_role_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// An SSO principal is the IdP's own string (an e-mail address, an `sub`), kept
+/// exactly: not lowercased, since the login keyed its entity and assignment on
+/// the exact name. Besides the directory's own rules it may not hold `/`, which
+/// would let the name address a different `sys/sso/users/<mount>/<name>` path
+/// than the one the caller's `read` gate is checked on.
+fn valid_sso_username(name: &str) -> bool {
+    crate::modules::credential::login_audit_store::sso_users::validate_username(name).is_some() && !name.contains('/')
+}
+
 fn valid_machine_id(id: &str) -> bool {
     id.len() == 64 && id.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
 }
@@ -158,7 +175,11 @@ impl SystemBackend {
         let mut user_mounts = Vec::new();
         let mut machine_mounts = Vec::new();
         let mut approle_mounts = Vec::new();
+        let mut sso_mounts = Vec::new();
         for (path, logical_type) in self.auth_mount_types()? {
+            if matches!(logical_type.as_str(), OIDC_TYPE | SAML_TYPE) {
+                sso_mounts.push(json!({ "path": path, "type": logical_type }));
+            }
             match logical_type.as_str() {
                 USERPASS_TYPE => user_mounts.push(Value::String(path)),
                 APPROLE_TYPE => approle_mounts.push(Value::String(path)),
@@ -169,6 +190,7 @@ impl SystemBackend {
         let data = json!({
             "user_mounts": user_mounts,
             "approle_mounts": approle_mounts,
+            "sso_mounts": sso_mounts,
             "machine_auth_available": !machine_mounts.is_empty(),
             "machine_mounts": machine_mounts,
         });
@@ -209,10 +231,15 @@ impl SystemBackend {
                     .approle_report(req, &policy_store, &caller_acl, &scope_ns, &auth_types, machine_auth_available)
                     .await;
             }
+            "sso" => {
+                return self
+                    .sso_report(req, &policy_store, &caller_acl, &scope_ns, &auth_types, machine_auth_available)
+                    .await;
+            }
             other => {
                 return Err(bv_error_response_status!(
                     400,
-                    &format!("`subject_type` must be \"userpass\" or \"approle\", not {other:?}")
+                    &format!("`subject_type` must be \"userpass\", \"approle\" or \"sso\", not {other:?}")
                 ))
             }
         }
@@ -532,6 +559,171 @@ impl SystemBackend {
             ));
         }
         Ok((login_ns, record))
+    }
+
+    /// The `sso` subject (T584): what the token an OIDC or SAML login of
+    /// `username` would get may do. The policies are composed as the two
+    /// callbacks do: the login role's `policies` plus those an administrator
+    /// assigned to the principal in the SSO user directory (T571), `default`
+    /// added by the token store. Unlike userpass and AppRole, an SSO login does
+    /// not expand identity groups, so neither does this. The IdP's claims
+    /// (`bound_claims`, audience) decide whether a login succeeds, not what its
+    /// token holds, so they are not modelled.
+    async fn sso_report(
+        &self,
+        req: &Request,
+        policy_store: &PolicyStore,
+        caller_acl: &ACL,
+        scope_ns: &str,
+        auth_types: &[(String, String)],
+        machine_auth_available: bool,
+    ) -> Result<Option<Response>, RvError> {
+        use crate::modules::credential::login_audit_store::sso_users::SsoUserStore;
+
+        let mount = normalize_mount(&text_field(req, "sso_mount").unwrap_or_default());
+        let auth_method = match auth_types.iter().find(|(p, _)| *p == mount) {
+            Some((_, t)) if t == OIDC_TYPE || t == SAML_TYPE => t.clone(),
+            Some((_, t)) => {
+                return Err(bv_error_response_status!(
+                    400,
+                    &format!("auth/{mount} is a {t:?} mount; `subject_type` \"sso\" needs an oidc or saml mount")
+                ))
+            }
+            None => return Err(bv_error_response_status!(400, &format!("no auth method is enabled at auth/{mount}"))),
+        };
+        // Both callbacks stamp, and key the namespace assignment, the entity
+        // alias and the directory record on the method's own name, wherever the
+        // mount is enabled.
+        let login_mount = format!("{auth_method}/");
+
+        let username = text_field(req, "username").unwrap_or_default();
+        if !valid_sso_username(&username) {
+            return Err(bv_error_response_status!(
+                400,
+                "`username` is required and must be the principal's exact SSO name (no padding, control characters or '/')"
+            ));
+        }
+        let record_path = format!("sys/sso/users/{login_mount}{username}");
+        if !caller_acl.explain_capability(&record_path, Capability::Read).allowed {
+            return Err(bv_error_response_status!(
+                403,
+                &format!("permission denied: the caller has no `read` capability on {record_path}")
+            ));
+        }
+        let directory = SsoUserStore::from_core(self.core.as_ref())?;
+        let directory_record = directory.get(&login_mount, &username).await?;
+        let assigned = directory.assigned_policies(&login_mount, &username).await.map_err(|e| {
+            bv_error_response_status!(500, &format!("the SSO user's assigned policies are unreadable: {e}"))
+        })?;
+
+        // The role a login goes through is the caller's choice; the directory
+        // remembers the one of the most recent login.
+        let role_name = text_field(req, "role_name")
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .or_else(|| directory_record.as_ref().map(|r| r.role.clone()).filter(|r| !r.is_empty()))
+            .ok_or_else(|| {
+                bv_error_response_status!(
+                    400,
+                    "`role_name` is required: this principal has not logged in, so no role is on record"
+                )
+            })?;
+        if !valid_sso_role_name(&role_name) {
+            return Err(bv_error_response_status!(400, "`role_name` must be a valid OIDC/SAML role name"));
+        }
+        let role_path = format!("auth/{mount}role/{role_name}");
+        if !caller_acl.explain_capability(&role_path, Capability::Read).allowed {
+            return Err(bv_error_response_status!(
+                403,
+                &format!("permission denied: the caller has no `read` capability on {role_path}")
+            ));
+        }
+        let view = self
+            .core
+            .router()
+            .matching_view(&format!("auth/{mount}"))?
+            .ok_or_else(|| bv_error_response_status!(500, &format!("auth/{mount} has no storage view")))?;
+        let role: Value = match view.get(&format!("role/{role_name}")).await? {
+            Some(raw) => serde_json::from_slice(&raw.value)?,
+            None => return Err(bv_error_response_status!(404, &format!("unknown role {role_name:?} on auth/{mount}"))),
+        };
+
+        let (login_ns, login_ns_record) =
+            self.report_login_namespace(req, &login_mount, &username, &format!("principal {username:?}")).await?;
+
+        let role_policies = strings(role.get("policies"));
+        let direct =
+            crate::modules::credential::login_audit_store::sso_users::merge_sso_policies(&role_policies, &assigned);
+        let (token_policies, root_refusal) = issued_policies(direct.clone(), false);
+
+        let mut warnings: Vec<String> = Vec::new();
+        let entity_id = match self.get_module::<IdentityModule>("identity").ok().and_then(|m| m.entity_store()) {
+            Some(store) => store.get_by_alias_ns(&login_mount, &username, &login_ns).await?.map(|e| e.id),
+            None => None,
+        };
+        if entity_id.is_none() {
+            warnings.push(format!(
+                "principal {username:?} has no identity entity in namespace {} yet (a login creates one); \
+                 owner-scoped rules and entity templates are evaluated without it",
+                ns_label(&login_ns)
+            ));
+        }
+        if directory_record.is_none() {
+            warnings.push(format!(
+                "principal {username:?} has not logged in through {login_mount}, so the SSO user directory holds no \
+                 record: no administrator-assigned policies apply and the report shows the role's alone"
+            ));
+        }
+        warnings.push(
+            "an SSO login does not expand identity groups, so a policy reached only through a group is not part of \
+             this session; the IdP's claims (bound_claims, audience) decide whether the login succeeds and are not \
+             modelled"
+                .into(),
+        );
+        if machine_auth_available {
+            warnings.push("FerroGate machine identity is not modelled for an SSO login".into());
+        }
+
+        let child_visible = token_binding::login_child_visible(&self.core, &login_ns).await;
+        let mut auth = Auth {
+            display_name: username.clone(),
+            policies: token_policies.clone(),
+            token_policies: token_policies.clone(),
+            ..Default::default()
+        };
+        auth.metadata.insert("role".into(), role_name.clone());
+        auth.metadata.insert("username".into(), username.clone());
+        auth.metadata.insert("auth_method".into(), auth_method.clone());
+        auth.metadata.insert("mount_path".into(), login_mount.clone());
+        if let Some(id) = entity_id.as_ref() {
+            auth.metadata.insert("entity_id".into(), id.clone());
+        }
+        token_binding::stamp_binding(&mut auth.metadata, &login_ns, &login_ns_record.uuid, child_visible);
+
+        let profiles =
+            vec![Profile { name: "sso", auth, binding_ns: login_ns.clone(), child_visible, refused: root_refusal }];
+        self.finish_report(
+            policy_store,
+            scope_ns,
+            machine_auth_available,
+            profiles,
+            json!({
+                "sso": {
+                    "mount": mount,
+                    "auth_method": auth_method,
+                    "username": username,
+                    "role_name": role_name,
+                    "login_namespace": login_ns,
+                    "entity_id": entity_id,
+                    "has_directory_record": directory_record.is_some(),
+                    "role_policies": role_policies,
+                    "assigned_policies": assigned,
+                    "token_policies": token_policies,
+                }
+            }),
+            warnings,
+        )
+        .await
     }
 
     /// The `approle` subject: what the token an AppRole login of `role_name`
@@ -1574,5 +1766,131 @@ mod tests {
             .unwrap_or_default()
             .to_string();
         assert!(refused.contains("\"pending\""), "{refused}");
+    }
+
+    // ── SSO subject (T584) ────────────────────────────────────────────────
+
+    const SSO_USER: &str = "felipe.quintella@fgv.br";
+
+    /// OIDC mount with a `staff` role carrying `p-user`, and a directory
+    /// record for [`SSO_USER`] (what a callback writes) assigned `p-group`.
+    #[maybe_async::maybe_async]
+    async fn sso_vault(name: &str, assigned: &[&str]) -> (bastion_vault::BastionVault, Arc<Core>, String) {
+        use crate::modules::credential::login_audit_store::sso_users::{SsoLogin, SsoUserStore};
+        let (bvault, core, root) = vault(name).await;
+        ok(&core, &root, Operation::Write, "sys/auth/oidc", None, json!({ "type": "oidc" })).await;
+        ok(&core, &root, Operation::Write, "auth/oidc/role/staff", None, json!({ "policies": "p-user" })).await;
+        let store = SsoUserStore::from_core(core.as_ref()).unwrap();
+        let login = SsoLogin::new("oidc/", "oidc", SSO_USER, "staff", "sub-1", Some(SSO_USER)).unwrap();
+        store.record_login(&login).await.unwrap();
+        if !assigned.is_empty() {
+            let assigned: Vec<String> = assigned.iter().map(|p| p.to_string()).collect();
+            store.set_policies("oidc/", SSO_USER, &assigned).await.unwrap();
+        }
+        (bvault, core, root)
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn an_sso_report_adds_the_assigned_policies_to_the_roles() {
+        let (_bv, core, root) = sso_vault("permission_report_sso", &["p-group"]).await;
+
+        let opts = send(&core, &root, Operation::Read, "sys/permission-report", None, json!({})).await.unwrap();
+        let opts = opts.and_then(|r| r.data).map(Value::Object).unwrap();
+        assert_eq!(opts["sso_mounts"][0]["path"], "oidc/");
+        assert_eq!(opts["sso_mounts"][0]["type"], "oidc");
+
+        let body = json!({ "subject_type": "sso", "sso_mount": "oidc/", "username": SSO_USER });
+        let r = report(&core, &root, body).await.unwrap();
+        let sso = &r["subject"]["sso"];
+        assert_eq!(sso["auth_method"], "oidc");
+        assert_eq!(sso["role_name"], "staff", "the role of the last login is the default");
+        assert_eq!(names(&sso["role_policies"]), vec!["p-user"]);
+        assert_eq!(names(&sso["assigned_policies"]), vec!["p-group"]);
+        let token = names(&sso["token_policies"]);
+        assert!(["p-user", "p-group", "default"].iter().all(|p| token.contains(&p.to_string())), "{token:?}");
+        assert!(r["subject"]["user"].is_null(), "no userpass subject on an sso report");
+        let profile_names: Vec<&str> =
+            r["profiles"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        assert_eq!(profile_names, ["sso"]);
+
+        assert!(caps(mount(&r, "", "secret/"), "sso").contains(&"read".to_string()), "role policy");
+        assert!(caps(mount(&r, "", "grp/"), "sso").contains(&"read".to_string()), "assigned policy");
+        assert_eq!(namespace(&r, "")["profiles"]["sso"]["via"], "binding");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn an_sso_assignment_is_not_reported_for_a_principal_without_a_record_or_through_groups() {
+        let (_bv, core, root) = sso_vault("permission_report_sso_norecord", &[]).await;
+        // An identity group naming the principal does not reach an SSO token.
+        let grp = json!({ "members": SSO_USER, "policies": "p-group" });
+        ok(&core, &root, Operation::Write, "identity/group/user/devs", None, grp).await;
+
+        let body = json!({ "subject_type": "sso", "sso_mount": "oidc/", "username": SSO_USER });
+        let r = report(&core, &root, body).await.unwrap();
+        assert!(
+            !caps(mount(&r, "", "grp/"), "sso").contains(&"read".to_string()),
+            "groups are not expanded at an SSO login"
+        );
+        assert!(
+            names(&r["warnings"]).iter().any(|w| w.contains("does not expand identity groups")),
+            "{}",
+            r["warnings"]
+        );
+
+        // Never logged in: no role on record, so one must be named; the report
+        // then says no assignments could apply.
+        let nobody = json!({ "subject_type": "sso", "sso_mount": "oidc/", "username": "new.person@fgv.br" });
+        let e = report(&core, &root, nobody.clone()).await;
+        assert_eq!(status(&e).expect("an explicit status").0, 400);
+        let mut named = nobody;
+        named["role_name"] = json!("staff");
+        let r = report(&core, &root, named).await.unwrap();
+        assert_eq!(r["subject"]["sso"]["has_directory_record"], false);
+        assert!(caps(mount(&r, "", "secret/"), "sso").contains(&"read".to_string()));
+        assert!(names(&r["warnings"]).iter().any(|w| w.contains("holds no record")), "{}", r["warnings"]);
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn sso_subjects_fail_explicitly() {
+        let (_bv, core, root) = sso_vault("permission_report_sso_errors", &[]).await;
+        let sso = |extra: Value| {
+            let mut b = json!({ "subject_type": "sso", "sso_mount": "oidc/", "username": SSO_USER });
+            b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            b
+        };
+        let e = report(&core, &root, sso(json!({ "role_name": "ghost" }))).await;
+        assert_eq!(status(&e).expect("an explicit status").0, 404, "{e:?}");
+        for bad in ["a/b", " padded", ""] {
+            let e = report(&core, &root, sso(json!({ "username": bad }))).await;
+            assert_eq!(status(&e).expect("an explicit status").0, 400, "{bad:?}: {e:?}");
+        }
+        let e = report(&core, &root, sso(json!({ "sso_mount": "userpass/" }))).await;
+        assert_eq!(status(&e).expect("an explicit status").0, 400, "{e:?}");
+        let e = report(&core, &root, sso(json!({ "sso_mount": "nowhere/" }))).await;
+        assert_eq!(status(&e).expect("an explicit status").0, 400, "{e:?}");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn an_sso_report_needs_read_on_the_directory_record_and_the_role() {
+        let (_bv, core, root) = sso_vault("permission_report_sso_authz", &[]).await;
+        let acl = |extra: &str| {
+            format!("path \"sys/permission-report\" {{ capabilities = [\"read\", \"update\", \"sudo\"] }}\n{extra}")
+        };
+        policy(&core, &root, None, "rep-sso-none", &acl("")).await;
+        policy(&core, &root, None, "rep-sso-dir", &acl(r#"path "sys/sso/users/oidc/*" { capabilities = ["read"] }"#))
+            .await;
+        let body = json!({ "subject_type": "sso", "sso_mount": "oidc/", "username": SSO_USER });
+
+        let none = mint(&core, &root, "rep-sso-none").await;
+        let e = report(&core, &none, body.clone()).await;
+        let (code, msg) = status(&e).expect("an explicit status");
+        assert_eq!(code, 403);
+        assert!(msg.contains("sys/sso/users/oidc/"), "{msg}");
+
+        let dir = mint(&core, &root, "rep-sso-dir").await;
+        let e = report(&core, &dir, body).await;
+        let (code, msg) = status(&e).expect("an explicit status");
+        assert_eq!(code, 403);
+        assert!(msg.contains("auth/oidc/role/staff"), "{msg}");
     }
 }

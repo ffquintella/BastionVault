@@ -12,7 +12,7 @@ use crate::state::AppState;
 
 use super::make_request;
 
-/// `GET sys/permission-report`: `{ user_mounts, approle_mounts, machine_mounts,
+/// `GET sys/permission-report`: `{ user_mounts, approle_mounts, sso_mounts, machine_mounts,
 /// machine_auth_available }`, the inputs of the page's pickers.
 #[tauri::command]
 pub async fn permission_report_options(state: State<'_, AppState>) -> CmdResult<Value> {
@@ -22,7 +22,8 @@ pub async fn permission_report_options(state: State<'_, AppState>) -> CmdResult<
 
 /// `POST sys/permission-report`: the report for a userpass user and, when
 /// `machine_id` is given, a FerroGate machine; or, with `subject_type`
-/// `approle`, for an AppRole role (`approle_mount`, `role_name`).
+/// `approle`, for an AppRole role (`approle_mount`, `role_name`); with `sso`,
+/// for an OIDC/SAML principal (`sso_mount`, `username`, optional `role_name`).
 /// `login_namespace: None` lets the server pick where the login would land;
 /// `Some("")` is the root.
 #[tauri::command]
@@ -33,6 +34,7 @@ pub async fn permission_report(
     user_mount: Option<String>,
     username: Option<String>,
     approle_mount: Option<String>,
+    sso_mount: Option<String>,
     role_name: Option<String>,
     login_namespace: Option<String>,
     machine_mount: Option<String>,
@@ -48,6 +50,7 @@ pub async fn permission_report(
     put("user_mount", user_mount);
     put("username", username);
     put("approle_mount", approle_mount);
+    put("sso_mount", sso_mount);
     put("role_name", role_name);
     if machine_id.as_deref().is_some_and(|id| !id.trim().is_empty()) {
         put("machine_id", machine_id);

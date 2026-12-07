@@ -819,15 +819,16 @@ POST /v2/sys/permission-report
 `GET` returns the picker inputs:
 
 ~~~json
-{ "user_mounts": ["userpass/"], "approle_mounts": ["approle/"], "machine_mounts": ["ferrogate/"], "machine_auth_available": true }
+{ "user_mounts": ["userpass/"], "approle_mounts": ["approle/"], "sso_mounts": [{ "path": "oidc/", "type": "oidc" }], "machine_mounts": ["ferrogate/"], "machine_auth_available": true }
 ~~~
 
 `POST` body:
 
 | Field | Required | Meaning |
 |---|---|---|
-| `subject_type` | no | `userpass` (default) or `approle`; anything else is a 400 |
-| `role_name` | with `approle` | AppRole role; the caller needs `read` on `auth/<mount>role/<name>`. Reports the `approle` profile; with `machine_id`, also `machine` and `effective` (the role's policies on that machine; refused when the machine is not approved or not bound to the role) |
+| `subject_type` | no | `userpass` (default), `approle` or `sso`; anything else is a 400 |
+| `sso_mount` | with `sso` | OIDC or SAML auth mount whose roles the principal logs in through; any other auth type is a 400. `username` is the principal's exact SSO name (not lowercased; no `/`). Reports the `sso` profile: the role's `policies` plus those assigned in the SSO user directory, plus `default`; identity groups are not expanded, as at an SSO login. The caller needs `read` on `sys/sso/users/<oidc|saml>/<name>` and on `auth/<mount>role/<role>`. `machine_id` is ignored |
+| `role_name` | with `approle`; optional with `sso` | For `sso`, the OIDC/SAML role the principal logs in through (default: the role of its last login; a principal that never signed in must name one). For `approle`, the AppRole role; the caller needs `read` on `auth/<mount>role/<name>`. Reports the `approle` profile; with `machine_id`, also `machine` and `effective` (the role's policies on that machine; refused when the machine is not approved or not bound to the role) |
 | `approle_mount` | no | AppRole mount, default `approle/`; any other auth type is a 400 |
 | `username` | with `userpass` | userpass user |
 | `user_mount` | no | userpass mount, default `userpass/`; any other auth type is a 400 |
