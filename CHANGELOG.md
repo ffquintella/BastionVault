@@ -545,6 +545,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### GUI packaging: pin the Tauri npm packages to the published crate minors
+
+- **`make package` / `make gui-windows-msi` no longer abort with "Found version mismatched Tauri packages"** (T586, S30)
+  -- `gui/package.json` asked for `@tauri-apps/api` and `@tauri-apps/plugin-dialog` as `^2`, so npm resolved 2.13.0 and 2.9.0 while the workspace stays on `tauri` 2.12.7 and `tauri-plugin-dialog` 2.8.4; Tauri's bundler requires major/minor parity between each npm package and its Rust crate and refuses to build otherwise. Both npm packages are now `~`-pinned to the minor the crate side resolves to (`~2.12.5`, `~2.8.4`); `@tauri-apps/plugin-shell` was already in step and is unchanged. The Rust side cannot simply be raised one crate at a time — `tauri` 2.13.0 needs `tauri-utils ~2.11.0` while `tauri-plugin-dialog` 2.8.4 pins it to `~2.10.4` through `tauri-plugin` — so moving up means bumping the whole Tauri family together and rebuilding the GUI bundle to verify it. Until then, a bare `^2` on the npm side lets it run ahead again.
+
 #### Windows CLI packaging: find the WiX 3.x toolset without a separate install
 
 - **`make package` on Windows now reuses the WiX 3.14 toolset Tauri's bundler downloads for the GUI `.msi` instead of failing with "WiX 'candle' not found"** (T585, S30)

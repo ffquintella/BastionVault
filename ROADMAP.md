@@ -857,6 +857,8 @@ Next-up list recorded before the migration, in its order:
 ## [M9] Packaging and distribution
 > outcome: Done when the signed server image, native client installers and the downloads website with a signed manifest are published by release CI.
 
+- [x] T586 Keep the Tauri npm packages and Rust crates on the same minor so the GUI bundler runs (S30)
+  - source: operator report — `make package` aborted on "Found version mismatched Tauri packages"; npm's `^2` resolved ahead of the published `tauri` crate, so both npm packages are now `~`-pinned to the crate minor
 - [x] T585 Resolve the WiX 3.x toolset for the Windows CLI `.msi` without a separate install (S30)
   - source: operator report — `make package` on Windows failed with "WiX 'candle' not found"; `CANDLE`/`LIGHT` now fall back to the 3.14 toolset Tauri's bundler downloads for the GUI `.msi`
 - [x] T559 Choose the plugin signing key from the keys on disk when running `make plugins sign` (S30)
