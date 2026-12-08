@@ -545,6 +545,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### Windows CLI packaging: find the WiX 3.x toolset without a separate install
+
+- **`make package` on Windows now reuses the WiX 3.14 toolset Tauri's bundler downloads for the GUI `.msi` instead of failing with "WiX 'candle' not found"** (T585, S30)
+  -- `candle`/`light` are rarely on PATH: WiX 3.x has no winget or dotnet-tool package, and the WiX 4+ `wix` CLI that does cannot read the v3 schema `installers/cli/msi/bvault.wxs` keeps for the off-Windows `wixl` path. `CANDLE`/`LIGHT` now resolve in order — explicit override, PATH, `%LOCALAPPDATA%\tauri\WixTools314`, bare name — so a box that has built the GUI installer once needs no second WiX, and the preflight error names that route. Paths are quoted, so a `%LOCALAPPDATA%` containing spaces works. The `.wxs` and the `wixl` path are unchanged.
+
 #### Permission Validator: a share-only grant is no longer shown as access
 
 - **Report a capability held only through a share- or group-scoped rule (such as `default`'s `resources/*`) apart from the mount's verdict, as `conditional_capabilities`** (T582, S124)

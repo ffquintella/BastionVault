@@ -81,7 +81,10 @@ CI matrix (Phase 4) remain open, as do the GUI installers.
     `WixUI_Minimal` license dialog) from
     [installers/cli/msi/bvault.wxs](../installers/cli/msi/bvault.wxs), and
     `choco pack` builds the .nupkg from
-    [installers/cli/nupkg/](../installers/cli/nupkg/).
+    [installers/cli/nupkg/](../installers/cli/nupkg/). `candle`/`light`
+    are taken from PATH, or from `%LOCALAPPDATA%\tauri\WixTools314` — the
+    3.14 toolset Tauri's bundler downloads for the GUI `.msi` — so no
+    separate WiX install is needed; `CANDLE=`/`LIGHT=` override both.
   - **On macOS / Linux (Docker, wired 2026-07-10)** — `cross` compiles
     `bvault.exe` for `x86_64-pc-windows-gnu` in a container, then
     [`wixl` (msitools)](https://gitlab.gnome.org/GNOME/msitools) links the

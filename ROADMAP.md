@@ -857,6 +857,8 @@ Next-up list recorded before the migration, in its order:
 ## [M9] Packaging and distribution
 > outcome: Done when the signed server image, native client installers and the downloads website with a signed manifest are published by release CI.
 
+- [x] T585 Resolve the WiX 3.x toolset for the Windows CLI `.msi` without a separate install (S30)
+  - source: operator report — `make package` on Windows failed with "WiX 'candle' not found"; `CANDLE`/`LIGHT` now fall back to the 3.14 toolset Tauri's bundler downloads for the GUI `.msi`
 - [x] T559 Choose the plugin signing key from the keys on disk when running `make plugins sign` (S30)
   - source: operator request — the prod key was signed with the staging default by mistake; the prompt lists `*.seed` in `plugins-ext/dist`, `~/keys` and `keys/`, and an explicit `PLUGINS_SIGNING_KEY` skips it
 - [x] T558 Sign the executables inside every installer with a locally stored certificate, classical or ML-DSA (S30, S68)

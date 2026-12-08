@@ -125,13 +125,29 @@ linux-cli-packages: linux-cli-deb linux-cli-rpm ## Build both .deb and .rpm for 
 # dialog is gated behind `WithUI=1`, set only on the candle path.
 #
 # Pre-reqs (one-time):
-#   Windows host : WiX 3.x toolset on PATH (candle/light) + Chocolatey.
+#   Windows host : WiX 3.x (candle/light) + Chocolatey. The WiX toolset is
+#                  found on PATH, or reused from the copy Tauri's bundler
+#                  downloads for the GUI .msi — see the CANDLE/LIGHT block.
 #   Docker path  : `cargo install cross`, a running Docker/Podman, and
 #                  `wixl` (msitools: `brew install msitools` or
 #                  `apt-get install msitools`). Python 3 for the .nupkg.
 
-CANDLE ?= candle
-LIGHT  ?= light
+# WiX 3.x discovery on Windows. candle/light are rarely on PATH: the 3.x
+# toolset has no winget or dotnet-tool package, and the WiX 4+ `wix` CLI
+# that does cannot read this project's v3 schema — which the off-Windows
+# `wixl` path needs, so the schema stays v3. Tauri's MSI bundler, however,
+# downloads the 3.14 binaries for the GUI installer, so a box that has run
+# `make release-windows-msi` or `make gui-packages` already has a toolset.
+# Reuse it rather than requiring a second, hand-installed WiX.
+#
+# Resolution order per tool: an explicit CANDLE=/LIGHT= override, then
+# PATH, then Tauri's cache, then the bare name so the recipe's preflight
+# prints the install hint.
+_wix3_tauri_dir := $(subst \,/,$(LOCALAPPDATA))/tauri/WixTools314
+_wix3_tool = $(or $(shell command -v $(1) 2>/dev/null),$(shell test -x "$(_wix3_tauri_dir)/$(1).exe" && echo "$(_wix3_tauri_dir)/$(1).exe"),$(1))
+
+CANDLE ?= $(call _wix3_tool,candle)
+LIGHT  ?= $(call _wix3_tool,light)
 CHOCO  ?= choco
 WIXL   ?= wixl
 
@@ -162,22 +178,24 @@ endef
 
 windows-cli-msi: ## Build the bvault CLI .msi (native WiX on Windows; Docker cross + wixl elsewhere)
 ifeq ($(CLI_WIN_NATIVE),1)
-	@command -v $(CANDLE) >/dev/null 2>&1 || { \
+	@command -v "$(CANDLE)" >/dev/null 2>&1 || { \
 		echo "ERROR: WiX 'candle' not found. Install the WiX 3.x toolset and put its bin/ on PATH,"; \
-		echo "       or pass CANDLE=/LIGHT= with full paths."; \
+		echo "       or pass CANDLE=/LIGHT= with full paths. Building the GUI installer once"; \
+		echo "       ('make release-windows-msi') also fetches the 3.14 toolset, which this"; \
+		echo "       target then picks up from %LOCALAPPDATA%\\tauri\\WixTools314 by itself."; \
 		exit 1; \
 	}
 	cargo build -p bvault-cli --release --bin bvault
 	@$(call sign_stage,$(CLI_WIN_EXE),target/signed/windows-cli)
 	@mkdir -p target/msi
-	$(CANDLE) -nologo -arch x64 \
+	"$(CANDLE)" -nologo -arch x64 \
 		-dVersion=$(VERSION) \
 		-dWithUI=1 \
 		-dBvaultExe=target/signed/windows-cli/bvault.exe \
 		-dLicenseRtf=installers/cli/msi/License.rtf \
 		-out target/msi/bvault.wixobj \
 		installers/cli/msi/bvault.wxs
-	$(LIGHT) -nologo -ext WixUIExtension \
+	"$(LIGHT)" -nologo -ext WixUIExtension \
 		-out target/msi/bvault-$(VERSION)-windows-x64.msi \
 		target/msi/bvault.wixobj
 else
