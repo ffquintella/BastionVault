@@ -132,26 +132,25 @@ pub const CAP_SQL_ALL: u32 = CAP_SQL_SELECT
 /// the path without owning them (T588, features/per-user-scoping.md §5).
 /// Probe-only: no [`Op`] requires it, and nothing implies it.
 pub const CAP_SHARE: u32 = 1 << 21;
-/// `unsharable` — a caller holding it may not create or change a share on
-/// the targets under the path, their owner included (T588). Wins over
-/// [`CAP_SHARE`] ([`share_granted`]). Probe-only, like `share`.
-pub const CAP_UNSHARABLE: u32 = 1 << 22;
+/// Bit 22 is **reserved and never reused**. It was `unsharable` (T588,
+/// shipped in 0.53.0) until T591 moved "may this item be shared" out of user
+/// policies into sharing rules and item locks (features/sharing-rules.md).
+/// No capability carries it; a stored policy naming `unsharable` is parsed
+/// with the word dropped, so no bitmap ever holds this bit again.
+pub const CAP_RESERVED_22: u32 = 1 << 22;
 
-/// The two sharing capabilities, `share` and `unsharable` (bits 21–22).
-pub const CAP_SHARE_ALL: u32 = CAP_SHARE | CAP_UNSHARABLE;
-
-/// The capabilities no [`Op`] requires: `connect`, the SQL family and the
-/// sharing pair. They are only ever asked about in a capability probe, never
+/// The capabilities no [`Op`] requires: `connect`, the SQL family and
+/// `share`. They are only ever asked about in a capability probe, never
 /// granted as an operation. Theorem T9 (`docs/verification.md`) proves the
 /// decision core treats them as inert everywhere except in their own bit.
-pub const CAP_PROBE_ONLY: u32 = CAP_CONNECT | CAP_SQL_ALL | CAP_SHARE_ALL;
+pub const CAP_PROBE_ONLY: u32 = CAP_CONNECT | CAP_SQL_ALL | CAP_SHARE;
 
-/// Does a probed bitmap grant `share`? Only with `share` and neither
-/// `unsharable` nor `deny`: `unsharable` wins over `share` as `deny` wins
-/// over every grant, for sharing only. A probe's deny is already exactly
-/// [`CAP_DENY`]; testing it here keeps a bitmap read off one rule right too.
+/// Does a probed bitmap grant `share`? Only with `share` and without `deny`.
+/// A probe's deny is already exactly [`CAP_DENY`]; testing it here keeps a
+/// bitmap read off one rule right too. Whether the *target* may be shared at
+/// all is not a capability: sharing rules and item locks decide it (T591).
 pub const fn share_granted(caps: u32) -> bool {
-    caps & CAP_SHARE != 0 && caps & (CAP_UNSHARABLE | CAP_DENY) == 0
+    caps & CAP_SHARE != 0 && caps & CAP_DENY == 0
 }
 
 /// Verification bound, not a production limit: the proofs consider every

@@ -4,6 +4,8 @@ import {
   serializePolicyModel,
   lintPolicyModel,
   previewCapability,
+  generateHelperCases,
+  helperConcretePath,
   envRestrictionOf,
   withEnvRestriction,
   CAPABILITIES,
@@ -282,9 +284,10 @@ describe("policyHcl — capability set", () => {
 describe("policyHcl — sharing capabilities (T588)", () => {
   const lint = (hcl: string) => lintPolicyModel(parsePolicyHcl(hcl).model);
 
-  it("accepts share and unsharable, last in the server's canonical order", () => {
-    expect([...SHARE_CAPABILITIES]).toEqual(["share", "unsharable"]);
-    expect(ALL_CAPABILITIES.slice(-2)).toEqual(["share", "unsharable"]);
+  it("accepts share alone; unsharable left the vocabulary (T591)", () => {
+    expect([...SHARE_CAPABILITIES]).toEqual(["share"]);
+    expect(ALL_CAPABILITIES.slice(-1)).toEqual(["share"]);
+    expect(ALL_CAPABILITIES).not.toContain("unsharable");
     const findings = lint(`path "secret/data/team/*" { capabilities = ["read", "share"] }`);
     expect(findings.some((f) => /unknown capability/.test(f.message))).toBe(false);
     expect(lint(`path "x" { capabilities = ["shared"] }`).some((f) => /unknown capability "shared"/.test(f.message))).toBe(
@@ -292,29 +295,38 @@ describe("policyHcl — sharing capabilities (T588)", () => {
     );
   });
 
-  it("round-trips through HCL", () => {
+  it("still parses and round-trips a draft naming unsharable, and lints it as an error", () => {
     const hcl = `path "secret/data/hr/*" {\n  capabilities = ["read", "unsharable"]\n}\n`;
     const { model } = parsePolicyHcl(hcl);
     expect(model.blocks[0].capabilities).toEqual(["read", "unsharable"]);
     expect(parsePolicyHcl(serializePolicyModel(model)).model).toEqual(model);
-  });
-
-  it("warns that unsharable overrides share on one rule, and an unsharable-only `*` grants nothing", () => {
-    expect(lint(`path "a/*" { capabilities = ["share", "unsharable"] }`).some((f) => /unsharable overrides share/.test(f.message))).toBe(true);
-    expect(lint(`path "a/*" { capabilities = ["share"] }`).some((f) => /unsharable overrides/.test(f.message))).toBe(false);
+    const findings = lintPolicyModel(model).filter((f) => /unsharable/.test(f.message));
+    expect(findings).toHaveLength(1);
+    expect(findings[0].severity).toBe("error");
+    expect(findings[0].message).toMatch(/no longer a policy capability \(T591\)/);
+    expect(findings[0].message).toMatch(/Sharing rules/);
+    // Reported as retired, not as an unknown capability; no overlap warning either.
+    expect(lintPolicyModel(model).some((f) => /unknown capability/.test(f.message))).toBe(false);
+    expect(lint(`path "a/*" { capabilities = ["share", "unsharable"] }`).some((f) => /overrides share/.test(f.message))).toBe(
+      false,
+    );
+    // An unsharable-only `*` grants nothing, so no every-path warning.
     expect(lint(`path "*" { capabilities = ["unsharable"] }`).some((f) => /every path/.test(f.message))).toBe(false);
   });
 
-  it("previews unsharable winning over share wherever it matches, without hiding a broader grant", () => {
+  it("previews unsharable as never granted and never hiding a broader grant", () => {
     const { model } = parsePolicyHcl(`
       path "secret/*" { capabilities = ["read", "share"] }
       path "secret/data/hr/*" { capabilities = ["unsharable"] }
     `);
     expect(previewCapability(model, "secret/data/team/x", "share").allowed).toBe(true);
-    expect(previewCapability(model, "secret/data/hr/x", "share").allowed).toBe(false);
-    expect(previewCapability(model, "secret/data/hr/x", "unsharable").allowed).toBe(true);
+    // The retired capability no longer narrows `share`.
+    expect(previewCapability(model, "secret/data/hr/x", "share").allowed).toBe(true);
+    expect(previewCapability(model, "secret/data/hr/x", "unsharable").allowed).toBe(false);
     expect(previewCapability(model, "secret/data/team/x", "unsharable").allowed).toBe(false);
-    // The lock is not the winning rule: `read` still holds under it.
+    // Not even root grants it.
+    const root = parsePolicyHcl(`path "x/*" { capabilities = ["root"] }`).model;
+    expect(previewCapability(root, "x/y", "unsharable").allowed).toBe(false);
     const read = previewCapability(model, "secret/data/hr/x", "read");
     expect(read.allowed).toBe(true);
     expect(read.matchedPath).toBe("secret/*");
@@ -362,5 +374,127 @@ describe("policyHcl — environment restriction", () => {
     expect(restricted.requiredParameters?.sort()).toEqual(["env", "region"]);
     const cleared = { ...restricted, ...withEnvRestriction(restricted, []) };
     expect(cleared.requiredParameters).toEqual(["region"]);
+  });
+});
+
+describe("generateHelperCases", () => {
+  const blocks = (hcl: string) => {
+    const p = parsePolicyHcl(hcl);
+    expect(p.ok).toBe(true);
+    return p.model.blocks;
+  };
+  const find = (r: ReturnType<typeof generateHelperCases>, path: string, cap: string) =>
+    r.cases.find((c) => c.path === path && c.capability === cap);
+
+  it("expects allow for every listed capability and deny for each probe capability not listed", () => {
+    const r = generateHelperCases(blocks(`path "app/config" {\n capabilities = ["read", "list"]\n}\n`));
+    expect(find(r, "app/config", "read")?.expect).toBe("allow");
+    expect(find(r, "app/config", "list")?.expect).toBe("allow");
+    for (const c of ["create", "update", "delete", "patch", "sudo"]) {
+      expect(find(r, "app/config", c)?.expect).toBe("deny");
+    }
+    expect(r.cases.every((c) => c.note === "helper")).toBe(true);
+    expect(r.allow + r.deny).toBe(r.cases.length);
+  });
+
+  it("expects deny for everything on a rule that carries deny", () => {
+    const r = generateHelperCases(blocks(`path "app/secret" {\n capabilities = ["read", "deny"]\n}\n`));
+    const onPath = r.cases.filter((c) => c.path === "app/secret");
+    expect(onPath.length).toBeGreaterThan(0);
+    expect(onPath.every((c) => c.expect === "deny")).toBe(true);
+    expect(find(r, "app/secret", "read")?.expect).toBe("deny");
+    expect(find(r, "app/secret", "deny")).toBeUndefined();
+  });
+
+  it("skips a candidate that a broader overlapping rule makes allowed", () => {
+    // `app/*` reaches app/helper-sample, but the exact rule on that very path
+    // wins there and decides alone.
+    const b = blocks(
+      `path "app/*" {\n capabilities = ["read"]\n}\npath "app/helper-sample" {\n capabilities = ["delete"]\n}\n`,
+    );
+    const r = generateHelperCases(b);
+    // The exact rule wins on app/helper-sample, so `app/*` read is no longer
+    // allowed there: that allow candidate is skipped and read is proposed as deny.
+    expect(find(r, "app/helper-sample", "read")?.expect).toBe("deny");
+    // The deny probe for delete via `app/*` would be wrong (the exact rule grants it).
+    expect(find(r, "app/helper-sample", "delete")?.expect).toBe("allow");
+    expect(r.skipped).toBeGreaterThan(0);
+    // Whatever was emitted agrees with the preview.
+    for (const c of r.cases) {
+      expect(previewCapability({ blocks: b }, c.path, c.capability).allowed).toBe(c.expect === "allow");
+    }
+  });
+
+  it("replaces trailing * and + segments with the sample segment", () => {
+    expect(helperConcretePath("secret/data/*")).toBe("secret/data/helper-sample");
+    expect(helperConcretePath("/rustion/+/keys")).toBe("rustion/helper-sample/keys");
+    expect(helperConcretePath("*")).toBe("helper-sample");
+    expect(helperConcretePath("auth/token/lookup-self")).toBe("auth/token/lookup-self");
+    const r = generateHelperCases(
+      blocks(`path "t/+/x/*" {\n capabilities = ["read"]\n}\npath "lit/path" {\n capabilities = ["read"]\n}\n`),
+    );
+    expect(find(r, "t/helper-sample/x/helper-sample", "read")?.expect).toBe("allow");
+    expect(find(r, "lit/path", "read")?.expect).toBe("allow");
+  });
+
+  it("denies read/update/delete on paths no rule matches, verified against the preview", () => {
+    const b = blocks(`path "app/data/*" {\n capabilities = ["read"]\n}\n`);
+    const r = generateHelperCases(b);
+    for (const p of ["sys/policies/acl/__helper__", "__helper_unlisted__/x", "app/__helper_unlisted__/x"]) {
+      for (const c of ["read", "update", "delete"]) expect(find(r, p, c)?.expect).toBe("deny");
+    }
+    // `app/data/__helper_unlisted__/x` sits under the rule, so it is not an unlisted path.
+    expect(find(r, "app/data/__helper_unlisted__/x", "read")).toBeUndefined();
+    // A catch-all rule leaves nothing unlisted.
+    const all = generateHelperCases(blocks(`path "*" {\n capabilities = ["read"]\n}\n`));
+    expect(find(all, "sys/policies/acl/__helper__", "read")).toBeUndefined();
+  });
+
+  it("does not repeat existing cases, whatever their expectation", () => {
+    const b = blocks(`path "app/config" {\n capabilities = ["read"]\n}\n`);
+    const first = generateHelperCases(b);
+    const again = generateHelperCases(b, first.cases);
+    expect(again.cases).toHaveLength(0);
+    expect(again.duplicates).toBe(first.cases.length);
+    const partial = generateHelperCases(b, [{ path: "/app/config", capability: "read" }]);
+    expect(find(partial, "app/config", "read")).toBeUndefined();
+    expect(partial.duplicates).toBe(1);
+    expect(partial.cases).toHaveLength(first.cases.length - 1);
+  });
+
+  it("caps the number of generated cases and reports the truncation", () => {
+    const b = blocks(`path "app/config" {\n capabilities = ["read", "list"]\n}\n`);
+    const r = generateHelperCases(b, [], 3);
+    expect(r.cases).toHaveLength(3);
+    expect(r.truncated).toBe(true);
+    expect(generateHelperCases(b).truncated).toBe(false);
+    const many = Array.from({ length: 60 }, (_, i) => `path "p${i}/x" {\n capabilities = ["read"]\n}\n`).join("");
+    const big = generateHelperCases(blocks(many));
+    expect(big.cases).toHaveLength(200);
+    expect(big.truncated).toBe(true);
+  });
+
+  it("proposes share as allow and never proposes unsharable", () => {
+    const r = generateHelperCases(blocks(`path "secret/data/*" {\n capabilities = ["share"]\n}\n`));
+    expect(find(r, "secret/data/helper-sample", "share")?.expect).toBe("allow");
+    expect(r.cases.some((c) => c.capability === "unsharable")).toBe(false);
+    const listed = generateHelperCases(blocks(`path "a/*" {\n capabilities = ["read", "unsharable"]\n}\n`));
+    expect(listed.cases.some((c) => c.capability === "unsharable")).toBe(false);
+    expect(find(listed, "a/helper-sample", "read")?.expect).toBe("allow");
+    expect(find(r, "secret/data/helper-sample", "read")?.expect).toBe("deny");
+  });
+
+  it("leaves out group/scope-gated rules and passes the env restriction through", () => {
+    const gated = generateHelperCases(
+      blocks(`path "g/*" {\n capabilities = ["read"]\n scopes = ["owner"]\n}\n`),
+    );
+    expect(find(gated, "g/helper-sample", "read")).toBeUndefined();
+    expect(gated.skipped).toBeGreaterThan(0);
+    const env = generateHelperCases(
+      blocks(
+        `path "e/x" {\n capabilities = ["read"]\n required_parameters = ["env"]\n allowed_parameters = {\n "env" = ["prod"]\n "*" = []\n }\n}\n`,
+      ),
+    );
+    expect(find(env, "e/x", "read")?.env).toBe("prod");
   });
 });

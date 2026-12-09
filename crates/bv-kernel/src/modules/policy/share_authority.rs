@@ -1,10 +1,10 @@
-//! Who may create and manage the shares of a target (T588,
-//! features/per-user-scoping.md §5, "Delegated and refused sharing").
+//! Who may create and manage the shares of a target (T588, T591;
+//! features/per-user-scoping.md §5, features/sharing-rules.md).
 //!
-//! `share` lets a caller manage the shares of targets it does not own, under
-//! the paths its policies grant it on. `unsharable` refuses every new or
-//! changed share on the targets under its paths, the owner's included. Both
-//! are probe-only capabilities read off the caller's own ACL, as `deny` is.
+//! A grant is refused first by the target's lock or a `deny` sharing rule
+//! (binding everyone, root included), then judged by the caller's ACL:
+//! root, `admin` and the owner pass; `share` lets a caller manage the shares
+//! of targets it does not own, bounded to what it holds there.
 
 use std::str::FromStr;
 
@@ -13,10 +13,11 @@ use super::{
     kv_target,
     policy::Capability,
     policy_store::{resolve_asset_groups, resolve_asset_owner, resolve_target_shared_caps},
+    sharing_rules::{self, SharingRuleStore, SharingVerdict},
     PolicyStore,
 };
 use crate::{
-    bv_error_response_status,
+    bv_error_response_status, bv_error_string,
     errors::RvError,
     kernel_api::policy::SqlCapability,
     logical::{Operation, Request},
@@ -37,11 +38,10 @@ pub enum ShareAction {
 /// [`PolicyStore::share_authority`], decided by [`decide_share`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShareAuthority {
-    /// The caller's ACL is the root ACL. It carries no rule, so nothing binds it.
+    /// The caller's ACL is the root ACL. It carries no rule, so no ACL rule
+    /// binds it; sharing rules and locks still do.
     pub is_root: bool,
-    /// A rule carrying `unsharable` applies to one of the target's policy paths.
-    pub unsharable: bool,
-    /// `share` holds on the target's policy path, and no `unsharable` or `deny` applies.
+    /// `share` holds on the target's policy path, and no `deny` applies.
     pub share: bool,
     /// The target's policy path, as the refusals name it.
     pub acl_path: String,
@@ -60,28 +60,26 @@ pub enum ShareDecision {
     Delegated { held: Vec<String>, acl_path: String },
 }
 
-/// Decide `action` on one target. Root passes; `unsharable` refuses a grant
-/// from anyone else, owner and administrator included; administrators and
-/// owners pass; a `share` holder passes with what it holds. A share holder
-/// never grants on an asset group: that share reaches every present and
-/// future member, which a capability check on the group cannot bound.
+/// Decide `action` on one target. A grant is refused first by the target's
+/// lock or a `deny` sharing rule (`rules`, T591), whoever asks: root, the
+/// owner and administrators included. Then root, administrators and owners
+/// pass; a `share` holder passes with what it holds. A share holder never
+/// grants on an asset group: that share reaches every present and future
+/// member, which a capability check on the group cannot bound. Listing,
+/// reading and revoking (`Manage`) are never refused by a lock or a rule.
 pub fn decide_share(
     action: ShareAction,
     kind: ShareTargetKind,
     is_admin: bool,
     is_owner: bool,
     authority: &ShareAuthority,
+    rules: &SharingVerdict,
 ) -> Result<ShareDecision, RvError> {
+    if action == ShareAction::Grant {
+        rules.refuse_grant(&authority.acl_path)?;
+    }
     if authority.is_root {
         return Ok(ShareDecision::Unrestricted);
-    }
-    if action == ShareAction::Grant && authority.unsharable {
-        return Err(bv_error_response_status!(
-            403,
-            "sharing is refused on this target: a policy rule carrying `unsharable` applies to {} (existing shares \
-             stay in effect and may still be listed and revoked)",
-            authority.acl_path
-        ));
     }
     if is_admin || is_owner {
         return Ok(ShareDecision::Unrestricted);
@@ -124,7 +122,7 @@ pub fn check_delegated_grant(requested: &[String], held: &[String], acl_path: &s
 pub(crate) struct SharePaths {
     /// Where the target's own rules are written; `share` is read here.
     pub primary: String,
-    /// Every path that names the target; `unsharable` and `deny` are read on each.
+    /// Every path that names the target; `deny` and sharing rules are read on each.
     pub forms: Vec<String>,
     /// A resource's credential prefix, which its shares reach too.
     pub credentials: Option<String>,
@@ -220,9 +218,9 @@ impl PolicyStore {
             probe.asset_owner = resolve_asset_owner(&self.core, path, ns, Operation::Read).await;
             probe.target_shared_caps = resolve_target_shared_caps(&self.core, &probe).await;
         }
-        let restrict = acl.allow_operation(&probe, true)?.capabilities_bitmap | acl.unsharable_bit(&probe);
+        let restrict = acl.allow_operation(&probe, true)?.capabilities_bitmap;
         probe.share_capability_override = Some(Capability::Share.to_string());
-        let grant = acl.allow_operation(&probe, true)?.capabilities_bitmap | acl.unsharable_bit(&probe);
+        let grant = acl.allow_operation(&probe, true)?.capabilities_bitmap;
         Ok((restrict, grant))
     }
 
@@ -248,13 +246,12 @@ impl PolicyStore {
         let (mut denied, mut primary_grant) = (false, 0u32);
         for form in &paths.forms {
             let (restrict, grant) = self.share_probe(&acl, req, form).await?;
-            out.unsharable |= restrict & Capability::Unsharable.to_bits() != 0;
             denied |= restrict & Capability::Deny.to_bits() != 0;
             if *form == paths.primary {
                 primary_grant = grant;
             }
         }
-        out.share = !out.unsharable && !denied && bv_policy_core::share_granted(primary_grant);
+        out.share = !denied && bv_policy_core::share_granted(primary_grant);
         if out.share {
             let credentials = match &paths.credentials {
                 Some(path) => Some(self.share_probe(&acl, req, path).await?.1),
@@ -271,9 +268,10 @@ impl PolicyStore {
         Ok(out)
     }
 
-    /// Does `share` hold for `req`'s caller on `path`, with no `unsharable` or
-    /// `deny` applying? For `sys/capabilities-self`, whose LIST probe skips
-    /// the gates a `scopes = [...]` rule carries. Fails closed.
+    /// Does `share` hold for `req`'s caller on `path`, with no `deny` applying?
+    /// For `sys/capabilities-self`, whose LIST probe skips the gates a
+    /// `scopes = [...]` rule carries. Fails closed. The caller's capability
+    /// only: whether the item may be shared is [`Self::sharing_verdict`].
     pub async fn may_share_path(&self, req: &Request, path: &str) -> bool {
         let Some(auth) = req.auth.as_ref() else {
             return false;
@@ -284,22 +282,132 @@ impl PolicyStore {
         if acl.root {
             return true;
         }
-        let blocking = Capability::Unsharable.to_bits() | Capability::Deny.to_bits();
         match self.share_probe(&acl, req, path).await {
-            Ok((restrict, grant)) => restrict & blocking == 0 && bv_policy_core::share_granted(grant),
+            Ok((restrict, grant)) => restrict & Capability::Deny.to_bits() == 0 && bv_policy_core::share_granted(grant),
             Err(_) => false,
         }
+    }
+
+    /// Every namespace's sharing rules (T591), over the system view.
+    pub fn sharing_rule_store(&self) -> Result<SharingRuleStore, RvError> {
+        let view = self
+            .system_view
+            .as_ref()
+            .ok_or_else(|| bv_error_string!("system view unavailable: sharing rules cannot be read"))?;
+        Ok(SharingRuleStore::new(view))
+    }
+
+    /// What the lock and the sharing rules say about sharing the target `key`
+    /// of `kind` (a share-store key, scoped to namespace `ns` as the share API
+    /// scopes it). Every read failure is an error: an unreadable rule or lock
+    /// never reads as "shareable" (T591).
+    pub async fn sharing_verdict(
+        &self,
+        kind: ShareTargetKind,
+        key: &str,
+        ns: Option<&str>,
+    ) -> Result<SharingVerdict, RvError> {
+        let rules = self.sharing_rule_store()?.chain(ns.unwrap_or("")).await?;
+        let shares = self
+            .share_store()
+            .ok_or_else(|| bv_error_string!("the share store is unavailable: sharing locks cannot be read"))?;
+        let paths = share_paths(&self.router, kind, key, ns)?;
+        let lock = shares.get_lock(kind, key).await?;
+        let mut verdict = sharing_rules::evaluate(&rules, &paths.forms, lock);
+        if kind == ShareTargetKind::AssetGroup {
+            for (member_kind, member_key, label) in self.asset_group_members(key, ns).await? {
+                let paths = share_paths(&self.router, member_kind, &member_key, ns)?;
+                let lock = shares.get_lock(member_kind, &member_key).await?;
+                verdict.absorb_member(&label, sharing_rules::evaluate(&rules, &paths.forms, lock));
+            }
+        }
+        Ok(verdict)
+    }
+
+    /// The current members of the asset group `key` as share-store keys:
+    /// `(kind, key, label)`. Fails rather than guessing when the group store
+    /// is unavailable; an unknown group has no members.
+    async fn asset_group_members(
+        &self,
+        key: &str,
+        ns: Option<&str>,
+    ) -> Result<Vec<(ShareTargetKind, String, String)>, RvError> {
+        let bare = OwnerStore::unscope_target_name(key, ns).ok_or_else(|| {
+            bv_error_response_status!(400, "the share target does not belong to the request's namespace")
+        })?;
+        let store = self.resource_group_store().ok_or_else(|| {
+            bv_error_string!("the asset-group store is unavailable: the group's members cannot be checked")
+        })?;
+        let ns_path = ns.map(|n| n.trim().trim_matches('/')).unwrap_or("");
+        let Some(group) = store.get_group(&bare, ns_path).await? else {
+            return Ok(Vec::new());
+        };
+        let scope = |name: &str| OwnerStore::scope_target_name(name, ns).unwrap_or_else(|| name.to_string());
+        let prefix = ns_prefix(ns);
+        let mut out = Vec::new();
+        for r in &group.members {
+            out.push((ShareTargetKind::Resource, scope(r), format!("resource {r}")));
+        }
+        for f in &group.files {
+            out.push((ShareTargetKind::File, scope(f), format!("file {f}")));
+        }
+        for s in group.secrets.iter().chain(group.secrets_legacy_kept.iter()) {
+            out.push((ShareTargetKind::KvSecret, format!("{prefix}{s}"), format!("secret {s}")));
+        }
+        Ok(out)
+    }
+}
+
+/// The share target a namespace-qualified policy path names, as the share API
+/// keys it: `(kind, key)`. A KV secret on a KV mount (any kv-v2 form),
+/// `resources/resources/<n>`, `files/files/<id>`, `resource-group/groups/<n>`;
+/// `None` for any other path (T591, the Permission Validator's checks).
+pub(crate) fn target_of_policy_path(
+    router: &Router,
+    path: &str,
+    ns: Option<&str>,
+) -> Result<Option<(ShareTargetKind, String)>, RvError> {
+    let prefix = ns_prefix(ns);
+    let path = path.trim().trim_start_matches('/');
+    let Some(rel) = path.strip_prefix(prefix.as_str()) else {
+        return Ok(None);
+    };
+    let named = [
+        ("resources/resources/", ShareTargetKind::Resource),
+        ("files/files/", ShareTargetKind::File),
+        ("resource-group/groups/", ShareTargetKind::AssetGroup),
+    ];
+    for (head, kind) in named {
+        if let Some(name) = rel.strip_prefix(head).filter(|n| !n.is_empty() && !n.contains('/')) {
+            let key = OwnerStore::scope_target_name(name, ns).unwrap_or_else(|| name.to_string());
+            return Ok(Some((kind, key)));
+        }
+    }
+    let Ok(mount) = router.matching_mount(path) else {
+        return Ok(None);
+    };
+    if mount.is_empty() {
+        return Ok(None);
+    }
+    let Some(entry) = router.matching_mount_entry(&mount)? else {
+        return Ok(None);
+    };
+    let logical_type = entry.read()?.logical_type.clone();
+    let rel = &path[mount.len()..];
+    match kv_target::KvItem::from_route(&mount, &logical_type, rel) {
+        Ok(Some(item)) if !item.folder() => Ok(item.key().map(|k| (ShareTargetKind::KvSecret, k))),
+        _ => Ok(None),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::policy::sharing_rules::{evaluate, RuleMatch, ShareEffect, SharingLock, SharingRule};
 
-    fn authority(share: bool, unsharable: bool) -> ShareAuthority {
+    fn authority(share: bool) -> ShareAuthority {
         ShareAuthority {
             share,
-            unsharable,
             acl_path: "secret/data/team/db".into(),
             held: vec!["read".into()],
             ..Default::default()
@@ -313,54 +421,100 @@ mod tests {
         }
     }
 
+    fn open() -> SharingVerdict {
+        SharingVerdict::default()
+    }
+
+    fn denied() -> SharingVerdict {
+        let rule = SharingRule {
+            v: 1,
+            name: "no-team".into(),
+            namespace: String::new(),
+            matcher: RuleMatch { path: "secret/data/team/*".into() },
+            share: ShareEffect::Deny,
+            allowed_grantees: vec![],
+            max_capabilities: vec![],
+            require_expiry: false,
+            max_ttl_secs: None,
+            description: String::new(),
+            updated_at: String::new(),
+            updated_by: String::new(),
+        };
+        evaluate(&[rule], &["secret/data/team/db".into()], None)
+    }
+
+    fn locked() -> SharingVerdict {
+        let lock = SharingLock {
+            v: 1,
+            target_kind: "kv-secret".into(),
+            target_path: "secret/team/db".into(),
+            locked_by: "e-owner".into(),
+            locked_at: "2026-12-09T00:00:00Z".into(),
+            reason: String::new(),
+        };
+        evaluate(&[], &["secret/data/team/db".into()], Some(lock))
+    }
+
     use ShareAction::{Grant, Manage};
     use ShareTargetKind::{AssetGroup, KvSecret, Resource};
 
-    /// The owner keeps every right while no `unsharable` applies.
+    /// The owner keeps every right while no lock or rule applies.
     #[test]
     fn the_owner_manages_and_grants_as_before() {
         for action in [Manage, Grant] {
-            let d = decide_share(action, KvSecret, false, true, &authority(false, false));
+            let d = decide_share(action, KvSecret, false, true, &authority(false), &open());
             assert_eq!(d.unwrap(), ShareDecision::Unrestricted, "{action:?}");
         }
     }
 
-    /// `unsharable` refuses the owner's and an administrator's grant, with an
-    /// explicit 403 naming the path, but not listing or revoking.
+    /// A `deny` sharing rule and a lock refuse every grant, root's, an
+    /// administrator's, the owner's and a `share` holder's, with an explicit
+    /// 403 naming the cause; never listing, reading or revoking (T591).
     #[test]
-    fn unsharable_refuses_every_grant_but_not_cleanup() {
-        for (is_admin, is_owner) in [(false, true), (true, false), (true, true), (false, false)] {
-            let r = decide_share(Grant, KvSecret, is_admin, is_owner, &authority(true, true));
-            let (code, msg) = status(&r).expect("refused");
+    fn a_lock_or_a_deny_rule_refuses_every_grant_root_included_but_not_cleanup() {
+        let root = ShareAuthority { is_root: true, acl_path: "secret/data/team/db".into(), ..Default::default() };
+        for (verdict, want) in [(denied(), "sharing rule no-team"), (locked(), "locked")] {
+            for (is_admin, is_owner) in [(false, true), (true, false), (true, true), (false, false)] {
+                let r = decide_share(Grant, KvSecret, is_admin, is_owner, &authority(true), &verdict);
+                let (code, msg) = status(&r).expect("refused");
+                assert_eq!(code, 403);
+                assert!(msg.contains(want) && msg.contains("secret/data/team/db"), "{msg}");
+            }
+            let (code, _) =
+                status(&decide_share(Grant, KvSecret, false, false, &root, &verdict)).expect("root refused");
             assert_eq!(code, 403);
-            assert!(msg.contains("unsharable") && msg.contains("secret/data/team/db"), "{msg}");
+            assert_eq!(
+                decide_share(Manage, KvSecret, false, true, &authority(false), &verdict).unwrap(),
+                ShareDecision::Unrestricted
+            );
+            assert_eq!(
+                decide_share(Manage, KvSecret, false, false, &root, &verdict).unwrap(),
+                ShareDecision::Unrestricted
+            );
         }
-        let d = decide_share(Manage, KvSecret, false, true, &authority(false, true));
-        assert_eq!(d.unwrap(), ShareDecision::Unrestricted, "the owner may still list and revoke");
-        // A `share` holder's grant is void under `unsharable`: `share` is
-        // never set beside it, so it is refused as any non-owner.
-        let r = decide_share(Manage, KvSecret, false, false, &authority(false, true));
-        assert_eq!(status(&r).map(|(c, _)| c), Some(403));
     }
 
-    /// Root is bound by nothing, as `deny` never binds root.
+    /// Root is bound by no ACL rule, as `deny` never binds root.
     #[test]
-    fn root_is_never_refused() {
-        let root = ShareAuthority { is_root: true, unsharable: true, ..Default::default() };
+    fn root_passes_the_acl() {
+        let root = ShareAuthority { is_root: true, ..Default::default() };
         for action in [Manage, Grant] {
-            assert_eq!(decide_share(action, AssetGroup, false, false, &root).unwrap(), ShareDecision::Unrestricted);
+            assert_eq!(
+                decide_share(action, AssetGroup, false, false, &root, &open()).unwrap(),
+                ShareDecision::Unrestricted
+            );
         }
     }
 
     /// A non-owner needs `share`; with it, the grant is limited to what it holds.
     #[test]
     fn a_non_owner_needs_share_and_is_bounded_by_it() {
-        let r = decide_share(Grant, KvSecret, false, false, &authority(false, false));
+        let r = decide_share(Grant, KvSecret, false, false, &authority(false), &open());
         let (code, msg) = status(&r).expect("refused");
         assert_eq!(code, 403);
         assert!(msg.contains("`share`") && msg.contains("secret/data/team/db"), "{msg}");
         for action in [Manage, Grant] {
-            let d = decide_share(action, Resource, false, false, &authority(true, false)).unwrap();
+            let d = decide_share(action, Resource, false, false, &authority(true), &open()).unwrap();
             let want = ShareDecision::Delegated { held: vec!["read".into()], acl_path: "secret/data/team/db".into() };
             assert_eq!(d, want, "{action:?}");
         }
@@ -368,10 +522,10 @@ mod tests {
 
     #[test]
     fn share_never_delegates_an_asset_group_grant() {
-        let r = decide_share(Grant, AssetGroup, false, false, &authority(true, false));
+        let r = decide_share(Grant, AssetGroup, false, false, &authority(true), &open());
         assert_eq!(status(&r).map(|(c, _)| c), Some(403));
-        assert!(decide_share(Manage, AssetGroup, false, false, &authority(true, false)).is_ok());
-        assert!(decide_share(Grant, AssetGroup, false, true, &authority(false, false)).is_ok(), "owner");
+        assert!(decide_share(Manage, AssetGroup, false, false, &authority(true), &open()).is_ok());
+        assert!(decide_share(Grant, AssetGroup, false, true, &authority(false), &open()).is_ok(), "owner");
     }
 
     #[test]

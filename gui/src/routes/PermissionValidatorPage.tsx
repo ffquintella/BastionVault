@@ -8,7 +8,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Layout } from "../components/Layout";
-import { Badge, Button, Card, EmptyState, Input, Select } from "../components/ui";
+import { Badge, Button, Card, EmptyState, Input, Select, Textarea } from "../components/ui";
 import * as api from "../lib/api";
 import { extractError } from "../lib/error";
 import type {
@@ -19,6 +19,8 @@ import type {
   PermissionProfileName,
   PermissionReport,
   PermissionReportOptions,
+  PermissionShareCheck,
+  PermissionShareViolation,
   SsoUserInfo,
 } from "../lib/types";
 
@@ -66,7 +68,6 @@ function capVariant(cap: string): "success" | "warning" | "error" | "info" | "ne
     case "root":
       return "error";
     case "deny":
-    case "unsharable":
       return "neutral";
     case "share":
       return "warning";
@@ -86,7 +87,7 @@ const SHARING_BADGES: Record<string, { variant: "success" | "warning" | "error" 
   refused: {
     variant: "neutral",
     label: "sharing refused",
-    title: "`unsharable` applies here: no new or changed share, owners included",
+    title: "A `deny` sharing rule covers this whole mount: no new or changed share, owners and administrators included",
   },
 };
 
@@ -104,8 +105,7 @@ function CapBadges({ caps }: { caps: string[] }) {
 /** Does this mount grant the profile anything at all? */
 function hasAccess(r: PermissionMountResult | undefined): boolean {
   if (!r || !r.reachable) return false;
-  // `unsharable` restricts sharing and grants nothing, like `deny`.
-  return r.visible || r.granted_below.length > 0 || !r.capabilities.every((c) => c === "deny" || c === "unsharable");
+  return r.visible || r.granted_below.length > 0 || !r.capabilities.every((c) => c === "deny");
 }
 
 function ResultCell({ result }: { result: PermissionMountResult | undefined }) {
@@ -136,8 +136,23 @@ function ResultCell({ result }: { result: PermissionMountResult | undefined }) {
         </span>
       )}
       {result.unsharable_below && result.sharing !== "refused" && (
-        <div className="text-xs text-[var(--color-text-muted)] truncate" title="Some rule under this mount carries `unsharable`">
-          sharing refused below
+        <div
+          className="text-xs text-[var(--color-text-muted)] truncate"
+          title="A deny sharing rule applies under this mount (Admin → Sharing rules)"
+        >
+          a deny sharing rule applies under this mount
+        </div>
+      )}
+      {(result.sharing_rules ?? []).length > 0 && (
+        <div
+          className="text-xs text-[var(--color-text-muted)] truncate"
+          data-testid="mount-sharing-rules"
+          title={(result.sharing_rules ?? [])
+            .map((r) => `${r.namespace ? `${r.namespace}/` : ""}${r.name} (${r.share}): ${r.path}`)
+            .join("\n")}
+        >
+          sharing rules:{" "}
+          {(result.sharing_rules ?? []).map((r) => `${r.namespace ? `${r.namespace}/` : ""}${r.name} (${r.share})`).join(", ")}
         </div>
       )}
     </div>
@@ -183,6 +198,134 @@ function RulesTable({ result }: { result: PermissionMountResult }) {
         ))}
       </tbody>
     </table>
+  );
+}
+
+const SHAREABLE_BADGES: Record<string, { variant: "success" | "warning" | "neutral"; label: string }> = {
+  yes: { variant: "success", label: "shareable" },
+  restricted: { variant: "warning", label: "restricted" },
+  no: { variant: "neutral", label: "not shareable" },
+};
+
+function refusedByLabel(c: PermissionShareCheck): string | null {
+  const r = c.refused_by;
+  if (!r) return null;
+  if (r.kind === "lock") return "item lock";
+  return `rule ${r.namespace ? `${r.namespace}/` : ""}${r.rule ?? "?"}${r.path ? ` (${r.path})` : ""}`;
+}
+
+function ceilingLabel(c: PermissionShareCheck): string | null {
+  const k = c.ceiling;
+  if (!k) return null;
+  const parts: string[] = [];
+  if (k.allowed_grantees) parts.push(`grantees: ${k.allowed_grantees.join(", ") || "none"}`);
+  if (k.max_capabilities) parts.push(`capabilities: ${k.max_capabilities.join(", ") || "none"}`);
+  if (k.max_ttl) parts.push(`max ttl ${k.max_ttl}`);
+  else if (k.require_expiry) parts.push("expiry required");
+  return parts.length ? parts.join("; ") : "no constraint";
+}
+
+/** `share_checks` (T591): per requested path, whether it can be shared and who may share it. */
+function ShareChecksCard({ checks }: { checks: PermissionShareCheck[] }) {
+  return (
+    <Card title="Sharing checks">
+      <div className="space-y-3" data-testid="share-checks">
+        {checks.map((c) => {
+          const badge = SHAREABLE_BADGES[c.shareable] ?? { variant: "neutral" as const, label: c.shareable };
+          const refused = refusedByLabel(c);
+          const ceiling = ceilingLabel(c);
+          const profiles = Object.entries(c.profiles ?? {});
+          return (
+            <div key={c.path} className="min-w-0 space-y-1 border-t border-[var(--color-border)] pt-2 first:border-t-0 first:pt-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="font-mono text-sm truncate" title={c.path}>
+                  {c.path}
+                </span>
+                <Badge variant={badge.variant} label={badge.label} />
+                {c.locked && <Badge variant="neutral" label="locked" />}
+              </div>
+              {refused && <div className="text-xs text-[var(--color-text-muted)] truncate">refused by {refused}</div>}
+              {ceiling && (
+                <div className="text-xs text-[var(--color-text-muted)] truncate" title={ceiling}>
+                  ceiling ({c.ceiling?.rules.join(", ")}): {ceiling}
+                </div>
+              )}
+              {profiles.length > 0 && (
+                <div className="flex flex-wrap gap-2 text-xs">
+                  {profiles.map(([name, v]) => (
+                    <span key={name} className="text-[var(--color-text-muted)]">
+                      {PROFILE_LABELS[name as PermissionProfileName] ?? name}:{" "}
+                      <span className={v.may_share ? "text-green-400" : "text-[var(--color-text-muted)]"}>
+                        {v.may_share ? "may share" : "may not share"}
+                      </span>{" "}
+                      (via {v.via})
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
+/** `share_violations` (T591): existing shares a lock or rule would refuse now. */
+function ShareViolationsCard({ rows, truncated }: { rows: PermissionShareViolation[]; truncated: boolean }) {
+  return (
+    <Card title={`Shares that violate a rule or lock (${rows.length}${truncated ? "+" : ""})`}>
+      <p className="text-xs text-[var(--color-text-muted)] mb-2">
+        Existing shares are never deleted and keep working; revoke them from the item&apos;s Sharing tab.
+      </p>
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs table-fixed" data-testid="share-violations">
+          <thead>
+            <tr className="text-left text-[var(--color-text-muted)]">
+              <th className="py-1 pr-2 w-1/4">Target</th>
+              <th className="py-1 pr-2 w-1/5">Grantee</th>
+              <th className="py-1 pr-2 w-24">Violation</th>
+              <th className="py-1 pr-2 w-1/6">Rule</th>
+              <th className="py-1">Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((v, i) => (
+              <tr key={`${v.target_kind}|${v.target_path}|${v.grantee}|${i}`} className="border-t border-[var(--color-border)] align-top">
+                <td className="py-1 pr-2 min-w-0">
+                  <span className="block font-mono truncate" title={`${v.target_kind}: ${v.target_path}`}>
+                    {v.target_path}
+                  </span>
+                </td>
+                <td className="py-1 pr-2 min-w-0">
+                  <span className="block font-mono truncate" title={v.grantee}>
+                    {v.grantee}
+                  </span>
+                </td>
+                <td className="py-1 pr-2">
+                  <Badge variant="warning" label={v.violation} />
+                </td>
+                <td className="py-1 pr-2 min-w-0">
+                  <span className="block truncate" title={v.rule ?? ""}>
+                    {v.rule ?? "—"}
+                  </span>
+                </td>
+                <td className="py-1 min-w-0">
+                  <span className="block truncate" title={v.detail ?? ""}>
+                    {v.detail ?? ""}
+                  </span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {truncated && (
+        <p className="mt-2 text-xs text-yellow-400" role="note">
+          The list was cut at the server&apos;s row limit; more existing shares violate a rule or lock than are shown.
+        </p>
+      )}
+    </Card>
   );
 }
 
@@ -331,6 +474,8 @@ export function PermissionValidatorPage() {
   const [view, setView] = useState<View>("user");
   const [filter, setFilter] = useState("");
   const [onlyWithAccess, setOnlyWithAccess] = useState(false);
+  // T591: one namespace-qualified policy path per line, sharing-checked by the server.
+  const [sharePathsText, setSharePathsText] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -422,6 +567,10 @@ export function PermissionValidatorPage() {
           : (options?.machine_mounts[0] ?? null)
         : null;
       const loginNamespace = loginNs === AUTO_NS ? null : loginNs === ROOT_NS ? "" : loginNs;
+      const sharePaths = sharePathsText
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
       if (subjectType === "sso") {
         const r = await api.permissionReport({
           subjectType,
@@ -429,6 +578,7 @@ export function PermissionValidatorPage() {
           username: ssoUsername.trim(),
           roleName: ssoRole.trim(),
           loginNamespace,
+          sharePaths,
         });
         setReport(r);
         setView("sso");
@@ -442,6 +592,7 @@ export function PermissionValidatorPage() {
           loginNamespace,
           machineMount,
           machineId: machine ? machine.id : null,
+          sharePaths,
         });
         setReport(r);
         setView(r.profiles.some((p) => p.name === "effective") ? "effective" : "approle");
@@ -454,6 +605,7 @@ export function PermissionValidatorPage() {
         loginNamespace,
         machineMount,
         machineId: machine ? machine.id : null,
+        sharePaths,
       });
       setReport(r);
       setView(r.profiles.some((p) => p.name === "effective") ? "effective" : "user");
@@ -476,6 +628,7 @@ export function PermissionValidatorPage() {
     username,
     loginNs,
     options,
+    sharePathsText,
   ]);
 
   const profileNames: PermissionProfileName[] = useMemo(
@@ -670,6 +823,19 @@ export function PermissionValidatorPage() {
                   : "The machine alone lands where its namespace assignment sends a login (root without one); the combined session stays in the user's login namespace, and is refused when the machine is not assigned there."}
               </p>
             )}
+            <div className="col-span-2">
+              <Textarea
+                label="Sharing checks (optional)"
+                rows={3}
+                value={sharePathsText}
+                onChange={(e) => setSharePathsText(e.target.value)}
+                placeholder={"secret/data/prod/db\nresources/resources/web-01"}
+              />
+              <p className="mt-1 text-xs text-[var(--color-text-muted)]">
+                One namespace-qualified policy path per line (at most 50): the report says whether each item may be
+                shared, under which sharing rule or lock, and who may share it.
+              </p>
+            </div>
             <div className="col-span-2 flex justify-end">
               <Button
                 type="submit"
@@ -734,6 +900,14 @@ export function PermissionValidatorPage() {
                 </ul>
               )}
             </Card>
+
+            {(report.share_checks ?? []).length > 0 && <ShareChecksCard checks={report.share_checks ?? []} />}
+            {(report.share_violations ?? []).length > 0 && (
+              <ShareViolationsCard
+                rows={report.share_violations ?? []}
+                truncated={report.share_violations_truncated === true}
+              />
+            )}
 
             <div className="flex flex-wrap items-end gap-3">
               <div className="min-w-0 flex-1">

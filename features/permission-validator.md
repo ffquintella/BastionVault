@@ -86,16 +86,22 @@ refused can be traced to the user, to the machine, or to the intersection.
   mount verdict (`capabilities`) counts ungated rules only (`ACL::capabilities_ungated`):
   a probe is a LIST, which skips a scoped rule's gate, so what only a share or
   group grants is reported as `conditional_capabilities` (T582).
-- **Sharing (T588).** `share` and `unsharable` are listed with the other
-  capabilities, `unsharable` hiding `share` where both apply. `sharing` is the
-  mount path's verdict: `unrestricted` (root, or `admin` with no
-  `unsharable`), `refused` (`unsharable`: no new share, owner included),
-  `delegated` (`share`: objects the session does not own too) or `owner_only`;
-  `none` when unreachable. `unsharable_below` flags an ungated `unsharable`
-  rule under the mount. Neither counts as a grant in `granted_below`,
-  `conditional_capabilities` or the GUI's "has access" filter. The verdict is
-  the mount path's, like `capabilities`; a target's own verdict depends on its
-  path and owner (`features/per-user-scoping.md` §5).
+- **Sharing (T588, T591).** `share` is listed with the other capabilities.
+  `sharing` is the mount path's verdict: `refused` when a `deny` sharing rule
+  covers the whole mount (rules bind root too), else `unrestricted` (root, or
+  `admin`), `delegated` (`share`: objects the session does not own too) or
+  `owner_only`; `none` when unreachable. `sharing_rules` lists the sharing
+  rules (own namespace and ancestors) that can match an item under the mount.
+  `unsharable_below` is kept for the GUI type and since T591 means "a `deny`
+  sharing rule reaches under the mount"; it no longer reads ACLs. A stored
+  policy still naming the retired `unsharable` is named in `warnings`.
+- **Sharing checks (T591).** `share_paths` (namespace-qualified, at most 50)
+  returns `share_checks`: per path, the lock and rule verdict of the item it
+  names (`shareable` `yes` / `no` / `restricted`, `refused_by`, `rules`,
+  `ceiling`) and per profile `may_share` with `via` (`root`, `admin`, `share`,
+  `owner_only` = only if it owns the item, `none`). `share_violations` lists
+  existing shares in the namespaces in scope that a lock or rule would refuse
+  now (at most 500, then `share_violations_truncated`); they are never deleted.
 - **Refusals.** A session no login would mint (disabled user, machine not
   approved, `require_user_token` for the machine-only login, a policy set holding
   `root`, a namespace the machine's assignment excludes) is reported with
@@ -199,7 +205,8 @@ response shapes.
 | 2 | GUI page, Tauri commands `permission_report_options` / `permission_report` | Complete |
 | 3 | AppRole subject (T580): `subject_type: "approle"`, `approle_mounts`, optional `machine_id`, GUI subject selector | Complete |
 | 4 | SSO subject (T584): `subject_type: "sso"`, `sso_mounts`, directory picker in the GUI | Complete |
-| 5 | Sharing verdict (T588): `sharing`, `unsharable_below`, the `share` / `unsharable` capabilities | Complete |
+| 5 | Sharing verdict (T588): `sharing`, `unsharable_below`, the `share` / `unsharable` capabilities | Complete; `unsharable` retired by phase 6 |
+| 6 | Sharing rules and locks (T591): `sharing_rules`, rule-derived `refused` / `unsharable_below`, `share_paths` → `share_checks`, `share_violations`, retired-capability warnings | Complete |
 
 - Rust tests: `bv-kernel` `modules::system::permission_report::tests` (user,
   group policies, deny precedence, user+machine intersection, pending and
@@ -211,7 +218,8 @@ response shapes.
   machine and effective sessions with bound, unbound and pending machines (T580);
   SSO role plus assigned policies, no group expansion, a principal without a
   directory record, explicit errors and the directory and role `read` gates (T584);
-  the sharing verdict and `unsharable` winning over `share` (T588))
+  the sharing verdict, sharing rules per mount, per-path checks, violations and
+  the retired `unsharable` warning (T588, T591))
   and `policy::acl::rules_under_mount_tests`;
   `bv-auth-userpass` `login_token_policies_tests`.
 - GUI test: `gui/src/routes/PermissionValidatorPage.test.tsx`.

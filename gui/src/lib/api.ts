@@ -29,6 +29,11 @@ import type {
   PolicyTestResult,
   PolicyTestCase,
   PermissionReport,
+  SharingRuleList,
+  SharingRule,
+  SharingRuleFields,
+  SharingRuleWriteResult,
+  SharingStatus,
   PermissionReportOptions,
   NamespaceListResult,
   NamespaceInfo,
@@ -689,17 +694,31 @@ export const unlockUser = (mountPath: string, username: string) =>
 
 // SSO user directory (T555): principals that signed in through OIDC / SAML.
 export const listSsoUsers = () => invoke<SsoUserInfo[]>("list_sso_users");
-/** Send only the fields that change: `email` ("" clears), `policies` ([] clears; T571). */
-export const updateSsoUser = (
-  mount: string,
-  username: string,
-  changes: { email?: string; policies?: string[] },
-) =>
+/** What an SSO user edit changes; omitted fields are left alone. */
+export interface SsoUserChanges {
+  /** "" clears. */
+  email?: string;
+  /** [] clears (T571). */
+  policies?: string[];
+  /** T590: withhold the token until a second factor is verified. */
+  mfaRequired?: boolean;
+  /** T590: sent as a pair; both "" clear the TOTP binding. */
+  totpMount?: string;
+  totpKey?: string;
+  /** T590: credential ids of security keys to remove. */
+  revokeFido2?: string[];
+}
+/** Send only the fields that change. */
+export const updateSsoUser = (mount: string, username: string, changes: SsoUserChanges) =>
   invoke<SsoUserInfo>("update_sso_user", {
     mount,
     username,
     email: changes.email,
     policies: changes.policies,
+    mfaRequired: changes.mfaRequired,
+    totpMount: changes.totpMount,
+    totpKey: changes.totpKey,
+    revokeFido2: changes.revokeFido2,
   });
 export const deleteSsoUser = (mount: string, username: string) =>
   invoke<void>("delete_sso_user", { mount, username });
@@ -748,6 +767,8 @@ export const permissionReport = (req: {
   loginNamespace: string | null;
   machineMount?: string | null;
   machineId?: string | null;
+  /** Namespace-qualified policy paths to sharing-check (T591, at most 50). */
+  sharePaths?: string[];
 }) =>
   invoke<PermissionReport>("permission_report", {
     subjectType: req.subjectType ?? "userpass",
@@ -759,6 +780,7 @@ export const permissionReport = (req: {
     loginNamespace: req.loginNamespace,
     machineMount: req.machineMount ?? null,
     machineId: req.machineId ?? null,
+    sharePaths: req.sharePaths?.length ? req.sharePaths : null,
   });
 export const writePolicy = (name: string, policy: string) =>
   invoke<void>("write_policy", { name, policy });
@@ -1416,6 +1438,29 @@ export const deleteShare = (
   grantee: string,
   granteeKind: import("./types").ShareGranteeKind = "entity",
 ) => invoke<void>("delete_share", { kind, targetPath, grantee, granteeKind });
+// Sharing rules and item locks (T591): sudo-gated `v2/sys/sharing-rules`, and
+// the per-item lock under `v2/identity/sharing/locks`.
+export const listSharingRules = () => invoke<SharingRuleList>("list_sharing_rules");
+export const readSharingRule = (name: string) =>
+  invoke<SharingRule>("read_sharing_rule", { name });
+/** Pass `rule` (HCL or JSON text) or `fields`; the other is ignored. */
+export const writeSharingRule = (
+  name: string,
+  body: { rule?: string; fields?: SharingRuleFields },
+) =>
+  invoke<SharingRuleWriteResult>("write_sharing_rule", {
+    name,
+    rule: body.rule ?? null,
+    fields: body.fields ?? null,
+  });
+export const deleteSharingRule = (name: string) =>
+  invoke<void>("delete_sharing_rule", { name });
+export const getSharingLock = (kind: ShareTargetKind, targetPath: string) =>
+  invoke<SharingStatus>("get_sharing_lock", { kind, targetPath });
+export const setSharingLock = (kind: ShareTargetKind, targetPath: string, reason?: string) =>
+  invoke<SharingStatus>("set_sharing_lock", { kind, targetPath, reason: reason ?? null });
+export const clearSharingLock = (kind: ShareTargetKind, targetPath: string) =>
+  invoke<SharingStatus>("clear_sharing_lock", { kind, targetPath });
 export const transferKvOwner = (path: string, newOwnerEntityId: string) =>
   invoke<void>("transfer_kv_owner", { path, newOwnerEntityId });
 export const claimKvOwner = (path: string) =>
@@ -1638,6 +1683,38 @@ export const getDefaultLocalDataDir = (kind: "file" | "hiqlite") =>
 
 // ── OIDC login (browser consent flow) ─────────────────────────────
 //
+/**
+ * T590: the vault held an SSO login for its second factor. `mfaToken` is the
+ * single-use, short-lived id the `v2/mfa/*` steps take; it is not a vault token.
+ */
+export interface SsoMfaChallenge {
+  mount: string;
+  mfaToken: string;
+  /** Factors that can finish the login now, preferred first: `fido2`, `totp`. */
+  factors: string[];
+  /** Nothing is enrolled yet: register a security key, then sign with it. */
+  needsEnrollment: boolean;
+  username: string;
+  expiresIn: number;
+}
+
+/** An SSO sign-in's outcome: a token, or (T590) a second factor still owed. */
+export interface SsoLoginResult {
+  token: string | null;
+  policies: string[];
+  mfa: SsoMfaChallenge | null;
+}
+
+/** T590: finish a held SSO login with a TOTP code. */
+export const ssoMfaTotp = (mount: string, mfaToken: string, code: string) =>
+  invoke<LoginResponse>("sso_mfa_totp", { mount, mfaToken, code });
+/** T590: finish a held SSO login with an enrolled security key. */
+export const ssoMfaFido2 = (mount: string, mfaToken: string) =>
+  invoke<LoginResponse>("sso_mfa_fido2", { mount, mfaToken });
+/** T590: enroll the first security key of a held SSO login; it must then sign. */
+export const ssoMfaEnroll = (mount: string, mfaToken: string, label: string) =>
+  invoke<{ factors: string[]; needsEnrollment: boolean }>("sso_mfa_enroll", { mount, mfaToken, label });
+
 // Bridges the system browser to the vault's `oidc` auth backend.
 // Three-command shape matches the Cloud Storage Targets flow so the
 // frontend can shell-open the auth URL in the real browser between
@@ -1654,7 +1731,7 @@ export const oidcLoginStart = (args: { mount: string; role?: string }) =>
 export const oidcLoginComplete = (args: {
   sessionId: string;
   timeoutSecs?: number;
-}) => invoke<LoginResponse>("oidc_login_complete", args);
+}) => invoke<SsoLoginResult>("oidc_login_complete", args);
 
 export const oidcLoginCancel = (sessionId: string) =>
   invoke<void>("oidc_login_cancel", { sessionId });

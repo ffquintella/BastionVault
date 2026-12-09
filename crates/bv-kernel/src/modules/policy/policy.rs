@@ -71,6 +71,10 @@ pub struct Policy {
     /// `features/identity-groups.md`), but additional flags can land
     /// here without changing the on-disk format.
     pub metadata: HashMap<String, String>,
+    /// `(path, capability)` for every [`RETIRED_CAPABILITIES`] name the text
+    /// carried (T591). Dropped from the rules, so it grants and refuses
+    /// nothing; kept so a read can warn and a write can refuse it.
+    pub retired_capabilities: Vec<(String, String)>,
 }
 
 /// Describes rules associated with specific paths in a policy.
@@ -130,6 +134,9 @@ struct PolicyConfig {
     /// from a sibling `metadata` HCL block (see `Policy::parse`) and
     /// surfaced on `Policy::metadata` for downstream consumers.
     pub metadata: HashMap<String, String>,
+    /// Retired capability names found in path blocks, `(path, name)` (T591).
+    #[serde(skip)]
+    pub retired: Vec<(String, String)>,
 }
 
 // Path-specific configuration used in policy definitions.
@@ -237,15 +244,21 @@ pub enum Capability {
     #[strum(to_string = "sql_script")]
     #[serde(rename = "sql_script")]
     SqlScript = 1 << 20,
-    // Sharing capabilities (T588, features/per-user-scoping.md §5). Probe-only
-    // like `connect`: no request operation requires one, no old-style
-    // `policy = ...` expands to one, and neither implies a read or a write.
-    // `unsharable` wins over `share` (`bv_policy_core::share_granted`).
+    // Sharing capability (T588, features/per-user-scoping.md §5). Probe-only
+    // like `connect`: no request operation requires it, no old-style
+    // `policy = ...` expands to it, and it implies no read or write. Bit 22
+    // (`unsharable` until T591) is reserved: see `RETIRED_CAPABILITIES`.
     #[strum(to_string = "share")]
     Share = 1 << 21,
-    #[strum(to_string = "unsharable")]
-    Unsharable = 1 << 22,
 }
+
+/// Capability names a stored policy may still carry but that no longer mean
+/// anything: `unsharable` (T588, shipped in 0.53.0) left user policies with
+/// T591, because whether an item may be shared is a property of the item
+/// (sharing rules and item locks, features/sharing-rules.md). The parser drops
+/// them and records them in [`Policy::retired_capabilities`] (read-old); the
+/// policy write API refuses a policy naming one (write-new).
+pub const RETIRED_CAPABILITIES: [&str; 1] = ["unsharable"];
 
 impl Capability {
     /// Converts a capability to its bit representation.
@@ -276,6 +289,40 @@ impl Capability {
             S::Script => Capability::SqlScript,
         }
     }
+}
+
+/// Drop every [`RETIRED_CAPABILITIES`] string from a path block's
+/// `capabilities` list (T591, read-old). Returns the names dropped and whether
+/// the block is left with nothing else to say: its list held only retired
+/// names and it has no old-style `policy = ...`. Only a literal array is
+/// inspected: that is the only shape serde accepts for the field, so anything
+/// else fails its normal deserialization afterwards.
+fn strip_retired_capabilities(body: &mut Body) -> (Vec<String>, bool) {
+    let mut dropped = Vec::new();
+    let mut left_empty = false;
+    let has_old_style = body.0.iter().any(|s| matches!(s, hcl::Structure::Attribute(a) if a.key.as_str() == "policy"));
+    for structure in body.0.iter_mut() {
+        let hcl::Structure::Attribute(attr) = structure else {
+            continue;
+        };
+        if attr.key.as_str() != "capabilities" {
+            continue;
+        }
+        if let Expression::Array(items) = &mut attr.expr {
+            items.retain(|item| match item {
+                Expression::String(name) if RETIRED_CAPABILITIES.contains(&name.as_str()) => {
+                    if !dropped.contains(name) {
+                        dropped.push(name.clone());
+                    }
+                    false
+                }
+                _ => true,
+            });
+            left_empty = items.is_empty();
+        }
+    }
+    let emptied = !dropped.is_empty() && left_empty && !has_old_style;
+    (dropped, emptied)
 }
 
 impl FromStr for Policy {
@@ -326,6 +373,7 @@ impl FromStr for Policy {
         policy.name.clone_from(&policy_config.name);
 
         policy.init(&policy_config)?;
+        policy.retired_capabilities.clone_from(&policy_config.retired);
 
         // Auto-detect templated paths (e.g. `secret/data/users/{{username}}/*`)
         // so callers don't need to set `templated = true` explicitly. The
@@ -342,6 +390,26 @@ impl FromStr for Policy {
 }
 
 impl Policy {
+    /// What [`Self::retired_capabilities`] holds, in one sentence for an
+    /// operator (T591), or `None` when the policy names none. The write API
+    /// refuses with it; reads and the validators warn with it.
+    pub fn retired_capabilities_note(&self) -> Option<String> {
+        if self.retired_capabilities.is_empty() {
+            return None;
+        }
+        let mut names: Vec<&str> = self.retired_capabilities.iter().map(|(_, n)| n.as_str()).collect();
+        names.dedup();
+        let paths: Vec<&str> = self.retired_capabilities.iter().map(|(p, _)| p.as_str()).collect();
+        let label = if self.name.is_empty() { "the policy".to_string() } else { format!("policy {:?}", self.name) };
+        Some(format!(
+            "{label} names `{}` on {}: it is no longer a policy capability (T591). Whether an item may be shared is \
+             decided by sharing rules (`v2/sys/sharing-rules`) and per-item locks, which bind everyone; write a `deny` \
+             sharing rule for those paths to keep refusing shares there",
+            names.join("`, `"),
+            paths.join(", ")
+        ))
+    }
+
     /// Dummy method to input sentinel policy data; currently does nothing.
     pub fn input_sentinel_policy_data(&mut self, _req: &Request) -> Result<(), RvError> {
         Ok(())
@@ -394,7 +462,21 @@ impl Policy {
                         )));
                     }
 
-                    let mut path_config: PolicyPathConfig = hcl::from_body(block.body().clone())?;
+                    let mut body = block.body().clone();
+                    let (dropped, emptied) = strip_retired_capabilities(&mut body);
+                    for name in &dropped {
+                        if !policy_config.retired.iter().any(|(p, n)| p == &path_str && n == name) {
+                            policy_config.retired.push((path_str.clone(), name.clone()));
+                        }
+                    }
+                    // A rule that carried only retired names is dropped whole,
+                    // as `ACL::new` skipped an `unsharable`-only rule (T588):
+                    // kept with no capabilities it would govern its path and
+                    // hide a broader rule's grants, changing old access.
+                    if emptied {
+                        continue;
+                    }
+                    let mut path_config: PolicyPathConfig = hcl::from_body(body)?;
                     let allowed_parameters: HashMap<String, Vec<Value>> = path_config
                         .allowed_parameters
                         .iter()
@@ -740,13 +822,7 @@ pub fn to_granting_capabilities(value: u32) -> Vec<String> {
         return ret;
     }
 
-    // `unsharable` wins over `share` (T588), so a bitmap carrying both lists
-    // only `unsharable`: the list never names a grant that does not hold.
-    let unsharable = value & Capability::Unsharable.to_bits() != 0;
     for cap in Capability::iter() {
-        if cap == Capability::Share && unsharable {
-            continue;
-        }
         if cap.to_bits() & value != 0 {
             ret.push(cap.to_string());
         }
@@ -1006,39 +1082,67 @@ mod mod_policy_tests {
         assert!(!Capability::Connect.is_sql() && !Capability::Read.is_sql() && !Capability::Sudo.is_sql());
     }
 
-    // ── Sharing capabilities (T588) ─────────────────────────────────────
+    // ── Sharing capability (T588) and the retired `unsharable` (T591) ───
 
     #[test]
-    fn sharing_capabilities_have_their_names_and_the_next_free_bits() {
+    fn share_has_its_name_and_bit_and_unsharable_is_no_capability() {
         assert_eq!(Capability::from_str("share").unwrap(), Capability::Share);
-        assert_eq!(Capability::from_str("unsharable").unwrap(), Capability::Unsharable);
         assert_eq!(Capability::Share.to_string(), "share");
-        assert_eq!(Capability::Unsharable.to_string(), "unsharable");
         assert_eq!(Capability::Share.to_bits(), bv_policy_core::CAP_SHARE);
-        assert_eq!(Capability::Unsharable.to_bits(), bv_policy_core::CAP_UNSHARABLE);
-        assert!(!Capability::Share.is_sql() && !Capability::Unsharable.is_sql());
-        // Every earlier capability keeps its bit (stored bitmaps are not
-        // persisted, but granting-policy maps and the core key on them).
-        let earlier = Capability::iter().filter(|c| !matches!(c, Capability::Share | Capability::Unsharable));
+        assert!(!Capability::Share.is_sql());
+        // `unsharable` names no capability any more; bit 22 stays reserved.
+        assert!(Capability::from_str("unsharable").is_err());
+        assert!(Capability::iter().all(|c| c.to_bits() & bv_policy_core::CAP_RESERVED_22 == 0));
+        // Every earlier capability keeps its bit (granting-policy maps and
+        // the core key on them).
+        let earlier = Capability::iter().filter(|c| *c != Capability::Share);
         assert!(earlier.map(|c| c.to_bits()).all(|b| b < Capability::Share.to_bits()));
-        // The last two in canonical (declaration) order.
         let names: Vec<String> = Capability::iter().map(|c| c.to_string()).collect();
-        assert_eq!(&names[names.len() - 2..], ["share", "unsharable"]);
+        assert_eq!(names.last().map(String::as_str), Some("share"));
     }
 
     #[test]
-    fn sharing_capabilities_parse_from_hcl_and_grant_nothing_else() {
-        let hcl = r#"path "secret/data/team/*" { capabilities = ["share"] }
-                 path "secret/data/hr/*" { capabilities = ["read", "unsharable"] }"#;
-        let policy = Policy::from_str(hcl).unwrap();
-        let team = policy.paths.iter().find(|p| p.path == "secret/data/team/").unwrap();
+    fn share_parses_from_hcl_and_grants_nothing_else() {
+        let policy = Policy::from_str(r#"path "secret/data/team/*" { capabilities = ["share"] }"#).unwrap();
+        let team = &policy.paths[0];
         assert_eq!(team.permissions.capabilities_bitmap, Capability::Share.to_bits());
         assert_eq!(team.capabilities, vec![Capability::Share]);
-        let hr = policy.paths.iter().find(|p| p.path == "secret/data/hr/").unwrap();
-        assert_eq!(hr.permissions.capabilities_bitmap, Capability::Read.to_bits() | Capability::Unsharable.to_bits());
         // `share` alone carries no read, list, update, create, delete or sudo bit.
         let plain = bv_policy_core::CAP_PROBE_ONLY | Capability::Deny.to_bits();
         assert_eq!(team.permissions.capabilities_bitmap & !plain, 0);
+        assert!(policy.retired_capabilities.is_empty());
+    }
+
+    /// Regression (T591, read-old): a policy stored by 0.53.0 naming
+    /// `unsharable` still parses, the word is dropped and recorded, and the
+    /// rule grants exactly what it would without it: nothing extra, no
+    /// refusal, no reserved bit.
+    #[test]
+    fn a_stored_unsharable_still_parses_and_has_no_effect() {
+        let old = r#"path "secret/data/hr/*" { capabilities = ["read", "share", "unsharable"] }
+                     path "secret/data/lock/*" { capabilities = ["unsharable"] }
+                     path "secret/data/plain/*" { capabilities = ["read"] }"#;
+        let policy = Policy::from_str(old).unwrap();
+        let hr = policy.paths.iter().find(|p| p.path == "secret/data/hr/").unwrap();
+        assert_eq!(hr.capabilities, vec![Capability::Read, Capability::Share]);
+        assert_eq!(hr.permissions.capabilities_bitmap, Capability::Read.to_bits() | Capability::Share.to_bits());
+        assert!(bv_policy_core::share_granted(hr.permissions.capabilities_bitmap), "nothing withholds `share` now");
+        // An `unsharable`-only rule is dropped whole: kept empty it would
+        // govern its path and hide a broader grant (T588 never let it).
+        assert!(policy.paths.iter().all(|p| p.path != "secret/data/lock/"));
+        for rule in &policy.paths {
+            assert_eq!(rule.permissions.capabilities_bitmap & bv_policy_core::CAP_RESERVED_22, 0, "{}", rule.path);
+        }
+        let mut retired = policy.retired_capabilities.clone();
+        retired.sort();
+        assert_eq!(
+            retired,
+            vec![
+                ("secret/data/hr/*".to_string(), "unsharable".to_string()),
+                ("secret/data/lock/*".to_string(), "unsharable".to_string()),
+            ]
+        );
+        assert_eq!(policy.raw, old, "the stored text is kept as written");
     }
 
     /// Stored policies written before T588 keep parsing to the same bitmap,
@@ -1051,7 +1155,8 @@ mod mod_policy_tests {
                     path "gone/*" { policy = "deny" }"#;
         let policy = Policy::from_str(legacy).unwrap();
         for rule in &policy.paths {
-            assert_eq!(rule.permissions.capabilities_bitmap & bv_policy_core::CAP_SHARE_ALL, 0, "{}", rule.path);
+            let sharing = bv_policy_core::CAP_SHARE | bv_policy_core::CAP_RESERVED_22;
+            assert_eq!(rule.permissions.capabilities_bitmap & sharing, 0, "{}", rule.path);
         }
         let old = policy.paths.iter().find(|p| p.path == "old/").unwrap();
         let sudo_expansion = [
@@ -1065,26 +1170,24 @@ mod mod_policy_tests {
         assert_eq!(old.permissions.capabilities_bitmap, sudo_expansion.iter().fold(0, |acc, c| acc | c.to_bits()));
     }
 
-    /// `deny` beside a sharing capability leaves exactly `deny`, as beside any
-    /// other; `share` and `unsharable` on one rule keep both bits and list
-    /// only `unsharable`.
+    /// `deny` beside `share` (or a stored `unsharable`) leaves exactly `deny`.
     #[test]
-    fn deny_and_unsharable_win_in_the_bitmap_and_the_listing() {
+    fn deny_wins_in_the_bitmap_and_the_listing() {
         let denied = Policy::from_str(r#"path "a/*" { capabilities = ["share", "unsharable", "deny"] }"#).unwrap();
         assert_eq!(denied.paths[0].permissions.capabilities_bitmap, Capability::Deny.to_bits());
-        let both = Policy::from_str(r#"path "a/*" { capabilities = ["read", "share", "unsharable"] }"#).unwrap();
+        let both = Policy::from_str(r#"path "a/*" { capabilities = ["read", "share"] }"#).unwrap();
         let bits = both.paths[0].permissions.capabilities_bitmap;
-        assert_eq!(bits & bv_policy_core::CAP_SHARE_ALL, bv_policy_core::CAP_SHARE_ALL);
-        assert_eq!(to_granting_capabilities(bits), vec!["read", "unsharable"]);
+        assert_eq!(to_granting_capabilities(bits), vec!["read", "share"]);
         assert_eq!(to_granting_capabilities(Capability::Share.to_bits()), vec!["share"]);
-        assert_eq!(to_granting_capabilities(Capability::Unsharable.to_bits()), vec!["unsharable"]);
-        assert!(!bv_policy_core::share_granted(bits));
+        assert!(to_granting_capabilities(bv_policy_core::CAP_RESERVED_22).is_empty());
+        assert!(bv_policy_core::share_granted(bits));
     }
 
     /// A misspelling refuses the whole policy and names itself, as for SQL.
+    /// Only the exact retired name is dropped; its variants are typos.
     #[test]
     fn a_misspelled_sharing_capability_refuses_the_policy() {
-        for typo in ["shared", "unshareable", "Share", "un_sharable"] {
+        for typo in ["shared", "unshareable", "Share", "un_sharable", "Unsharable"] {
             let hcl = format!(r#"path "secret/*" {{ capabilities = ["read", "{typo}"] }}"#);
             let err = Policy::from_str(&hcl).expect_err(typo).to_string();
             assert!(err.contains(typo), "{typo}: {err}");

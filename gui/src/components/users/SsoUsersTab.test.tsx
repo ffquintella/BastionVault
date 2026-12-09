@@ -289,3 +289,84 @@ describe("Users page tabs", () => {
     expect(screen.queryByRole("button", { name: "Create User" })).toBeNull();
   });
 });
+
+describe("SsoUsersTab — multi-factor (T590)", () => {
+  const KEY = { id: "Y3JlZC1pZA", label: "desk key", created: "2026-12-01T00:00:00Z", last_used: "" };
+
+  function mockDirectory(user: Record<string, unknown>) {
+    mockInvoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case "list_sso_users":
+          return Promise.resolve([user]);
+        case "get_ns_assignment":
+          return Promise.resolve({ namespaces: [] });
+        case "update_sso_user":
+          return Promise.resolve(user);
+        default:
+          return Promise.resolve(null);
+      }
+    });
+  }
+
+  it("shows the switch, the TOTP binding and the registered keys, never key material", async () => {
+    mockDirectory({ ...FELIPE, mfa_required: true, totp_mount: "totp/", totp_key: "felipe", fido2_credentials: [KEY] });
+    renderWithProviders(<SsoUsersTab availableNamespaces={[]} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+
+    expect(screen.getByRole("switch", { name: "Require MFA" })).toBeChecked();
+    expect(screen.getByLabelText("TOTP mount")).toHaveValue("totp/");
+    expect(screen.getByLabelText("TOTP key")).toHaveValue("felipe");
+    expect(screen.getByTestId(`sso-fido2-${KEY.id}`)).toHaveTextContent("desk key");
+  });
+
+  it("saves only the second-factor changes, the TOTP binding as a pair", async () => {
+    mockDirectory(FELIPE);
+    renderWithProviders(<SsoUsersTab availableNamespaces={[]} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+
+    expect(screen.getByRole("switch", { name: "Require MFA" })).not.toBeChecked();
+    await userEvent.click(screen.getByRole("switch", { name: "Require MFA" }));
+    await userEvent.type(screen.getByLabelText("TOTP mount"), "totp");
+    await userEvent.type(screen.getByLabelText("TOTP key"), "felipe");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(calls("update_sso_user")).toHaveLength(1));
+    expect(calls("update_sso_user")[0][1]).toEqual({
+      mount: "oidc/",
+      username: FELIPE.username,
+      mfaRequired: true,
+      totpMount: "totp",
+      totpKey: "felipe",
+    });
+  });
+
+  it("refuses half a TOTP binding instead of saving it", async () => {
+    mockDirectory(FELIPE);
+    renderWithProviders(<SsoUsersTab availableNamespaces={[]} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+
+    await userEvent.type(screen.getByLabelText("TOTP mount"), "totp");
+    expect(screen.getByText(/Set both the TOTP mount and the key name/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("revokes a key on save and can undo the mark first", async () => {
+    mockDirectory({ ...FELIPE, mfa_required: true, fido2_credentials: [KEY] });
+    renderWithProviders(<SsoUsersTab availableNamespaces={[]} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+
+    await userEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(screen.getByText(/1 key will be revoked when you save/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Keep" }));
+    expect(screen.queryByText(/will be revoked/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(calls("update_sso_user")).toHaveLength(1));
+    expect(calls("update_sso_user")[0][1]).toEqual({
+      mount: "oidc/",
+      username: FELIPE.username,
+      revokeFido2: [KEY.id],
+    });
+  });
+});

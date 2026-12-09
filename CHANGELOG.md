@@ -63,10 +63,25 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### SSO users: second factor
+
+- **Require a second factor for an SSO user from Users → SSO Users → Edit → Multi-factor: an OIDC or SAML sign-in then gets its token only after a TOTP code or a security key** (T590, S125, S123)
+  -- Bind a TOTP key (engine mount and key name) or let the user enroll a security key: with MFA required and no factor, the next sign-in asks the user to register a key and then sign with it. The IdP login is parked for 5 minutes under a single-use `mfa_token` that is not a vault token; five wrong factors end it, a used TOTP code is refused for 15 minutes and a security key's counter may never go back. Every SSO mount gains `v2/mfa/totp`, `v2/mfa/fido2/{begin,complete}`, `v2/mfa/fido2/register/{begin,complete}` (no token needed) and an admin `v2/mfa/config` for the mount's FIDO2 relying party, which security keys require. `POST /v2/sys/sso/users/{oidc|saml}/{name}` takes `mfa_required`, `totp_mount` + `totp_key` and `revoke_fido2`, and a read lists each key's id, label and dates, never its public key. A configured factor that cannot be checked (TOTP engine not loaded, no relying party) refuses the sign-in instead of skipping it. Upgrade note: a node older than this release ignores the setting, so turn it on once every node is upgraded; first-key enrollment trusts whoever completes the user's IdP login. The desktop app shows the second step after the browser sign-in; `bvault login` explains a held login.
+
+#### Sharing rules and item locks
+
+- **Decide whether items may be shared with sharing rules (`v2/sys/sharing-rules`) and per-item locks (`v2/identity/sharing/locks/...`), which bind everyone, root, owners and administrators included** (T591, S126, S33, S124)
+  -- A rule matches the target being shared by a policy-style path glob (every kv-v2 form of a secret, `resources/resources/<n>`, `files/files/<id>`, `resource-group/groups/<n>`, namespace-qualified) and says `deny`, `allow` or `restrict` (`allowed_grantees`, `max_capabilities`, `require_expiry`, `max_ttl`). Any `deny` or a lock refuses a new or changed share with a 403 naming the rule or the lock; `restrict` rules accumulate (lists intersected, the shortest `max_ttl`); `allow` is neutral and never overrides a `deny`, so a child namespace can only add stricter rules. Rules are written in HCL (`sharing_rule "<name>" { match { path = ... } ... }`) or JSON, per namespace, by a holder of `sudo` on the route; every write and delete is recorded in the share history. The owner or an administrator locks or unlocks one item; locks are recorded too, cleared when the item is deleted, moved when it is renamed, and carried to the copy by a namespace transfer. A share of an asset group meets the rules and locks of its current members. Listing, reading and revoking shares are never refused, and existing shares are kept and keep working: the Permission Validator lists those a rule or lock would refuse now (`share_violations`), the rules reaching each mount (`sharing_rules`) and per-path checks (`share_paths` → `share_checks`). GUI: Admin → Sharing rules, a lock toggle and status line in every Sharing panel. Upgrade note: there is no write gate; a 0.53.x node neither reads nor enforces rules or locks, so write them once every node runs this release.
+
 #### Secrets page
 
 - **Browse KV secrets as a collapsible folder tree, see at a glance who owns each secret and whether it is shared, tag secrets and search them by name or tag** (T587, S23)
   -- Folders open and close in place and load on first open; each secret shows an owner icon (you / someone else / unowned) and a shared-or-private icon. Tags are added in the secret's detail panel (or when creating it) and stored on the KV v2 secret's metadata through `write` on `metadata/<name>` with a `tags` list — trimmed, lower-cased, deduplicated, at most 32 tags of 48 characters; they never create a version. The search box matches the secret's path (folder names included) and its tags, and opens the folders that lead to a match; clicking a tag in the tree searches for it. KV v1 mounts have no metadata record, so tags are offered on KV v2 only.
+
+#### Policies: generate test cases
+
+- **Click Helper on a policy's Validate & test tab to add allow and deny test cases generated from its path rules** (T589, S44)
+  -- Each listed capability is expected `allow` on the rule's path (every case of a rule carrying `deny` expects `deny`), each probe capability the rule does not list is expected `deny`, and a few paths no rule matches are expected `deny` for read, update and delete; `*` and `+` become a sample segment. A case is proposed only when the client preview agrees, so a broader or more specific overlapping rule never yields a wrong expectation. The cases are appended as editable rows (note `helper`), skipping any path and capability already in the list, up to 200 per click; nothing is saved or run until you use Run and Save cases. Group- or scope-gated rules are left out, since the preview cannot evaluate them.
 
 #### Sharing: `share` and `unsharable` policy capabilities
 
@@ -449,6 +464,11 @@ EXAMPLE ENTRY:
 - Run `bvault hsm-gateway --config gateway.hcl` on a host with a YubiHSM 2 to expose its localhost `yubihsm-connector` to vault nodes over mutual TLS: only TLS 1.3 clients whose certificate chains to `client_ca_file` and carries a DNS SAN exactly equal to one of `allowed_clients` get through; each client may have one request in flight and `max_rps_per_client` requests per second (default 50); only `POST /connector/api` (3–3139-byte body) and `GET /connector/status` are forwarded, bodies verbatim and client headers dropped, with a 5 s connector timeout; chunked, duplicated-length, pipelined and other malformed requests are refused before reaching the connector; a non-loopback `connector`, an empty or invalid `allowed_clients` or an unknown field stops the command at startup; logs name the peer and client and never contain a request or response body. The node-side loopback relay ships in the new `bv-hsm-link` crate but is not used by the HSM seal yet, so a `yubihsm2` pool is still refused (T454, S114)
 
 ### Changed
+
+#### Sharing: `unsharable` leaves user policies
+
+- **Stop accepting the `unsharable` policy capability: a stored policy naming it still loads and the word has no effect; a new or updated policy naming it is refused with a 400 pointing at sharing rules** (T591, S126, S33, S44)
+  -- Policies are bound to principals, so "nobody may share this" now lives on the data: write a `deny` sharing rule for each path an `unsharable` rule named. A policy read, the policy dry-run and the Permission Validator warn about a stored `unsharable`; an `unsharable`-only rule is dropped whole so it hides no broader grant, as before. `share` is unchanged. The policy editor no longer offers `unsharable` and its lint marks it as an error. Capability bit 22 is reserved and never reused. Upgrade note: while a 0.53.x node is in the cluster it still enforces `unsharable` in the policies this release ignores.
 
 #### TLS: TLS 1.3 with post-quantum key exchange is mandatory between the GUI, the CLI and the server
 

@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
 import { Button, Card, Input, Select, Badge, CollapsibleSection } from "./ui";
-import { parsePolicyHcl, lintPolicyModel, ALL_CAPABILITIES, type LintFinding } from "../lib/policyHcl";
+import {
+  parsePolicyHcl,
+  lintPolicyModel,
+  generateHelperCases,
+  HELPER_MAX_CASES,
+  ALL_CAPABILITIES,
+  type LintFinding,
+} from "../lib/policyHcl";
 import { explainSqlCheck } from "../lib/sqlPrivileges";
 import * as api from "../lib/api";
 import { extractError } from "../lib/error";
@@ -89,6 +96,7 @@ export function PolicyValidatorPanel({ name, hcl, savedCases, onSavedCasesChange
   const [rows, setRows] = useState<Row[]>([]);
   const [running, setRunning] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [helperMsg, setHelperMsg] = useState<string | null>(null);
 
   // Seed editable rows from the saved cases whenever they change.
   useEffect(() => {
@@ -106,6 +114,31 @@ export function PolicyValidatorPanel({ name, hcl, savedCases, onSavedCasesChange
   function addRow() {
     setRows([...rows, emptyRow()]);
   }
+  const helperBlocks = parsed.ok ? parsed.model.blocks : [];
+  const helperDisabledReason = !parsed.ok
+    ? "Fix the policy's parse errors first"
+    : helperBlocks.length === 0
+      ? "The policy has no path rules to generate cases from"
+      : undefined;
+
+  /**
+   * Append generated cases to the editable list. Nothing is saved or run: the
+   * operator reviews, edits, runs and saves them with the usual buttons.
+   */
+  function addHelperCases() {
+    const existing = rows.filter((r) => r.path.trim());
+    const res = generateHelperCases(helperBlocks, existing);
+    if (res.cases.length) {
+      // A lone untouched blank row is the placeholder, not a case to keep.
+      const kept = rows.filter((r) => r.path.trim() || r.note?.trim() || r.expect_key || r.expect_value);
+      setRows([...kept, ...res.cases.map((c): Row => ({ ...c }))]);
+    }
+    let msg = `Added ${res.cases.length} case${res.cases.length === 1 ? "" : "s"} (${res.allow} allow, ${res.deny} deny); ${res.duplicates} skipped as duplicates`;
+    if (res.skipped) msg += `; ${res.skipped} left out because the preview could not confirm them`;
+    if (res.truncated) msg += `; truncated at ${HELPER_MAX_CASES} cases, click Helper again for the rest`;
+    setHelperMsg(msg);
+  }
+
   function removeRow(i: number) {
     setRows(rows.filter((_, idx) => idx !== i));
   }
@@ -241,6 +274,15 @@ export function PolicyValidatorPanel({ name, hcl, savedCases, onSavedCasesChange
                 {passed} / {run.length} pass
               </span>
             )}
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={addHelperCases}
+              disabled={helperDisabledReason !== undefined}
+              title={helperDisabledReason ?? "Generate allow/deny cases from the policy's rules and add them below"}
+            >
+              Helper
+            </Button>
             <Button size="sm" variant="secondary" onClick={runAll} disabled={running}>
               {running ? "Running…" : "Run"}
             </Button>
@@ -267,6 +309,12 @@ export function PolicyValidatorPanel({ name, hcl, savedCases, onSavedCasesChange
           <strong>narrowed</strong> and names the policy whose rule won. The fix is usually to restate that exact path
           in this policy — identical path strings do merge.
         </p>
+        {helperMsg && (
+          <p className="mb-3 min-w-0 break-words text-xs text-[var(--color-text-muted)]" data-testid="helper-message">
+            {helperMsg}. The expectations come from the client-side preview: review them, then Run for the authoritative
+            verdict and Save cases to keep them.
+          </p>
+        )}
         <div className="space-y-3">
           {rows.map((r, i) => (
             <div

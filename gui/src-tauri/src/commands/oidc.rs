@@ -35,7 +35,6 @@ use serde_json::{Map, Value};
 use tauri::{async_runtime, State};
 
 use crate::{
-    commands::auth::LoginResponse,
     error::CommandError,
     preferences::OidcCallbackPrefs,
     state::{AppState, OidcLoginSession},
@@ -176,18 +175,27 @@ async fn wait_for_idp_redirect(
     Ok((mount, params))
 }
 
-/// POST `{code, state}` to the vault's `callback` and return the `auth`
-/// object it answers with.
+/// What the vault's `callback` answered: a token, or (T590) a login held for
+/// its second factor.
+enum CallbackOutcome {
+    Auth(Map<String, Value>),
+    Mfa(SsoMfaChallenge),
+}
+
+/// POST `{code, state}` to the vault's `callback`.
 async fn vault_callback(
     state: &State<'_, AppState>,
     mount: &str,
     params: &OidcCallback,
-) -> Result<Map<String, Value>, String> {
+) -> Result<CallbackOutcome, String> {
     let mut body = Map::new();
     body.insert("state".into(), Value::String(params.state.clone()));
     body.insert("code".into(), Value::String(params.code.clone()));
     let path = format!("auth/{mount}/callback");
     let resp = dispatch_vault_write(state, &path, body).await.map_err(|e| format!("oidc: {path}: {e}"))?;
+    if let Some(challenge) = mfa_challenge(mount, &resp) {
+        return Ok(CallbackOutcome::Mfa(challenge));
+    }
 
     // The vault's `callback` handler returns an `Auth` embedded in
     // the response envelope. In the logical layer that's
@@ -196,38 +204,95 @@ async fn vault_callback(
     resp.get("auth")
         .and_then(|v| v.as_object())
         .cloned()
+        .map(CallbackOutcome::Auth)
         .ok_or_else(|| "oidc: vault response missing `auth` — callback may have failed".to_string())
 }
 
-/// Block (up to `timeout_secs`) waiting for the IdP to redirect
-/// back to our loopback, then POST `{code, state}` to the vault's
-/// `callback`. On success, the vault returns an `Auth` with a
-/// ready-to-use `client_token`, which we stash into `AppState` and
-/// hand back to the frontend.
-#[tauri::command]
-pub async fn oidc_login_complete(
-    state: State<'_, AppState>,
-    session_id: String,
-    timeout_secs: Option<u64>,
-) -> Result<LoginResponse, String> {
-    let timeout = Duration::from_secs(timeout_secs.unwrap_or(300));
-    let (mount, params) = wait_for_idp_redirect(&state, &session_id, timeout).await?;
-    let auth_obj = vault_callback(&state, &mount, &params).await?;
+/// T590: the second factor an SSO login is held for. `mfa_token` is the
+/// single-use id the `v2/mfa/*` steps take; it is not a vault token.
+#[derive(Debug, Serialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoMfaChallenge {
+    pub mount: String,
+    pub mfa_token: String,
+    pub factors: Vec<String>,
+    pub needs_enrollment: bool,
+    pub username: String,
+    pub expires_in: u64,
+}
+
+/// The callback's "second factor owed" reply, or `None` for anything else.
+fn mfa_challenge(mount: &str, resp: &Map<String, Value>) -> Option<SsoMfaChallenge> {
+    if resp.contains_key("auth") || resp.get("mfa_required").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let mfa_token = resp.get("mfa_token").and_then(Value::as_str).filter(|t| !t.is_empty())?.to_string();
+    Some(SsoMfaChallenge {
+        mount: mount.to_string(),
+        mfa_token,
+        factors: resp
+            .get("factors")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        needs_enrollment: resp.get("needs_enrollment").and_then(Value::as_bool).unwrap_or(false),
+        username: resp.get("username").and_then(Value::as_str).unwrap_or_default().to_string(),
+        expires_in: resp.get("expires_in").and_then(Value::as_u64).unwrap_or(0),
+    })
+}
+
+/// `(client_token, policies)` of a login's `auth` object.
+pub(crate) fn token_from_auth(auth_obj: &Map<String, Value>) -> Result<(String, Vec<String>), String> {
     let client_token = auth_obj
         .get("client_token")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "oidc: vault response missing `client_token`".to_string())?
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "vault response missing `client_token`".to_string())?
         .to_string();
     let policies: Vec<String> = auth_obj
         .get("policies")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|p| p.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_else(|| vec!["default".to_string()]);
+    Ok((client_token, policies))
+}
+
+/// An SSO sign-in's outcome: a token, or (T590) a second factor still owed,
+/// which the frontend finishes through the `sso_mfa_*` commands.
+#[derive(Debug, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoLoginResult {
+    pub token: Option<String>,
+    pub policies: Vec<String>,
+    pub mfa: Option<SsoMfaChallenge>,
+}
+
+/// Block (up to `timeout_secs`) waiting for the IdP to redirect
+/// back to our loopback, then POST `{code, state}` to the vault's
+/// `callback`. On success, the vault returns an `Auth` with a
+/// ready-to-use `client_token`, which we stash into `AppState` and
+/// hand back to the frontend — or (T590) holds the login for a second
+/// factor, which is returned as `mfa` and nothing is stored.
+#[tauri::command]
+pub async fn oidc_login_complete(
+    state: State<'_, AppState>,
+    session_id: String,
+    timeout_secs: Option<u64>,
+) -> Result<SsoLoginResult, String> {
+    let timeout = Duration::from_secs(timeout_secs.unwrap_or(300));
+    let (mount, params) = wait_for_idp_redirect(&state, &session_id, timeout).await?;
+    let auth_obj = match vault_callback(&state, &mount, &params).await? {
+        CallbackOutcome::Auth(a) => a,
+        CallbackOutcome::Mfa(challenge) => {
+            return Ok(SsoLoginResult { token: None, policies: Vec::new(), mfa: Some(challenge) });
+        }
+    };
+    let (client_token, policies) = token_from_auth(&auth_obj).map_err(|e| format!("oidc: {e}"))?;
 
     // Persist into state for the rest of the GUI to use.
     *state.token.lock().await = Some(client_token.clone());
 
-    Ok(LoginResponse { token: client_token, policies })
+    Ok(SsoLoginResult { token: Some(client_token), policies, mfa: None })
 }
 
 // ── SSO test login (Settings → SSO providers → Test) ───────────────
@@ -386,7 +451,30 @@ pub async fn oidc_test_complete(
     )];
 
     let auth = match vault_callback(&state, &mount, &params).await {
-        Ok(a) => a,
+        Ok(CallbackOutcome::Auth(a)) => a,
+        Ok(CallbackOutcome::Mfa(challenge)) => {
+            // T590: the vault accepted the login and held it; the test does
+            // not run the second factor, so no token exists to inspect.
+            steps.push(step(
+                "Token exchange, ID-token and role checks",
+                "ok",
+                "The provider and the role accepted the login.",
+            ));
+            steps.push(step(
+                "Second factor",
+                "warn",
+                format!(
+                    "This user must pass a second factor ({}) before a token is issued. The test stops here; \
+                     no token was minted.",
+                    if challenge.needs_enrollment {
+                        "enroll a security key".to_string()
+                    } else {
+                        challenge.factors.join(", ")
+                    }
+                ),
+            ));
+            return Ok(SsoTestReport { ok: true, steps, display_name: challenge.username, ..Default::default() });
+        }
         Err(e) => {
             steps.push(step("Token exchange, ID-token and role checks", "fail", e));
             return Ok(failed(steps));
@@ -608,7 +696,7 @@ fn respond_ok(stream: &mut TcpStream) -> std::io::Result<()> {
 /// The oidc/auth_url + oidc/callback endpoints are marked `unauth`
 /// on the backend, so we explicitly pass an empty token rather
 /// than leaking whatever's in `state.token`.
-async fn dispatch_vault_write(
+pub(crate) async fn dispatch_vault_write(
     state: &State<'_, AppState>,
     path: &str,
     body: Map<String, Value>,
@@ -732,6 +820,23 @@ mod tests {
         assert_eq!(status("Vault policies granted"), "fail");
         assert_eq!(status("User claim resolved"), "warn");
         assert_eq!(status("Groups received"), "info");
+    }
+
+    #[test]
+    fn a_held_login_becomes_an_mfa_challenge_and_a_token_reply_does_not() {
+        let held = auth(serde_json::json!({
+            "mfa_required": true, "mfa_token": "bvmfa_abc", "factors": ["fido2", "totp"],
+            "needs_enrollment": false, "username": "alice", "expires_in": 300
+        }));
+        let c = mfa_challenge("okta", &held).unwrap();
+        assert_eq!(c.mount, "okta");
+        assert_eq!(c.mfa_token, "bvmfa_abc");
+        assert_eq!(c.factors, vec!["fido2", "totp"]);
+        assert_eq!((c.username.as_str(), c.expires_in, c.needs_enrollment), ("alice", 300, false));
+        // A token reply, or a held reply without an id, is not a challenge.
+        assert!(mfa_challenge("okta", &auth(serde_json::json!({ "auth": { "client_token": "t" } }))).is_none());
+        assert!(mfa_challenge("okta", &auth(serde_json::json!({ "mfa_required": true }))).is_none());
+        assert!(mfa_challenge("okta", &auth(serde_json::json!({ "mfa_required": false, "mfa_token": "x" }))).is_none());
     }
 
     #[test]

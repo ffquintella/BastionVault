@@ -474,10 +474,10 @@ mod tests {
         assert_eq!(SQL_CAPS.iter().fold(0, |all, bit| all | bit), ALL_SQL);
         assert_eq!(ALL_SQL.count_ones(), 11);
         assert_eq!(ALL_SQL & ((CAP_CONNECT << 1) - 1), 0);
-        // The public masks T9 is stated over are exactly these bits, plus the
-        // sharing pair above them (T588).
+        // The public masks T9 is stated over are exactly these bits, plus
+        // `share` above them (T588; `unsharable` left with T591).
         assert_eq!(crate::CAP_SQL_ALL, ALL_SQL);
-        assert_eq!(crate::CAP_PROBE_ONLY, ALL_SQL | CAP_CONNECT | crate::CAP_SHARE_ALL);
+        assert_eq!(crate::CAP_PROBE_ONLY, ALL_SQL | CAP_CONNECT | crate::CAP_SHARE);
         for op in PLAIN_OPS {
             assert_eq!(op.required_capability().unwrap() & crate::CAP_PROBE_ONLY, 0, "{op:?}");
         }
@@ -599,18 +599,30 @@ mod tests {
         }
     }
 
-    // ── Sharing capabilities (T588, features/per-user-scoping.md §5) ────
+    // ── Sharing capability (T588, features/per-user-scoping.md §5) ─────
 
-    /// `share`, `unsharable` and both together.
-    const SHARE_SETS: [u32; 3] = [crate::CAP_SHARE, crate::CAP_UNSHARABLE, crate::CAP_SHARE_ALL];
+    /// `share`, the one sharing capability left in policies (T591).
+    const SHARE_SETS: [u32; 1] = [crate::CAP_SHARE];
 
     #[test]
-    fn the_sharing_bits_are_the_two_above_the_sql_bits() {
+    fn the_share_bit_is_the_one_above_the_sql_bits() {
         assert_eq!(crate::CAP_SHARE, 1 << 21);
-        assert_eq!(crate::CAP_UNSHARABLE, 1 << 22);
-        assert_eq!(crate::CAP_SHARE_ALL & (ALL_SQL | CAP_CONNECT | ((CAP_CONNECT << 1) - 1)), 0);
+        assert_eq!(crate::CAP_SHARE & (ALL_SQL | CAP_CONNECT | ((CAP_CONNECT << 1) - 1)), 0);
         for op in PLAIN_OPS {
-            assert_eq!(op.required_capability().unwrap() & crate::CAP_SHARE_ALL, 0, "{op:?}");
+            assert_eq!(op.required_capability().unwrap() & crate::CAP_SHARE, 0, "{op:?}");
+        }
+    }
+
+    /// Bit 22 was `unsharable` (T588) and is reserved since T591: no
+    /// capability, mask or operation may carry it again.
+    #[test]
+    fn bit_22_stays_reserved() {
+        assert_eq!(crate::CAP_RESERVED_22, 1 << 22);
+        let named = ((CAP_CONNECT << 1) - 1) | ALL_SQL | crate::CAP_SHARE;
+        assert_eq!(named & crate::CAP_RESERVED_22, 0);
+        assert_eq!(crate::CAP_PROBE_ONLY & crate::CAP_RESERVED_22, 0);
+        for op in PLAIN_OPS {
+            assert_eq!(op.required_capability().unwrap() & crate::CAP_RESERVED_22, 0, "{op:?}");
         }
     }
 
@@ -660,25 +672,20 @@ mod tests {
         }
     }
 
-    /// `unsharable` wins over `share` in one bitmap; an applying deny leaves
-    /// neither; `share` alone grants it.
+    /// An applying deny leaves no `share`; `share` alone grants it. Nothing
+    /// in a policy refuses sharing any more (T591): the bit 22 that was
+    /// `unsharable` does not withhold `share`.
     #[test]
-    fn unsharable_and_deny_win_over_share() {
+    fn deny_wins_over_share() {
         assert!(crate::share_granted(crate::CAP_SHARE));
         assert!(crate::share_granted(crate::CAP_SHARE | CAP_READ | CAP_SUDO));
-        assert!(!crate::share_granted(crate::CAP_SHARE_ALL));
-        assert!(!crate::share_granted(crate::CAP_UNSHARABLE));
         assert!(!crate::share_granted(crate::CAP_SHARE | CAP_DENY));
         assert!(!crate::share_granted(CAP_READ | crate::CAP_UPDATE | CAP_SUDO));
+        assert!(!crate::share_granted(crate::CAP_RESERVED_22));
         // A layered deny wipes a governing `share` in a probe.
         let rules = [(SQL_ROOT, crate::CAP_SHARE, Via::Ungated), (SQL_OBJECT, CAP_DENY, Via::Scoped)];
         let (d, _) = decide_sql(&rules, SQL_OBJECT, true);
         assert_eq!(d, DENIED);
-        assert!(!crate::share_granted(d.caps));
-        // A layered `unsharable` is OR'd in beside a governing `share`.
-        let rules = [(SQL_ROOT, crate::CAP_SHARE, Via::Ungated), (SQL_OBJECT, crate::CAP_UNSHARABLE, Via::Gated)];
-        let (d, _) = decide_sql(&rules, SQL_OBJECT, true);
-        assert_eq!(d.caps, crate::CAP_SHARE_ALL);
         assert!(!crate::share_granted(d.caps));
     }
 

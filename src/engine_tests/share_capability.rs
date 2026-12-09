@@ -1,5 +1,6 @@
-//! The `share` and `unsharable` policy capabilities (T588): who may create and
-//! manage the shares of a KV secret, through real tokens and the share API.
+//! The `share` policy capability (T588): who may create and manage the shares
+//! of a KV secret, through real tokens and the share API; and the retired
+//! `unsharable` (T591): stored policies still load, new writes are refused.
 
 use std::sync::Arc;
 
@@ -48,7 +49,7 @@ async fn list(core: &Arc<Core>, token: &str, target: &str) -> Reply {
     send(core, token, 1, Operation::List, &route, None, json!({})).await
 }
 
-async fn read(core: &Arc<Core>, token: &str, name: &str) -> Reply {
+async fn read_secret(core: &Arc<Core>, token: &str, name: &str) -> Reply {
     send(core, token, 1, Operation::Read, &format!("secret/data/{name}"), None, json!({})).await
 }
 
@@ -88,10 +89,10 @@ async fn a_non_owner_shares_only_with_share_and_only_what_it_holds() {
     put_secret(&core, &alice, "other/x").await;
 
     refused(grant(&core, &eve, "secret/team/db", &carol_id, &["read"]).await, "eve, no share", &["`share`"]);
-    assert!(is_denied(&read(&core, &carol, "team/db").await), "carol before any share");
+    assert!(is_denied(&read_secret(&core, &carol, "team/db").await), "carol before any share");
 
     ok(grant(&core, &dan, "secret/team/db", &carol_id, &["read"]).await, "dan delegates read");
-    ok(read(&core, &carol, "team/db").await, "carol reads through dan's share");
+    ok(read_secret(&core, &carol, "team/db").await, "carol reads through dan's share");
     let listed = ok(list(&core, &dan, "secret/team/db").await, "dan lists the target's shares");
     let entries = listed.and_then(|r| r.data).and_then(|d| d.get("entries").cloned()).unwrap_or(Value::Null);
     assert_eq!(entries.as_array().map(Vec::len), Some(1), "{entries}");
@@ -100,50 +101,64 @@ async fn a_non_owner_shares_only_with_share_and_only_what_it_holds() {
     refused(escalation, "dan grants update he lacks", &["not held", "update"]);
     refused(grant(&core, &dan, "secret/other/x", &carol_id, &["read"]).await, "dan on a sibling", &["`share`"]);
 
-    assert!(is_denied(&read(&core, &sid, "team/db").await), "share alone does not read");
+    assert!(is_denied(&read_secret(&core, &sid, "team/db").await), "share alone does not read");
     refused(grant(&core, &sid, "secret/team/db", &carol_id, &["read"]).await, "sid holds no read", &["not held"]);
 
     // The owner is unbounded, as before.
     ok(grant(&core, &alice, "secret/team/db", &carol_id, &["read", "update"]).await, "alice grants update");
     ok(revoke(&core, &dan, "secret/team/db", &carol_id).await, "dan revokes");
-    assert!(is_denied(&read(&core, &carol, "team/db").await), "carol after the revoke");
+    assert!(is_denied(&read_secret(&core, &carol, "team/db").await), "carol after the revoke");
 }
 
-/// `unsharable` refuses a new or changed share from the owner and from a
-/// `share` holder, explicitly; existing shares keep working and can still be
-/// listed and revoked; root is not bound.
+/// Regression (T591): a policy 0.53.0 stored with `unsharable` still loads,
+/// grants exactly what it did otherwise and refuses nothing (the owner and a
+/// `share` holder under it share as without it), its read carries a
+/// deprecation warning, and writing a policy that names it is refused with a
+/// 400 pointing at sharing rules.
 #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
-async fn unsharable_refuses_new_shares_and_keeps_existing_ones() {
+async fn a_stored_unsharable_has_no_effect_and_new_writes_are_refused() {
+    use std::str::FromStr;
+
+    use crate::modules::policy::{Policy, PolicyModule};
+
     let (_bvault, core, root) = vault("share_capability_unsharable").await;
-    write_policy(&core, &root, "lock", r#"path "secret/data/hr/*" { capabilities = ["unsharable"] }"#).await;
-    write_policy(&core, &root, "hr-delegate", r#"path "secret/data/hr/*" { capabilities = ["read", "share"] }"#).await;
-    let (alice, _) = login(&core, &root, "alice", "secret-author,default,sharer").await;
+    let lock = r#"path "secret/data/hr/*" { capabilities = ["unsharable"] }"#;
+    let delegate = r#"path "secret/data/hr/*" { capabilities = ["read", "share", "unsharable"] }"#;
+    for (name, hcl) in [("lock", lock), ("hr-delegate", delegate)] {
+        let r = send(
+            &core,
+            &root,
+            1,
+            Operation::Write,
+            &format!("sys/policies/acl/{name}"),
+            None,
+            json!({ "policy": hcl }),
+        )
+        .await;
+        match r {
+            Err(RvError::ErrResponseStatus(400, m)) => {
+                assert!(m.contains("unsharable") && m.contains("sharing rules"), "{m}")
+            }
+            other => panic!("{name}: expected 400, got {other:?}"),
+        }
+        // As 0.53.0 stored it.
+        let store = core.module_manager().get_module::<PolicyModule>("policy").unwrap().policy_store.load_full();
+        let mut stored = Policy::from_str(hcl).unwrap();
+        stored.name = name.to_string();
+        store.set_policy(stored).await.unwrap();
+    }
+    let read = ok(send(&core, &root, 1, Operation::Read, "sys/policies/acl/lock", None, json!({})).await, "read lock");
+    let read = read.expect("a response");
+    assert!(read.warnings.iter().any(|w| w.contains("unsharable") && w.contains("no effect")), "{:?}", read.warnings);
+    assert_eq!(read.data.as_ref().and_then(|d| d.get("policy")).and_then(Value::as_str), Some(lock), "kept as written");
+
+    let (alice, _) = login(&core, &root, "alice", "secret-author,default,sharer,lock").await;
     let (carol, carol_id) = login(&core, &root, "carol", "default").await;
     let (_, dave_id) = login(&core, &root, "dave", "default").await;
     put_secret(&core, &alice, "hr/pay").await;
-    ok(grant(&core, &alice, "secret/hr/pay", &carol_id, &["read"]).await, "a share made before the lock");
-
-    // Alice's next session carries the lock.
-    let (alice, _) = login(&core, &root, "alice", "secret-author,default,sharer,lock").await;
-    let words = ["unsharable", "secret/data/hr/pay"];
-    refused(grant(&core, &alice, "secret/hr/pay", &dave_id, &["read"]).await, "owner, new share", &words);
-    refused(grant(&core, &alice, "secret/hr/pay", &carol_id, &["read", "update"]).await, "owner, change", &words);
-    ok(read(&core, &alice, "hr/pay").await, "the lock takes nothing but sharing from the owner");
-
-    // A `share` holder under the same lock: `unsharable` wins over `share`.
+    ok(grant(&core, &alice, "secret/hr/pay", &carol_id, &["read"]).await, "the owner under the old lock");
+    ok(read_secret(&core, &carol, "hr/pay").await, "carol reads the share");
     let (dora, _) = login(&core, &root, "dora", "default,sharer,hr-delegate,lock").await;
-    refused(grant(&core, &dora, "secret/hr/pay", &dave_id, &["read"]).await, "share + unsharable", &words);
-    let (hal, _) = login(&core, &root, "hal", "default,sharer,hr-delegate").await;
-    ok(grant(&core, &hal, "secret/hr/pay", &dave_id, &["read"]).await, "the same delegate without the lock");
-
-    // The existing share still works, and the owner can still clean up.
-    ok(read(&core, &carol, "hr/pay").await, "carol keeps her existing share");
-    let listed = ok(list(&core, &alice, "secret/hr/pay").await, "owner lists under the lock");
-    let entries = listed.and_then(|r| r.data).and_then(|d| d.get("entries").cloned()).unwrap_or(Value::Null);
-    assert_eq!(entries.as_array().map(Vec::len), Some(2), "{entries}");
-    ok(revoke(&core, &alice, "secret/hr/pay", &carol_id).await, "owner revokes under the lock");
-    assert!(is_denied(&read(&core, &carol, "hr/pay").await), "carol after the revoke");
-
-    // Root is bound by nothing, as with `deny`.
-    ok(grant(&core, &root, "secret/hr/pay", &carol_id, &["read"]).await, "root shares under the lock");
+    ok(grant(&core, &dora, "secret/hr/pay", &dave_id, &["read"]).await, "a share holder under the old lock");
+    ok(read_secret(&core, &dora, "hr/pay").await, "the old rule's read still holds");
 }

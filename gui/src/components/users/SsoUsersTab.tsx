@@ -45,6 +45,32 @@ type LoadState =
 /** A record's assigned policies; a server that predates them sends none. */
 const assignedPolicies = (u: SsoUserInfo) => u.policies ?? [];
 
+/** `totp/` and `totp` name the same mount; compare without the slash. */
+const bareMount = (m: string) => m.trim().replace(/\/+$/, "");
+
+/**
+ * The second-factor part of an edit (T590), or an error to show instead of
+ * saving. Only what changed is sent; the TOTP binding travels as a pair.
+ */
+export function mfaChanges(
+  u: SsoUserInfo,
+  form: { mfaRequired: boolean; totpMount: string; totpKey: string; revoked: string[] },
+): { changes: api.SsoUserChanges; error: string | null } {
+  const changes: api.SsoUserChanges = {};
+  const mount = form.totpMount.trim();
+  const key = form.totpKey.trim();
+  if ((mount === "") !== (key === "")) {
+    return { changes, error: "Set both the TOTP mount and the key name, or clear both." };
+  }
+  if (form.mfaRequired !== (u.mfa_required ?? false)) changes.mfaRequired = form.mfaRequired;
+  if (bareMount(mount) !== bareMount(u.totp_mount ?? "") || key !== (u.totp_key ?? "")) {
+    changes.totpMount = mount;
+    changes.totpKey = key;
+  }
+  if (form.revoked.length > 0) changes.revokeFido2 = form.revoked;
+  return { changes, error: null };
+}
+
 /**
  * The Users page's "SSO Users" tab: people who signed in through an OIDC or
  * SAML provider (`v2/sys/sso/users`). Records are created by the sign-in
@@ -65,6 +91,11 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
   const [loadedNamespaces, setLoadedNamespaces] = useState<string[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState<SsoUserInfo | null>(null);
+  // T590: the second factor.
+  const [mfaRequired, setMfaRequired] = useState(false);
+  const [totpMount, setTotpMount] = useState("");
+  const [totpKey, setTotpKey] = useState("");
+  const [revoked, setRevoked] = useState<string[]>([]);
 
   async function load() {
     setState({ kind: "loading" });
@@ -93,22 +124,32 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
     setPoliciesValid(true);
     setNamespaces(assigned ?? []);
     setLoadedNamespaces(assigned);
+    setMfaRequired(u.mfa_required ?? false);
+    setTotpMount(u.totp_mount ?? "");
+    setTotpKey(u.totp_key ?? "");
+    setRevoked([]);
     setEditing(u);
   }
+
+  function toggleRevoked(id: string) {
+    setRevoked((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]));
+  }
+
+  const mfaEdit = editing ? mfaChanges(editing, { mfaRequired, totpMount, totpKey, revoked }) : null;
 
   function toggleNamespace(ns: string) {
     setNamespaces((prev) => (prev.includes(ns) ? prev.filter((p) => p !== ns) : [...prev, ns]));
   }
 
   async function handleSave() {
-    if (!editing || !policiesValid) return;
+    if (!editing || !policiesValid || !mfaEdit || mfaEdit.error) return;
     setSaving(true);
     try {
       // Only what changed, so a policies-only edit never rewrites the e-mail.
-      const changes: { email?: string; policies?: string[] } = {};
+      const changes: api.SsoUserChanges = { ...mfaEdit.changes };
       if (email.trim() !== editing.email) changes.email = email.trim();
       if (!sameSet(policies, assignedPolicies(editing))) changes.policies = policies;
-      if (changes.email !== undefined || changes.policies !== undefined) {
+      if (Object.keys(changes).length > 0) {
         await api.updateSsoUser(editing.mount, editing.username, changes);
       }
       if (loadedNamespaces !== null && !sameSet(namespaces, loadedNamespaces)) {
@@ -245,7 +286,7 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
             <Button variant="ghost" onClick={() => setEditing(null)}>
               Cancel
             </Button>
-            <Button onClick={handleSave} loading={saving} disabled={!policiesValid}>
+            <Button onClick={handleSave} loading={saving} disabled={!policiesValid || !!mfaEdit?.error}>
               Save
             </Button>
           </>
@@ -280,7 +321,7 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
             <p className="text-xs text-[var(--color-text-muted)]">
               SSO users have no password here. Their policies come from the SSO role
               ({editing.role || "unknown"}) plus any extra policies set below; this dialog
-              also sets where they may sign in and how to reach them.
+              also sets where they may sign in, their second factor and how to reach them.
             </p>
 
             <PolicyPicker
@@ -308,6 +349,76 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
                 onToggle={toggleNamespace}
               />
             )}
+
+            <section className="space-y-3" aria-label="Multi-factor">
+              <h3 className="text-sm font-medium">Multi-factor</h3>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  aria-checked={mfaRequired}
+                  checked={mfaRequired}
+                  onChange={(e) => setMfaRequired(e.target.checked)}
+                />
+                Require MFA
+              </label>
+              <p className="text-xs text-[var(--color-text-muted)]">
+                With MFA required, a sign-in gets no token until the user passes a TOTP code
+                or a security key after the identity provider. It applies from the next sign-in.
+              </p>
+              <div className="grid grid-cols-2 gap-3">
+                <Input
+                  label="TOTP mount"
+                  value={totpMount}
+                  onChange={(e) => setTotpMount(e.target.value)}
+                  placeholder="e.g. totp"
+                />
+                <Input
+                  label="TOTP key"
+                  value={totpKey}
+                  onChange={(e) => setTotpKey(e.target.value)}
+                  placeholder="e.g. alice"
+                />
+                {mfaEdit?.error && (
+                  <p className="col-span-2 text-xs text-[var(--color-danger)]">{mfaEdit.error}</p>
+                )}
+              </div>
+              <div className="space-y-2">
+                <p className="text-sm">Security keys</p>
+                {(editing.fido2_credentials ?? []).length === 0 ? (
+                  <p className="text-xs text-[var(--color-text-muted)]">
+                    None registered. Users register their own key: with MFA required and no
+                    TOTP key bound, the next sign-in asks them to register one and then use it.
+                  </p>
+                ) : (
+                  <ul className="space-y-1">
+                    {(editing.fido2_credentials ?? []).map((c) => {
+                      const marked = revoked.includes(c.id);
+                      return (
+                        <li
+                          key={c.id}
+                          className="flex items-center justify-between gap-3 text-sm"
+                          data-testid={`sso-fido2-${c.id}`}
+                        >
+                          <span className={`min-w-0 truncate ${marked ? "line-through" : ""}`} title={c.id}>
+                            {c.label || "Security key"} · added {formatLoginTime(c.created)} · last used{" "}
+                            {formatLoginTime(c.last_used)}
+                          </span>
+                          <Button variant="ghost" size="sm" onClick={() => toggleRevoked(c.id)}>
+                            {marked ? "Keep" : "Revoke"}
+                          </Button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {revoked.length > 0 && (
+                  <p className="text-xs text-[var(--color-danger)]">
+                    {revoked.length} key{revoked.length === 1 ? "" : "s"} will be revoked when you save.
+                  </p>
+                )}
+              </div>
+            </section>
 
             <div className="grid grid-cols-2 gap-3">
               <div className="col-span-2">

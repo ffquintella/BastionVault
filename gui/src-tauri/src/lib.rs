@@ -260,6 +260,10 @@ pub fn run() {
             // OIDC login flow (embedded or remote vault)
             commands::oidc::oidc_login_start,
             commands::oidc::oidc_login_complete,
+            // T590: finish an SSO login the vault held for its second factor.
+            commands::sso_mfa::sso_mfa_totp,
+            commands::sso_mfa::sso_mfa_fido2,
+            commands::sso_mfa::sso_mfa_enroll,
             commands::oidc::oidc_login_cancel,
             commands::oidc::oidc_test_complete,
             // Saved vault profiles (multi-vault chooser)
@@ -871,6 +875,13 @@ pub fn run() {
             commands::sharing::list_shares_for_me,
             commands::sharing::list_shares_for_target,
             commands::sharing::put_share,
+            commands::sharing::list_sharing_rules,
+            commands::sharing::read_sharing_rule,
+            commands::sharing::write_sharing_rule,
+            commands::sharing::delete_sharing_rule,
+            commands::sharing::get_sharing_lock,
+            commands::sharing::set_sharing_lock,
+            commands::sharing::clear_sharing_lock,
             commands::sharing::delete_share,
             commands::sharing::transfer_kv_owner,
             commands::sharing::claim_kv_owner,

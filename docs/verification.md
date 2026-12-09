@@ -40,7 +40,7 @@ queries. The harnesses are in `crates/bv-policy-core/src/proofs.rs`.
 | T6 | **Scope-gate soundness.** `owner` passes only for the target's owner (or a write to an unowned target — first write records ownership); `shared` passes only when the caller's shares include the override capability if one is named, else the capability the operation needs; unknown scopes never pass; no caller entity, no pass. A failed scope contributes nothing to a non-LIST request. | `t6_scope_gate_is_sound`, `t5_t6_a_failed_gate_contributes_nothing` | Exact characterisation (sound and complete). |
 | T7 | **Root isolation.** Only the root ACL yields `is_root`, and it is always allowed with `root_privs`. A non-root ACL yields `root_privs` only when an evaluated permission set (the governing rule, or a layered rule that applies) carries `sudo`. | `t7_root_isolation` | `root_privs` comes from `sudo`, by design — it is not exclusive to the root ACL. |
 | T8 | **Parameter constraints.** On `read`/`write`: a missing `required_parameters` key refuses; a parameter matching its `denied_parameters` entry, or any parameter under a `"*"` deny key, refuses; under a restrictive `allowed_parameters` (not empty, not only `"*"`) a value that is not allowed, or an unlisted key without `"*"`, refuses. A grant also needs the capability and wrapping TTLs that are not inverted, and the characterisation is complete. | `t8_parameter_constraints` | `read` and `write` only: on every other operation the parameters are **not consulted** (proved). A request with no parameters at all skips the allow/deny lists. |
-| T9 | **Probe-only capabilities.** `connect`, the eleven SQL capabilities and the sharing pair `share` / `unsharable` (`CAP_PROBE_ONLY`, bits 9–22; features/sql-browser.md §3, features/per-user-scoping.md §5) decide nothing but their own bits: removing them from every candidate leaves `allowed`, `root_privs`, `is_root`, the LIST filter and every granting-policy and filter effect unchanged, and changes the bitmap in exactly those bits. A probe-only bit is reported only when an evaluated permission set (the governing rule, or a layered rule that applies) carries that very bit, so none implies another and no ordinary capability implies one. A deny that governs or applies leaves none. | `t9_probe_only_capabilities_decide_nothing_but_their_own_bits`, `t9_a_probe_only_capability_needs_a_rule_that_carries_it` | Enforcement and probes. T1, T2 and T6 already quantify over every `u32` bitmap and every `u16` share set, so deny supremacy, the fail-closed default and the scope gate (with the share override a SQL probe sets) hold for the new bits unchanged. |
+| T9 | **Probe-only capabilities.** `connect`, the eleven SQL capabilities and `share` (`CAP_PROBE_ONLY`, bits 9–21; bit 22, `unsharable` until T591, is reserved as `CAP_RESERVED_22`; features/sql-browser.md §3, features/per-user-scoping.md §5) decide nothing but their own bits: removing them from every candidate leaves `allowed`, `root_privs`, `is_root`, the LIST filter and every granting-policy and filter effect unchanged, and changes the bitmap in exactly those bits. A probe-only bit is reported only when an evaluated permission set (the governing rule, or a layered rule that applies) carries that very bit, so none implies another and no ordinary capability implies one. A deny that governs or applies leaves none. | `t9_probe_only_capabilities_decide_nothing_but_their_own_bits`, `t9_a_probe_only_capability_needs_a_rule_that_carries_it` | Enforcement and probes. T1, T2 and T6 already quantify over every `u32` bitmap and every `u16` share set, so deny supremacy, the fail-closed default and the scope gate (with the share override a SQL probe sets) hold for the new bits unchanged. |
 
 Each harness has at least one `kani::cover` vacuity guard: an `UNSATISFIABLE`
 cover means the harness's interesting case is unreachable and the harness
@@ -159,12 +159,13 @@ rules out of ten (T124), and generated shares and share overrides include
 `sql_select` and `sql_drop`. Parameter constraints are dropped from any rule
 sharing its raw path with a SQL rule, because `Policy::init` refuses that
 combination. `capability_bit_layout_matches_core` pins every `Capability` to
-its `bv-policy-core` constant, including `CAP_SQL_ALL`, `CAP_SHARE_ALL` and `CAP_PROBE_ONLY`.
-The generators do not draw `share` or `unsharable` (T588); `share_granted`, which
-reads them, is unit-tested in `bv-policy-core` and has no harness of its own.
-`ACL::new` files `unsharable` apart from the rules `decide` sees
-(`ACL::unsharable_rules`), so in production the core only ever meets `share`;
-where an `unsharable` rule applies is host code outside the proofs.
+its `bv-policy-core` constant, including `CAP_SQL_ALL`, `CAP_SHARE` and `CAP_PROBE_ONLY`,
+and checks that no capability carries the reserved bit 22.
+The generators do not draw `share` (T588); `share_granted`, which reads it, is
+unit-tested in `bv-policy-core` and has no harness of its own. Since T591 no
+policy capability refuses sharing: the parser drops a stored `unsharable`, and
+sharing rules and item locks (features/sharing-rules.md) are host code outside
+the proofs.
 T9 has no real-strings property: one that compared two ACLs built from the
 same generated text, with and without the SQL capabilities, found that two
 builds of identical text can disagree on `root_privs` in a capability probe

@@ -19,6 +19,9 @@ bv-storage = { path = "../bv-storage", version = "0.41.0", registry = "uox-basti
 bv-utils = { path = "../bv-utils", version = "0.41.0", registry = "uox-bastionvault" }
 bv-kernel-api = { path = "../bv-kernel-api", version = "0.42.0", registry = "uox-bastionvault" }
 bv-auth-audit = { path = "../bv-auth-audit", version = "0.41.0", registry = "uox-bastionvault" }
+# The SSO second factor (T590): holds a decided login until a TOTP code or
+# FIDO2 assertion is verified, and mounts the `v2/mfa/*` paths.
+bv-auth-sso-mfa = { path = "../bv-auth-sso-mfa", version = "0.41.0", registry = "uox-bastionvault" }
 
 async-trait = "0.1"
 derive_more = "2.1.1"
@@ -55,6 +58,7 @@ sync_handler = [
     "bv-utils/sync_handler",
     "bv-kernel-api/sync_handler",
     "bv-auth-audit/sync_handler",
+    "bv-auth-sso-mfa/sync_handler",
 ]
 
 # Lints this crate's code trips, all of which the root crate already allows.

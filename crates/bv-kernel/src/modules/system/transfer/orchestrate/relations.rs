@@ -12,7 +12,7 @@ use super::{
     as_caller, call, held, namespace_label, split, status_of, text, warning, IdentityStores, Kind, Place, Plan, Right,
     TransferOp, TransferWarning, CODE_ALL_SHARES_DROPPED, CODE_FILES_NOT_TRANSFERRED, CODE_GROUP_MEMBERSHIP_DROPPED,
     CODE_GROUP_MEMBERSHIP_NOT_CARRIED, CODE_GROUP_MEMBERSHIP_UNREADABLE, CODE_SHARES_UNREADABLE,
-    CODE_SHARE_NOT_WRITTEN,
+    CODE_SHARE_NOT_WRITTEN, CODE_SHARING_LOCK_CARRIED, CODE_SHARING_LOCK_NOT_CARRIED,
 };
 use crate::{
     bv_error_string,
@@ -20,7 +20,7 @@ use crate::{
     kernel_api::VaultCtx,
     logical::{Operation, Request},
     modules::{
-        identity::{SecretShare, SHARE_HISTORY_OP_CTX},
+        identity::{caller_audit_actor, OwnerStore, SecretShare, ShareTargetKind, SHARE_HISTORY_OP_CTX},
         resource_group::REDACTED_MEMBER,
         system::transfer::shares::{self as planner, plan_shares, SharePlan, CODE_CANNOT_GRANT},
     },
@@ -113,9 +113,77 @@ pub(super) async fn carry(
     plan: &Plan,
     dest: &Place,
 ) -> Result<Carried, RvError> {
-    let (shares, mut warnings) = carry_shares(core, caller, stores, plan, dest).await?;
+    let (lock_warning, may_carry_shares) = carry_lock(caller, stores, plan, dest).await?;
+    let (shares, mut warnings) = match may_carry_shares {
+        true => carry_shares(core, caller, stores, plan, dest).await?,
+        false => (0, Vec::new()),
+    };
+    warnings.extend(lock_warning);
     warnings.extend(carry_groups(core, caller, stores, plan, dest).await?);
     Ok(Carried { shares, warnings })
+}
+
+/// Carry the source's sharing lock (T591) to the destination before its
+/// shares: a locked item stays locked wherever it is copied or moved, so the
+/// share API refuses its carried shares there. Read and written in process (a
+/// lock only narrows). `false`: the shares must not be carried, because
+/// whether the source is locked is unknown or its lock could not be carried.
+#[maybe_async::maybe_async]
+async fn carry_lock(
+    caller: &Request,
+    stores: Option<&IdentityStores>,
+    plan: &Plan,
+    dest: &Place,
+) -> Result<(Option<TransferWarning>, bool), RvError> {
+    let src = &plan.source;
+    let not_carried = |why: String| {
+        let message = format!("{why}, so none of the shares of {} was carried", src.display());
+        Ok((Some(warning(CODE_SHARING_LOCK_NOT_CARRIED, src.display(), message)), false))
+    };
+    // Without the identity stores no share can be planned either, and the
+    // share step fails explicitly when there are shares to carry.
+    let Some(stores) = stores else {
+        return Ok((None, true));
+    };
+    let Some(shares) = stores.shares.clone() else {
+        return not_carried("the share store is unavailable and the source's sharing lock cannot be read".into());
+    };
+    let split = match stores.owners.as_ref() {
+        Some(owners) => owners.kv_keys_split().await?,
+        None => false,
+    };
+    let kind = match plan.kind {
+        Kind::Resource => ShareTargetKind::Resource,
+        Kind::KvSecret => ShareTargetKind::KvSecret,
+    };
+    // The key the share API scopes the item to in its namespace.
+    let key_of = |p: &Place| match plan.kind {
+        Kind::Resource => OwnerStore::scope_target_name(&p.path, Some(&p.ns)),
+        Kind::KvSecret => OwnerStore::client_kv_key(&relation_key(plan.kind, p), Some(&p.ns), split),
+    };
+    let Some(src_key) = key_of(src) else {
+        return Ok((None, true));
+    };
+    let Some(lock) = shares.get_lock(kind, &src_key).await? else {
+        return Ok((None, true));
+    };
+    let Some(dest_key) = key_of(dest) else {
+        return not_carried(format!("sharing is locked on {} and the destination has no share key", src.display()));
+    };
+    let carried = format!(
+        "sharing is locked on {}, so {} is locked too and its carried shares are refused there",
+        src.display(),
+        dest.display()
+    );
+    if !plan.dry_run {
+        let mut reason = format!("carried by a namespace {} from {}", plan.op.as_str(), src.display());
+        if !lock.reason.is_empty() {
+            reason = format!("{reason}: {}", lock.reason);
+        }
+        let reason: String = reason.chars().filter(|c| !c.is_control()).take(512).collect();
+        shares.set_lock(kind, &dest_key, &caller_audit_actor(caller), &reason).await?;
+    }
+    Ok((Some(warning(CODE_SHARING_LOCK_CARRIED, src.display(), carried)), true))
 }
 
 /// The source's shares through the share API's own listing, which only the

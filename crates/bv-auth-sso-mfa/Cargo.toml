@@ -1,0 +1,68 @@
+[package]
+name = "bv-auth-sso-mfa"
+version = "0.41.0"
+edition = "2021"
+description = "BastionVault's second factor for SSO logins: an OIDC/SAML login held until a TOTP code or FIDO2 assertion is verified"
+license = "Apache-2.0"
+repository = "https://github.com/ffquintella/BastionVault"
+
+publish = ["uox-bastionvault"]
+
+# Tier 3 (features/sso-mfa.md, T590). Shared by `bv-auth-oidc` and
+# `bv-auth-saml`, which both mount its `v2/mfa/*` paths. Its own crate because
+# it needs the FIDO2 relying party (`bv-auth-fido2`) and the SSO user
+# directory (`bv-auth-audit`): folding it into either SSO backend would make
+# the other depend on that backend, and `bv-auth-audit` cannot depend on
+# `bv-auth-fido2` (the FIDO2 crate already depends on it).
+
+[dependencies]
+bv-errors = { path = "../bv-errors", version = "0.41.0", registry = "uox-bastionvault" }
+bv-context = { path = "../bv-context", version = "0.41.0", registry = "uox-bastionvault" }
+bv-logical = { path = "../bv-logical", version = "0.42.0", registry = "uox-bastionvault" }
+bv-storage = { path = "../bv-storage", version = "0.41.0", registry = "uox-bastionvault" }
+bv-kernel-api = { path = "../bv-kernel-api", version = "0.42.0", registry = "uox-bastionvault" }
+bv-auth-audit = { path = "../bv-auth-audit", version = "0.41.0", registry = "uox-bastionvault" }
+# The relying party (`rp`) only: the standalone `fido2/` mount is not used.
+bv-auth-fido2 = { path = "../bv-auth-fido2", version = "0.41.0", registry = "uox-bastionvault" }
+
+async-trait = "0.1"
+chrono = "0.4"
+log = "0.4"
+maybe-async = "0.2"
+serde = { version = "^1.0", features = ["derive", "rc", "alloc"] }
+serde_json = "^1.0"
+# The pending login's id (32 bytes) and the enrollment user handle. The
+# thread RNG is a CSPRNG seeded from the OS; the FIDO2 challenges use it too.
+rand = "^0.10"
+# The pending login is stored under SHA-256 of its id, never under the id.
+sha2 = "0.11"
+
+[dev-dependencies]
+# A software authenticator for the FIDO2 tests: an Ed25519 key, its COSE_Key
+# and attestation object in CBOR, base64url on the wire. All already in the
+# lockfile at these versions through `bv-auth-fido2`.
+base64 = "0.23"
+ciborium = "0.2"
+ed25519-dalek = "3"
+
+[features]
+default = []
+sync_handler = [
+    "maybe-async/is_sync",
+    "bv-storage/sync_handler",
+    "bv-logical/sync_handler",
+    "bv-kernel-api/sync_handler",
+    "bv-auth-audit/sync_handler",
+    "bv-auth-fido2/sync_handler",
+]
+
+[lints.clippy]
+field_reassign_with_default = "allow"
+type_complexity = "allow"
+
+[package.metadata.cargo-machete]
+ignored = [
+    # Pulled in by the `#[maybe_async::maybe_async]` attribute's async
+    # expansion, which is a token stream to a static `use` scan.
+    "async-trait",
+]

@@ -96,11 +96,6 @@ pub struct ACL {
     /// reason as `grouped_rules`: merging would break the per-rule
     /// filter.
     pub scoped_rules: Vec<ScopedRule>,
-    /// Rules carrying `unsharable` (T588), kept out of the tries and the
-    /// layers: it restricts sharing only, so it must never govern a path (an
-    /// `unsharable`-only rule would hide a broader rule's grants), and it
-    /// applies on every path its rule matches, however specific another is.
-    pub unsharable_rules: Vec<UnsharableRule>,
     pub rgp_policies: Vec<Arc<Policy>>,
     #[default(false)]
     pub root: bool,
@@ -127,42 +122,6 @@ pub struct ScopedRule {
     /// Built by [`RuleShape::of`], like every layered rule's.
     pub shape: RuleShape,
     pub permissions: Permissions,
-}
-
-/// One rule carrying `unsharable` (T588): its shape, its gate (`groups`
-/// first, then `scopes`, as `ACL::new` files a rule carrying both) and the
-/// policy that wrote it.
-#[derive(Debug, Clone, Default)]
-pub struct UnsharableRule {
-    pub shape: RuleShape,
-    pub groups: Vec<String>,
-    pub scopes: Vec<String>,
-    pub policy: String,
-}
-
-impl UnsharableRule {
-    /// Its gate passes for `req`: always when ungated; else the asset-group
-    /// or scope gate, decided as for a layered rule (theorems T5, T6).
-    fn gate_passes(&self, req: &Request) -> bool {
-        if !self.groups.is_empty() {
-            return bv_policy_core::group_gate_passes(self.groups.iter(), !req.asset_groups.is_empty(), |g| {
-                let gl = g.trim().to_lowercase();
-                req.asset_groups.iter().any(|x| x.trim().to_lowercase() == gl)
-            });
-        }
-        if !self.scopes.is_empty() {
-            return bv_policy_core::scope_passes(
-                self.scopes.iter().map(|s| core_bridge::parse_scope(s)),
-                core_bridge::core_op(req.operation),
-                &ScopeCaller::of(req),
-            );
-        }
-        true
-    }
-
-    fn ungated(&self) -> bool {
-        self.groups.is_empty() && self.scopes.is_empty()
-    }
 }
 
 /// The path shape a layered (`groups`- or `scopes`-qualified) rule is matched
@@ -429,30 +388,6 @@ impl ACL {
             }
 
             for pr in policy.paths.iter() {
-                // `unsharable` goes to its own list (see `unsharable_rules`);
-                // the rest of the rule, if any, is filed as usual.
-                let stripped;
-                let unsharable = Capability::Unsharable.to_bits();
-                let pr = if pr.permissions.capabilities_bitmap & unsharable != 0 {
-                    acl.unsharable_rules.push(UnsharableRule {
-                        shape: RuleShape::of(pr),
-                        groups: pr.groups.clone(),
-                        scopes: pr.scopes.clone(),
-                        policy: policy.name.clone(),
-                    });
-                    let rest = pr.permissions.capabilities_bitmap & !unsharable;
-                    if rest == 0 {
-                        continue;
-                    }
-                    let mut rule = pr.clone();
-                    rule.permissions.capabilities_bitmap = rest;
-                    rule.capabilities.retain(|c| *c != Capability::Unsharable);
-                    stripped = rule;
-                    &stripped
-                } else {
-                    pr
-                };
-
                 // Group-gated rules skip the merge path: merging with an
                 // ungated rule would either widen the ungated rule's
                 // caps (if we dropped the gate) or narrow them (if we
@@ -781,28 +716,11 @@ impl ACL {
         decision.caps & Capability::Deny.to_bits() != 0
     }
 
-    /// [`Capability::Unsharable`]'s bit when an `unsharable` rule applies to
-    /// `req` (T588), else 0: its shape matches `req.path` and its gate passes,
-    /// a LIST waiving the gate as `decide` does. Never on the root ACL.
-    pub fn unsharable_bit(&self, req: &Request) -> u32 {
-        if self.root {
-            return 0;
-        }
-        let path = ensure_no_leading_slash(&req.path);
-        let list = req.operation == Operation::List;
-        match self.unsharable_rules.iter().any(|r| r.shape.matches(&path) && (list || r.gate_passes(req))) {
-            true => Capability::Unsharable.to_bits(),
-            false => 0,
-        }
-    }
-
     /// Whether a verdict for this ACL can depend on the target's asset groups,
-    /// owner or shares: a `groups`/`scopes` rule, granting or `unsharable`.
-    /// A caller probing without resolving them must not skip that otherwise.
+    /// owner or shares: a `groups`/`scopes` rule. A caller probing without
+    /// resolving them must not skip that otherwise.
     pub fn has_qualified_rules(&self) -> bool {
-        !self.grouped_rules.is_empty()
-            || !self.scoped_rules.is_empty()
-            || self.unsharable_rules.iter().any(|r| !r.ungated())
+        !self.grouped_rules.is_empty() || !self.scoped_rules.is_empty()
     }
 
     pub fn capabilities<S: Into<String>>(&self, path: S) -> Vec<String> {
@@ -825,7 +743,7 @@ impl ACL {
             return deny_response.clone();
         }
 
-        let path_capabilities = to_granting_capabilities(capabilities | self.unsharable_bit(&req));
+        let path_capabilities = to_granting_capabilities(capabilities);
 
         if path_capabilities.is_empty() {
             return deny_response.clone();
@@ -862,11 +780,7 @@ impl ACL {
         if res.capabilities_bitmap & Capability::Deny.to_bits() > 0 {
             return deny_response;
         }
-        let unsharable = match self.unsharable_rules.iter().any(|r| r.ungated() && r.shape.matches(&path)) {
-            true => Capability::Unsharable.to_bits(),
-            false => 0,
-        };
-        let caps = to_granting_capabilities(res.capabilities_bitmap | unsharable);
+        let caps = to_granting_capabilities(res.capabilities_bitmap);
         if caps.is_empty() {
             deny_response
         } else {
@@ -951,7 +865,7 @@ impl ACL {
             };
         }
 
-        let bitmap = result.capabilities_bitmap | self.unsharable_bit(&req);
+        let bitmap = result.capabilities_bitmap;
         let denied_by_deny = bitmap & Capability::Deny.to_bits() != 0;
         let allowed = !denied_by_deny && bitmap_grants(bitmap, capability);
 
@@ -996,7 +910,7 @@ impl ACL {
             };
         }
 
-        let bitmap = result.capabilities_bitmap | self.unsharable_bit(req);
+        let bitmap = result.capabilities_bitmap;
         let denied_by_deny = bitmap & Capability::Deny.to_bits() != 0;
         let allowed = !denied_by_deny && bitmap_grants(bitmap, capability);
 
@@ -1203,29 +1117,6 @@ impl ACL {
                 out.push(view(shape.written(), kind, perms, Some(qualifier)));
             }
         }
-        for rule in &self.unsharable_rules {
-            let shape = &rule.shape;
-            if !rule_reaches_mount(&shape.path, shape.is_prefix, shape.has_segment_wildcards, mount_prefix) {
-                continue;
-            }
-            let kind = match (shape.has_segment_wildcards, shape.is_prefix) {
-                (true, _) => MatchKind::SegmentWildcard,
-                (false, true) => MatchKind::Prefix,
-                (false, false) => MatchKind::Exact,
-            };
-            let qualifier = match (rule.groups.is_empty(), rule.scopes.is_empty()) {
-                (false, _) => Some(format!("groups = [{}]", rule.groups.join(", "))),
-                (true, false) => Some(format!("scopes = [{}]", rule.scopes.join(", "))),
-                (true, true) => None,
-            };
-            out.push(AclRuleView {
-                path: shape.written(),
-                kind,
-                capabilities: vec![Capability::Unsharable.to_string()],
-                policies: vec![rule.policy.clone()],
-                qualifier,
-            });
-        }
         out.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.qualifier.cmp(&b.qualifier)));
         out
     }
@@ -1321,8 +1212,8 @@ fn granting_policy_names(perm: &Permissions) -> Vec<String> {
 }
 
 /// Does a probed `bitmap` grant `capability`? Its own bit, except `share`,
-/// which `unsharable` (and `deny`) withhold: `bv_policy_core::share_granted`
-/// (T588). The callers test `deny` themselves for every other capability.
+/// which `deny` withholds: `bv_policy_core::share_granted` (T588). The
+/// callers test `deny` themselves for every other capability.
 pub(crate) fn bitmap_grants(bitmap: u32, capability: Capability) -> bool {
     match capability {
         Capability::Share => bv_policy_core::share_granted(bitmap),
@@ -2984,7 +2875,7 @@ path "secret/data/docker/hub/*" { capabilities = ["read"] }
         assert!(!acl.explain_capability("resources/secrets/segdc1vhm0004/", Capability::Read).allowed,);
     }
 
-    // ── `share` / `unsharable` (T588) ──────────────────────────────────
+    // ── `share` (T588); `unsharable` retired (T591) ─────────────────────
 
     fn acl_from(policies: &[(&str, &str)]) -> ACL {
         let parsed: Vec<Arc<Policy>> =
@@ -3019,113 +2910,65 @@ path "secret/data/docker/hub/*" { capabilities = ["read"] }
         assert_eq!(acl.capabilities("secret/data/team/db"), vec!["share"]);
     }
 
-    /// `unsharable` wins over `share` on one rule, merged across policies on
-    /// one path, and from a layered rule whose gate passes.
+    /// Regression (T591): a stored policy still naming `unsharable` neither
+    /// withholds `share` nor hides a broader grant, on one rule, merged across
+    /// policies, gated or not. The word is dropped at parse time.
     #[test]
-    fn unsharable_wins_over_share() {
+    fn a_stored_unsharable_refuses_nothing_and_hides_no_grant() {
         let target = "secret/data/team/db";
         let one_rule = acl_from(&[("p", r#"path "secret/data/team/*" { capabilities = ["share", "unsharable"] }"#)]);
         let merged = acl_from(&[
             ("grant", r#"path "secret/data/team/*" { capabilities = ["read", "share"] }"#),
             ("lock", r#"path "secret/data/team/*" { capabilities = ["unsharable"] }"#),
         ]);
-        for acl in [&one_rule, &merged] {
-            let share = acl.explain_capability(target, Capability::Share);
-            assert!(!share.allowed && !share.denied_by_deny);
-            assert!(acl.explain_capability(target, Capability::Unsharable).allowed);
-            let caps = acl.capabilities(target);
-            assert!(caps.contains(&"unsharable".to_string()) && !caps.contains(&"share".to_string()), "{caps:?}");
-        }
-        // The lock does not touch the other capabilities on the path.
-        assert!(merged.explain_capability(target, Capability::Read).allowed);
-
         let gated = acl_from(&[
             ("grant", r#"path "secret/data/*" { capabilities = ["share"] }"#),
             ("lock", "path \"secret/data/team/*\" {\n capabilities = [\"unsharable\"]\n groups = [\"hr\"]\n}"),
         ]);
+        for acl in [&one_rule, &merged, &gated] {
+            assert!(acl.explain_capability(target, Capability::Share).allowed);
+            let caps = acl.capabilities(target);
+            assert!(caps.contains(&"share".to_string()) && !caps.contains(&"unsharable".to_string()), "{caps:?}");
+            assert!(!acl.has_qualified_rules(), "a dropped `unsharable`-only gated rule leaves no layer");
+        }
         let mut req = Request { operation: Operation::Read, path: target.to_string(), ..Default::default() };
-        assert!(gated.explain_capability_for_request(&req, Capability::Share).allowed, "gate fails: share holds");
         req.asset_groups = vec!["hr".to_string()];
-        assert!(!gated.explain_capability_for_request(&req, Capability::Share).allowed, "gate passes: locked");
-    }
+        assert!(gated.explain_capability_for_request(&req, Capability::Share).allowed, "the old gated lock is gone");
 
-    /// `unsharable` applies on every path its rule matches, however specific
-    /// a `share` rule is, and never governs a path: a narrower
-    /// `unsharable`-only rule does not hide a broader rule's grants.
-    #[test]
-    fn unsharable_applies_wherever_it_matches_and_hides_no_grant() {
-        let acl = acl_from(&[
+        // An `unsharable`-only rule never governed a path and still does not.
+        let narrow = acl_from(&[
             ("lock", r#"path "secret/data/hr/*" { capabilities = ["unsharable"] }"#),
-            ("grant", r#"path "secret/data/hr/team/*" { capabilities = ["share"] }"#),
             ("read", r#"path "secret/*" { capabilities = ["read", "list", "share"] }"#),
         ]);
-        // Wins over the narrower `share` rule.
-        assert!(!acl.explain_capability("secret/data/hr/team/db", Capability::Share).allowed);
-        assert!(acl.explain_capability("secret/data/hr/team/db", Capability::Unsharable).allowed);
-        // The broader `read` still governs `hr/pay`: the lock took nothing else.
-        // (`hr/team/` is governed by the narrower `share` rule, as any grant.)
         let req = Request { operation: Operation::Read, path: "secret/data/hr/pay".to_string(), ..Default::default() };
-        assert!(acl.allow_operation(&req, false).unwrap().allowed, "read survives the lock");
-        assert_eq!(acl.capabilities("secret/data/hr/pay"), vec!["read", "list", "unsharable"]);
-        // Outside the lock, `share` holds.
-        assert!(acl.explain_capability("secret/data/other/db", Capability::Share).allowed);
-        assert!(!acl.explain_capability("secret/data/other/db", Capability::Unsharable).allowed);
-        // A deny wipes `share` wherever it applies.
+        assert!(narrow.allow_operation(&req, false).unwrap().allowed);
+        assert_eq!(narrow.capabilities("secret/data/hr/pay"), vec!["read", "list", "share"]);
+        assert!(narrow.rules_under_mount("secret/").iter().all(|r| r.path != "secret/data/hr/*"));
+    }
+
+    /// A deny wipes `share` wherever it applies.
+    #[test]
+    fn deny_withholds_share() {
         let denied = acl_from(&[
             ("grant", r#"path "secret/data/*" { capabilities = ["share"] }"#),
             ("deny", r#"path "secret/data/team/*" { capabilities = ["deny"] }"#),
         ]);
         let v = denied.explain_capability("secret/data/team/db", Capability::Share);
         assert!(!v.allowed && v.denied_by_deny);
+        assert!(denied.explain_capability("secret/data/other/db", Capability::Share).allowed);
     }
 
-    /// The rule list names an `unsharable` rule with its policy and gate.
+    /// The root ACL carries no rule; `share` holds everywhere for it.
     #[test]
-    fn unsharable_rules_are_listed_under_their_mount() {
-        let acl = acl_from(&[
-            ("lock", r#"path "secret/data/hr/*" { capabilities = ["read", "unsharable"] }"#),
-            ("scoped", "path \"secret/data/x/*\" {\n capabilities = [\"unsharable\"]\n scopes = [\"owner\"]\n}"),
-        ]);
-        let rules = acl.rules_under_mount("secret/");
-        let lock: Vec<_> = rules.iter().filter(|r| r.path == "secret/data/hr/*").collect();
-        assert_eq!(lock.len(), 2, "{rules:?}");
-        assert!(lock.iter().any(|r| r.capabilities == ["read"] && r.qualifier.is_none()));
-        assert!(lock.iter().any(|r| r.capabilities == ["unsharable"] && r.policies == ["lock"]));
-        let scoped = rules.iter().find(|r| r.path == "secret/data/x/*").unwrap();
-        assert_eq!(scoped.qualifier.as_deref(), Some("scopes = [owner]"));
-        // The scoped lock applies to the owner only.
-        let mut req = Request { operation: Operation::Read, path: "secret/data/x/a".into(), ..Default::default() };
-        assert_eq!(acl.unsharable_bit(&req), 0);
-        let mut auth = Auth::default();
-        auth.metadata.insert("entity_id".into(), "e1".into());
-        req.auth = Some(auth);
-        req.asset_owner = "e1".into();
-        assert_eq!(acl.unsharable_bit(&req), Capability::Unsharable.to_bits());
-    }
-
-    /// A `groups`/`scopes` `unsharable` rule is a qualified rule even when no
-    /// granting rule is: the qualifiers must be resolved for it (fail closed).
-    #[test]
-    fn a_qualified_unsharable_rule_needs_the_qualifiers() {
-        let plain = acl_from(&[("lock", r#"path "secret/*" { capabilities = ["unsharable"] }"#)]);
-        assert!(!plain.has_qualified_rules());
-        let gated =
-            acl_from(&[("lock", "path \"secret/*\" {\n capabilities = [\"unsharable\"]\n groups = [\"hr\"]\n}")]);
-        assert!(gated.grouped_rules.is_empty() && gated.scoped_rules.is_empty());
-        assert!(gated.has_qualified_rules());
-    }
-
-    /// The root ACL carries no rule, so nothing it holds is `unsharable`;
-    /// mirrors `deny`, which never binds root.
-    #[test]
-    fn the_root_acl_is_never_unsharable() {
+    fn the_root_acl_holds_share() {
         let mut root = create_test_policy("root", r#"path "*" { capabilities = ["read"] }"#);
         root.name = "root".to_string();
         let acl = ACL::new(&[Arc::new(root)]).unwrap();
         let v = acl.explain_capability("secret/data/team/db", Capability::Share);
         assert!(v.allowed && v.is_root);
         let req = Request { operation: Operation::Read, path: "secret/data/team/db".into(), ..Default::default() };
-        assert_eq!(acl.allow_operation(&req, true).unwrap().capabilities_bitmap & Capability::Unsharable.to_bits(), 0);
+        let bits = acl.allow_operation(&req, true).unwrap().capabilities_bitmap;
+        assert_eq!(bits & bv_policy_core::CAP_RESERVED_22, 0);
     }
 
     #[test]

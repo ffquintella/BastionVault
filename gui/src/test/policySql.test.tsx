@@ -34,8 +34,9 @@ beforeEach(() => {
 describe("capability sets", () => {
   it("keeps the ten generic capabilities and adds the eleven SQL ones to the accepted set", () => {
     expect(CAPABILITIES).toHaveLength(10);
-    // + `share` / `unsharable` (T588).
-    expect(ALL_CAPABILITIES).toHaveLength(23);
+    // + `share` (T588); `unsharable` left the vocabulary in T591.
+    expect(ALL_CAPABILITIES).toHaveLength(22);
+    expect(ALL_CAPABILITIES).not.toContain("unsharable");
     for (const c of SQL_CAPABILITIES) expect(ALL_CAPABILITIES).toContain(c);
   });
 
@@ -299,5 +300,50 @@ describe("PolicySqlGateNotice: the 409 from the write gate", () => {
     render(<PolicySqlGateNotice hcl={SQL_HCL} />);
     await waitFor(() => expect(mockInvoke).toHaveBeenCalled());
     expect(screen.queryByTestId("sql-gate-notice")).not.toBeInTheDocument();
+  });
+});
+
+describe("PolicyValidatorPanel: Helper button", () => {
+  const HCL = `path "app/config" {\n capabilities = ["read"]\n}\n`;
+
+  function panel(hcl: string, saved: { path: string; capability: string }[] = []) {
+    return render(
+      <PolicyValidatorPanel
+        name="x"
+        hcl={hcl}
+        savedCases={saved.map((c) => ({ ...c, expect: "allow" as const }))}
+        onSavedCasesChange={() => {}}
+        toast={() => {}}
+      />,
+    );
+  }
+
+  it("appends generated cases as editable rows without saving or running them", async () => {
+    panel(HCL, [{ path: "app/config", capability: "read" }]);
+    await userEvent.click(screen.getByRole("button", { name: "Helper" }));
+    expect(screen.getByTestId("helper-message")).toHaveTextContent(/Added \d+ cases \(\d+ allow, \d+ deny\); 1 skipped as duplicates/);
+    // The existing row is kept, generated ones follow with the "helper" note.
+    expect(screen.getAllByDisplayValue("app/config").length).toBeGreaterThan(1);
+    expect(screen.getAllByDisplayValue("helper").length).toBeGreaterThan(0);
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it("does not add the same cases twice", async () => {
+    panel(HCL);
+    await userEvent.click(screen.getByRole("button", { name: "Helper" }));
+    const rows = screen.getAllByDisplayValue("helper").length;
+    await userEvent.click(screen.getByRole("button", { name: "Helper" }));
+    expect(screen.getAllByDisplayValue("helper")).toHaveLength(rows);
+    expect(screen.getByTestId("helper-message")).toHaveTextContent(/Added 0 cases/);
+  });
+
+  it("is disabled with a reason on a parse error or when there are no path rules", () => {
+    const { unmount } = panel(`path "x" {`);
+    expect(screen.getByRole("button", { name: "Helper" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Helper" })).toHaveAttribute("title", expect.stringMatching(/parse errors/));
+    unmount();
+    panel("");
+    expect(screen.getByRole("button", { name: "Helper" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Helper" })).toHaveAttribute("title", expect.stringMatching(/no path rules/));
   });
 });

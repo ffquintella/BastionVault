@@ -82,6 +82,11 @@ impl SamlBackendInner {
     pub async fn handle_callback(&self, backend: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
         let remote_addr = req.connection.as_ref().map(|c| c.peer_addr.clone()).unwrap_or_default();
         let result = self.handle_callback_inner(backend, req).await;
+        // Held for its second factor (T590): no token yet and no failure
+        // either; the `v2/mfa/*` step that ends it records the outcome.
+        if matches!(&result, Ok(Some(resp)) if bv_auth_sso_mfa::is_mfa_pending(resp)) {
+            return result;
+        }
         let (success, details) = bv_auth_audit::login_outcome(&result);
         let username = match &result {
             Ok(Some(resp)) => resp
@@ -237,13 +242,11 @@ impl SamlBackendInner {
         auth.ttl = std::time::Duration::from_secs(role.token_ttl_secs);
         auth.period = std::time::Duration::from_secs(role.token_max_ttl_secs);
 
-        // Users page directory (T555). Best-effort: logs, never fails the login.
-        if let Some(login) = &sso_login {
-            bv_auth_audit::sso_users::record_sso_login(&self.core, login).await;
-        }
-
-        let mut resp = Response::default();
-        resp.auth = Some(auth);
+        // The token now, or (T590) a pending login that only a verified second
+        // factor releases. Records the Users page directory entry (T555) when
+        // the token is issued, here or by the `v2/mfa/*` step.
+        let resp =
+            bv_auth_sso_mfa::hold_or_issue(self.core.as_ref(), req, "saml/", &principal, sso_login, auth).await?;
         Ok(Some(resp))
     }
 

@@ -32,6 +32,10 @@ log = "0.4"
 maybe-async = "0.2"
 serde = { version = "^1.0", features = ["derive", "rc", "alloc"] }
 serde_json = "^1.0"
+# SSO second factor (T590): the fixed-length per-record lock name and the
+# salted digest a used TOTP code is remembered by. Already in the lockfile at
+# this version (bv-utils, bv-storage); pure Rust, no OpenSSL or aws-lc.
+sha2 = "0.11"
 
 [features]
 default = []

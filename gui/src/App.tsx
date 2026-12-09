@@ -43,6 +43,7 @@ const AuditPage = lazyPage(() => import("./routes/AuditPage"), "AuditPage");
 const RecordingsPage = lazyPage(() => import("./routes/RecordingsPage"), "RecordingsPage");
 const RustionLiveSessionsPage = lazyPage(() => import("./routes/RustionLiveSessionsPage"), "RustionLiveSessionsPage");
 const PoliciesPage = lazyPage(() => import("./routes/PoliciesPage"), "PoliciesPage");
+const SharingRulesPage = lazyPage(() => import("./routes/SharingRulesPage"), "SharingRulesPage");
 const PermissionValidatorPage = lazyPage(
   () => import("./routes/PermissionValidatorPage"),
   "PermissionValidatorPage",
@@ -194,6 +195,10 @@ export default function App() {
             <Route
               path="/policies"
               element={<ProtectedRoute><PoliciesPage /></ProtectedRoute>}
+            />
+            <Route
+              path="/sharing-rules"
+              element={<ProtectedRoute><SharingRulesPage /></ProtectedRoute>}
             />
             <Route
               path="/permission-validator"

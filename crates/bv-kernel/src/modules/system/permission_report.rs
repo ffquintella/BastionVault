@@ -19,12 +19,20 @@ use crate::{
         auth::AuthModule,
         credential::userpass::{path_login::login_token_policies, path_users::UserEntry},
         identity::IdentityModule,
+        identity::{share_store::ShareTargetKind, ShareStore},
         namespace::{
             ns_assignment::{default_login_namespace, namespace_allowed, NsAssignmentStore},
             router::is_header_scoped_path,
             token_binding,
         },
-        policy::{acl::ACL, policy::Capability, policy_store, PolicyModule, PolicyStore},
+        policy::{
+            acl::ACL,
+            policy::{Capability, PolicyType},
+            policy_store,
+            share_authority::{share_paths, target_of_policy_path},
+            sharing_rules::{self, grantee_key, ShareEffect, SharingRule},
+            PolicyModule, PolicyStore,
+        },
     },
     storage::Storage,
     utils::policy::sanitize_policies,
@@ -405,6 +413,7 @@ impl SystemBackend {
         }
 
         self.finish_report(
+            req,
             &policy_store,
             &scope_ns,
             machine_auth_available,
@@ -430,15 +439,19 @@ impl SystemBackend {
 
     /// The part of the report every subject shares: each namespace in scope,
     /// each mount in it, and what each modelled session may do there.
+    #[allow(clippy::too_many_arguments)] // one per report part; a struct would only rename them
     async fn finish_report(
         &self,
+        req: &Request,
         policy_store: &PolicyStore,
         scope_ns: &str,
         machine_auth_available: bool,
         profiles: Vec<Profile>,
         subject: Value,
-        warnings: Vec<String>,
+        mut warnings: Vec<String>,
     ) -> Result<Option<Response>, RvError> {
+        let requested_share_paths = share_paths_field(req)?;
+        let rule_store = policy_store.sharing_rule_store()?;
         let ns_store = self.resolve_namespace_store()?;
         // ── evaluation ────────────────────────────────────────────────────
         let mut namespaces = ns_store.list_all().await?;
@@ -458,12 +471,52 @@ impl SystemBackend {
             });
         }
 
+        // Each requested share path goes to the deepest namespace in scope
+        // that holds it (T591).
+        let mut checks_for: HashMap<String, Vec<String>> = HashMap::new();
+        for path in &requested_share_paths {
+            let home = namespaces
+                .iter()
+                .filter(|ns| ns.path.is_empty() || path.starts_with(&format!("{}/", ns.path)))
+                .max_by_key(|ns| ns.path.len())
+                .ok_or_else(|| {
+                    bv_error_response_status!(400, format!("share path {path:?} is outside the report's namespaces"))
+                })?;
+            checks_for.entry(home.path.clone()).or_default().push(path.clone());
+        }
+        let mut share_checks: Vec<Value> = Vec::new();
+        let mut retired_seen: Vec<(String, String)> = Vec::new();
+
         let mut ns_rows = Vec::with_capacity(namespaces.len());
         for ns in &namespaces {
             let mounts = self.report_mounts(&ns.uuid, &ns.path).await?;
             let mut evals: Vec<NsEval> = Vec::with_capacity(profiles.len());
             for p in &profiles {
                 evals.push(self.evaluate_profile(policy_store, p, &ns.path, false).await?);
+            }
+            // The sharing rules that bind this namespace's items: its own and
+            // every ancestor's (T591).
+            let ns_rules = rule_store.chain(&ns.path).await?;
+            let ns_opt = if ns.path.is_empty() { None } else { Some(ns.path.as_str()) };
+            for path in checks_for.get(&ns.path).map(Vec::as_slice).unwrap_or_default() {
+                let check = share_check(policy_store, &ns_rules, path, ns_opt, &profiles, &evals).await?;
+                share_checks.push(check);
+            }
+            // A policy that still names a retired capability (T591) is
+            // reported once per namespace and name.
+            for e in &evals {
+                for name in &e.evaluated {
+                    let seen = (ns.path.clone(), name.clone());
+                    if retired_seen.contains(&seen) {
+                        continue;
+                    }
+                    retired_seen.push(seen);
+                    if let Ok(Some(policy)) = policy_store.get_policy_ns(name, PolicyType::Acl, &ns.path).await {
+                        if let Some(note) = policy.retired_capabilities_note() {
+                            warnings.push(format!("{} (namespace {}): it has no effect", note, ns_label(&ns.path)));
+                        }
+                    }
+                }
             }
 
             let mut status = Map::new();
@@ -485,7 +538,7 @@ impl SystemBackend {
                 for (i, p) in profiles.iter().enumerate() {
                     let acl = if m.global { global[i].as_ref() } else { evals[i].acl.as_ref() };
                     let admin = p.auth.policies.iter().any(|name| name == "admin");
-                    results.insert(p.name.into(), mount_result(acl, &m.qualified, admin));
+                    results.insert(p.name.into(), mount_result(acl, &m.qualified, admin, &ns_rules));
                 }
                 mount_rows.push(json!({
                     "path": m.path,
@@ -513,6 +566,9 @@ impl SystemBackend {
             })
             .collect();
 
+        let in_scope: Vec<String> = namespaces.iter().map(|ns| ns.path.clone()).collect();
+        let (share_violations, truncated) = share_violations(policy_store, &in_scope).await?;
+
         let data = json!({
             "scope_namespace": scope_ns,
             "machine_auth_available": machine_auth_available,
@@ -520,6 +576,9 @@ impl SystemBackend {
             "profiles": profile_rows,
             "warnings": warnings,
             "namespaces": ns_rows,
+            "share_checks": share_checks,
+            "share_violations": share_violations,
+            "share_violations_truncated": truncated,
         });
         Ok(Some(Response::data_response(data.as_object().cloned())))
     }
@@ -704,6 +763,7 @@ impl SystemBackend {
         let profiles =
             vec![Profile { name: "sso", auth, binding_ns: login_ns.clone(), child_visible, refused: root_refusal }];
         self.finish_report(
+            req,
             policy_store,
             scope_ns,
             machine_auth_available,
@@ -929,6 +989,7 @@ impl SystemBackend {
             });
         }
         self.finish_report(
+            req,
             policy_store,
             scope_ns,
             machine_auth_available,
@@ -1147,17 +1208,15 @@ fn machine_session_profile(name: &'static str, session: &Value, spiffe_id: &str,
     Profile { name, auth, binding_ns, child_visible, refused: refused.or(namespace_refusal).or(root_refusal) }
 }
 
-/// How a session may share the objects at a mount path (T588), from its
-/// ungated verdict there: `unrestricted` (the root ACL, or `admin` with no
-/// `unsharable`), `refused` (`unsharable` applies: no new share, the owner's
-/// included), `delegated` (`share`: objects it does not own too, bounded to
-/// what it holds) or `owner_only` (its own objects, as before T588).
-fn sharing_verdict(acl: &ACL, admin: bool, verdict: &[String]) -> &'static str {
-    if acl.root {
-        "unrestricted"
-    } else if verdict.iter().any(|c| c == "unsharable") {
+/// How a session may share the objects at a mount path (T588, T591):
+/// `refused` when a `deny` sharing rule covers the whole mount (it binds root
+/// too), else from the session's ungated verdict there: `unrestricted` (the
+/// root ACL, or `admin`), `delegated` (`share`: objects it does not own too,
+/// bounded to what it holds) or `owner_only` (its own objects).
+fn sharing_verdict(acl: &ACL, admin: bool, verdict: &[String], covered_by_deny: bool) -> &'static str {
+    if covered_by_deny {
         "refused"
-    } else if admin {
+    } else if acl.root || admin {
         "unrestricted"
     } else if verdict.iter().any(|c| c == "share") {
         "delegated"
@@ -1166,15 +1225,33 @@ fn sharing_verdict(acl: &ACL, admin: bool, verdict: &[String]) -> &'static str {
     }
 }
 
-/// Capabilities that grant something: not `deny`, not `unsharable` (T588).
+/// Capabilities that grant something: not `deny`.
 fn is_grant(cap: &str) -> bool {
-    cap != "deny" && cap != "unsharable"
+    cap != "deny"
+}
+
+/// The sharing rules (T591) that can match an item under the mount.
+fn rules_under_mount(rules: &[SharingRule], qualified: &str) -> Vec<Value> {
+    rules
+        .iter()
+        .filter(|r| sharing_rules::pattern_reaches(&r.matcher.path, qualified))
+        .map(|r| r.reference().to_json())
+        .collect()
 }
 
 /// One profile's answer for one mount. `acl` is `None` when the profile cannot
 /// reach the mount (namespace not operable, or no login would mint it).
 /// `admin`: the session carries the `admin` policy, which shares any object.
-fn mount_result(acl: Option<&ACL>, qualified: &str, admin: bool) -> Value {
+/// `rules`: the sharing rules binding the mount's namespace (T591).
+fn mount_result(acl: Option<&ACL>, qualified: &str, admin: bool, rules: &[SharingRule]) -> Value {
+    let sharing_rules = rules_under_mount(rules, qualified);
+    // Kept for the GUI type: now "a `deny` sharing rule reaches under the
+    // mount", derived from sharing rules, never from ACLs (T591).
+    let unsharable_below = rules
+        .iter()
+        .any(|r| r.share == ShareEffect::Deny && sharing_rules::pattern_reaches(&r.matcher.path, qualified));
+    let covered_by_deny =
+        rules.iter().any(|r| r.share == ShareEffect::Deny && sharing_rules::pattern_covers(&r.matcher.path, qualified));
     let Some(acl) = acl else {
         return json!({
             "reachable": false,
@@ -1184,7 +1261,8 @@ fn mount_result(acl: Option<&ACL>, qualified: &str, admin: bool) -> Value {
             "granted_below": [],
             "conditional": false,
             "sharing": "none",
-            "unsharable_below": false,
+            "unsharable_below": unsharable_below,
+            "sharing_rules": sharing_rules,
             "rules": [],
         });
     };
@@ -1197,8 +1275,6 @@ fn mount_result(acl: Option<&ACL>, qualified: &str, admin: bool) -> Value {
             .filter(|r| r.qualifier.is_none() && !r.capabilities.iter().any(|c| c == "deny"))
             .flat_map(|r| r.capabilities.iter().filter(|c| is_grant(c)).cloned()),
     );
-    let unsharable_below =
-        rules.iter().any(|r| r.qualifier.is_none() && r.capabilities.iter().any(|c| c == "unsharable"));
     let conditional = rules.iter().any(|r| r.qualifier.is_some());
     // The verdict at the mount path counts only ungated rules. A capability
     // probe is a LIST, which skips a layered rule's gate, so the plain probe
@@ -1208,7 +1284,7 @@ fn mount_result(acl: Option<&ACL>, qualified: &str, admin: bool) -> Value {
     let conditional_capabilities: Vec<String> =
         canonical_caps(acl.capabilities(qualified).into_iter().filter(|c| is_grant(c) && !verdict.contains(c)));
     let held = verdict.iter().any(|c| is_grant(c));
-    let sharing = sharing_verdict(acl, admin, &verdict);
+    let sharing = sharing_verdict(acl, admin, &verdict, covered_by_deny);
     let visible =
         acl.has_mount_access(qualified) && (held || !granted_below.is_empty() || conditional_capabilities.is_empty());
     let rule_rows: Vec<Value> = rules
@@ -1232,8 +1308,170 @@ fn mount_result(acl: Option<&ACL>, qualified: &str, admin: bool) -> Value {
         "conditional": conditional,
         "sharing": sharing,
         "unsharable_below": unsharable_below,
+        "sharing_rules": sharing_rules,
         "rules": rule_rows,
     })
+}
+
+/// At most this many `share_paths` per report.
+const MAX_SHARE_PATHS: usize = 50;
+/// At most this many violations are listed; then `share_violations_truncated`.
+const MAX_SHARE_VIOLATIONS: usize = 500;
+
+/// The request's `share_paths` (T591): trimmed, no empties, at most
+/// [`MAX_SHARE_PATHS`]. A list of strings, or one comma-separated string.
+fn share_paths_field(req: &Request) -> Result<Vec<String>, RvError> {
+    let raw = match req.get_data("share_paths") {
+        Ok(Value::Array(items)) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bv_error_response_status!(400, "share_paths must be a list of strings"))?,
+        Ok(Value::String(s)) => s.split(',').map(str::to_string).collect(),
+        Ok(Value::Null) | Err(_) => Vec::new(),
+        Ok(_) => return Err(bv_error_response_status!(400, "share_paths must be a list of strings")),
+    };
+    let paths: Vec<String> =
+        raw.into_iter().map(|p| p.trim().trim_start_matches('/').to_string()).filter(|p| !p.is_empty()).collect();
+    if paths.len() > MAX_SHARE_PATHS {
+        return Err(bv_error_response_status!(400, format!("at most {MAX_SHARE_PATHS} share_paths per report")));
+    }
+    Ok(paths)
+}
+
+/// One `share_checks` row (T591): what the lock and the sharing rules say
+/// about the item (or plain path) `path` in namespace `ns`, and whether each
+/// profile may share it. A profile's `share` is its ungated verdict on the
+/// item's policy path; `owner_only` means it may share the item only if it
+/// owns it.
+#[maybe_async::maybe_async]
+async fn share_check(
+    policy_store: &PolicyStore,
+    ns_rules: &[SharingRule],
+    path: &str,
+    ns: Option<&str>,
+    profiles: &[Profile],
+    evals: &[NsEval],
+) -> Result<Value, RvError> {
+    let target = target_of_policy_path(&policy_store.router, path, ns)?;
+    let (verdict, primary) = match &target {
+        Some((kind, key)) => {
+            let verdict = policy_store.sharing_verdict(*kind, key, ns).await?;
+            (verdict, share_paths(&policy_store.router, *kind, key, ns)?.primary)
+        }
+        None => (sharing_rules::evaluate(ns_rules, &[path.to_string()], None), path.to_string()),
+    };
+    let shareable = verdict.shareable();
+    let mut per_profile = Map::new();
+    for (p, e) in profiles.iter().zip(evals) {
+        let admin = p.auth.policies.iter().any(|name| name == "admin");
+        let via = match e.acl.as_ref() {
+            None => "none",
+            Some(acl) if acl.root => "root",
+            Some(_) if admin => "admin",
+            Some(acl) if acl.explain_capability(&primary, Capability::Share).allowed => "share",
+            Some(_) => "owner_only",
+        };
+        let may_share = shareable != "no" && matches!(via, "root" | "admin" | "share");
+        per_profile.insert(p.name.into(), json!({ "may_share": may_share, "via": via }));
+    }
+    let mut row = verdict.to_json();
+    row.insert("path".into(), json!(path));
+    row.insert("namespace".into(), json!(ns.unwrap_or("")));
+    row.insert("target_kind".into(), json!(target.as_ref().map(|(k, _)| k.as_str())));
+    row.insert("target".into(), json!(target.as_ref().map(|(_, key)| key.clone())));
+    row.insert("profiles".into(), Value::Object(per_profile));
+    Ok(Value::Object(row))
+}
+
+/// An error's text for a report row: a status error's own message.
+fn status_text(e: RvError) -> String {
+    match e {
+        RvError::ErrResponseStatus(_, m) => m,
+        other => other.to_string(),
+    }
+}
+
+/// The namespace (of `scope`) a share-store key belongs to: the deepest one
+/// whose path prefixes it, else the root when it is in scope.
+fn namespace_of_key<'a>(key: &str, scope: &'a [String]) -> Option<&'a str> {
+    scope
+        .iter()
+        .filter(|ns| ns.is_empty() || key.starts_with(&format!("{ns}/")))
+        .max_by_key(|ns| ns.len())
+        .map(String::as_str)
+}
+
+/// Existing shares in the namespaces of `scope` that a lock or a sharing rule
+/// would refuse now (T591): they are kept and keep working, so they are
+/// reported. Expired shares are skipped. At most [`MAX_SHARE_VIOLATIONS`].
+#[maybe_async::maybe_async]
+async fn share_violations(policy_store: &PolicyStore, scope: &[String]) -> Result<(Vec<Value>, bool), RvError> {
+    let Some(store): Option<std::sync::Arc<ShareStore>> = policy_store.share_store() else {
+        return Ok((Vec::new(), false));
+    };
+    let kinds =
+        [ShareTargetKind::KvSecret, ShareTargetKind::Resource, ShareTargetKind::File, ShareTargetKind::AssetGroup];
+    let mut out = Vec::new();
+    for kind in kinds {
+        for key in store.list_target_canonicals(kind).await? {
+            let Some(ns) = namespace_of_key(&key, scope) else {
+                continue;
+            };
+            let ns_opt = if ns.is_empty() { None } else { Some(ns) };
+            let verdict = match policy_store.sharing_verdict(kind, &key, ns_opt).await {
+                Ok(v) => v,
+                // A target whose paths no longer resolve (its mount is gone)
+                // is not judged here; a rule read failure still fails.
+                Err(RvError::ErrResponseStatus(400, _)) => continue,
+                Err(e) => return Err(e),
+            };
+            if verdict.shareable() == "yes" {
+                continue;
+            }
+            for share in store.list_shares_for_target(kind, &key).await? {
+                if share.is_expired() {
+                    continue;
+                }
+                let (violation, rule, detail) = if verdict.lock.is_some() {
+                    let detail = match &verdict.via_member {
+                        Some(m) => format!("its member {m} is locked"),
+                        None => "the item is locked".to_string(),
+                    };
+                    ("locked", Value::Null, detail)
+                } else if let Some(r) = &verdict.denied_by {
+                    ("rule-deny", json!(r.label()), format!("sharing rule {} refuses sharing", r.label()))
+                } else if let Some(ceiling) = &verdict.ceiling {
+                    let start = chrono::DateTime::parse_from_rfc3339(&share.granted_at)
+                        .map(|t| t.with_timezone(&chrono::Utc))
+                        .unwrap_or_else(|_| chrono::Utc::now());
+                    let grantee = grantee_key(&share.grantee_kind, &share.grantee_entity_id);
+                    match ceiling.check(&[grantee], &share.capabilities, &share.expires_at, start) {
+                        Ok(()) => continue,
+                        Err(e) => ("rule-restrict", json!(ceiling.rules.join(", ")), status_text(e)),
+                    }
+                } else {
+                    continue;
+                };
+                if out.len() >= MAX_SHARE_VIOLATIONS {
+                    return Ok((out, true));
+                }
+                out.push(json!({
+                    "target_kind": kind.as_str(),
+                    "target_path": key,
+                    "namespace": ns,
+                    "grantee_kind": if share.grantee_kind.is_empty() { "entity" } else { share.grantee_kind.as_str() },
+                    "grantee": share.grantee_entity_id,
+                    "capabilities": share.capabilities,
+                    "expires_at": share.expires_at,
+                    "violation": violation,
+                    "rule": rule,
+                    "detail": detail,
+                }));
+            }
+        }
+    }
+    Ok((out, false))
 }
 
 /// `sys/permission-report` end to end, through `Core::handle_request` with real
@@ -1431,36 +1669,96 @@ mod tests {
         assert!(!names(&res["conditional_capabilities"]).contains(&"read".to_string()));
     }
 
-    /// `share` and `unsharable` (T588) are listed in canonical order and
-    /// decide the mount's `sharing` verdict, `unsharable` winning over
-    /// `share`; neither counts as a grant below the mount.
+    /// T591: `share` decides the ACL part of the sharing verdict; an
+    /// `unsharable` a 0.53.0 policy still stores has no effect and is warned
+    /// about; sharing rules decide whether the items may be shared (`refused`
+    /// when a `deny` covers the mount, `unsharable_below` when one reaches
+    /// under it), are checked per path, and an existing share they would
+    /// refuse now is reported, not deleted.
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
-    async fn sharing_capabilities_decide_the_sharing_verdict() {
+    async fn sharing_rules_decide_the_sharing_verdict() {
+        use std::str::FromStr;
+
+        // The vault's modules are the facade's build of this crate (the
+        // dev-dependency cycle), so its module is looked up by that type.
+        use bastion_vault::modules::policy::{Policy, PolicyModule};
+
+        use crate::modules::identity::{SecretShare, ShareStore, ShareTargetKind};
+
         let (_bv, core, root) = vault("permission_report_sharing").await;
         policy(&core, &root, None, "p-share", r#"path "grp/*" { capabilities = ["share", "read"] }"#).await;
-        let lock = "path \"mkv/*\" {\n  capabilities = [\"share\", \"unsharable\"]\n}\n\
-                    path \"secret/locked/*\" {\n  capabilities = [\"unsharable\"]\n}";
-        policy(&core, &root, None, "p-lock", lock).await;
+        // As 0.53.0 stored it: the write API refuses `unsharable` now.
+        let store = core.module_manager().get_module::<PolicyModule>("policy").unwrap().policy_store.load_full();
+        let mut old = Policy::from_str("path \"mkv/*\" {\n  capabilities = [\"share\", \"unsharable\"]\n}").unwrap();
+        old.name = "p-lock".into();
+        store.set_policy(old).await.unwrap();
+        let deny = json!({ "path": "mkv/*", "share": "deny" });
+        ok(&core, &root, Operation::Write, "sys/sharing-rules/mkv-closed", None, deny).await;
+        let restrict = json!({ "path": "secret/data/prod/*", "share": "restrict", "allowed_grantees": ["group:sre"] });
+        ok(&core, &root, Operation::Write, "sys/sharing-rules/secret-sre", None, restrict).await;
         user(&core, &root, "sam", "p-share,p-lock,p-user").await;
-        let r = report(&core, &root, json!({ "username": "sam" })).await.unwrap();
+        // A share that predates the deny rule: kept, and reported.
+        let shares = ShareStore::new(core.as_ref()).await.unwrap();
+        let old_share = SecretShare {
+            target_kind: "kv-secret".into(),
+            target_path: "mkv/old".into(),
+            grantee_entity_id: "e-bob".into(),
+            granted_by_entity_id: "e-sam".into(),
+            capabilities: vec!["read".into()],
+            ..Default::default()
+        };
+        shares.set_share(old_share).await.unwrap();
+
+        let body = json!({ "username": "sam", "share_paths": ["mkv/x", "secret/data/prod/db", "grp/x"] });
+        let r = report(&core, &root, body).await.unwrap();
 
         let grp = &mount(&r, "", "grp/")["results"]["user"];
         assert_eq!(names(&grp["capabilities"]), ["read", "share"]);
         assert_eq!(grp["sharing"], "delegated");
-        assert_eq!(names(&grp["granted_below"]), ["read", "share"]);
+        assert_eq!(grp["unsharable_below"], false);
+        assert_eq!(grp["sharing_rules"], json!([]));
 
         let mkv = &mount(&r, "", "mkv/")["results"]["user"];
-        assert_eq!(names(&mkv["capabilities"]), ["unsharable"], "unsharable masks share");
-        assert_eq!(mkv["sharing"], "refused");
-        // `granted_below` summarises the rules as written; the verdict above is what holds.
-        assert_eq!(names(&mkv["granted_below"]), ["share"]);
+        assert_eq!(names(&mkv["capabilities"]), ["share"], "the stored `unsharable` withholds nothing");
+        assert_eq!(mkv["sharing"], "refused", "a deny rule covers the mount");
         assert_eq!(mkv["unsharable_below"], true);
+        assert_eq!(mkv["sharing_rules"][0]["name"], "mkv-closed");
 
         let secret = &mount(&r, "", "secret/")["results"]["user"];
         assert_eq!(secret["sharing"], "owner_only");
-        assert_eq!(secret["unsharable_below"], true);
-        assert!(!names(&secret["granted_below"]).contains(&"unsharable".to_string()));
-        assert_eq!(grp["unsharable_below"], false);
+        assert_eq!(secret["unsharable_below"], false, "a restrict rule is not a refusal");
+        assert_eq!(secret["sharing_rules"][0]["name"], "secret-sre");
+
+        let warnings = names(&r["warnings"]).join("\n");
+        assert!(warnings.contains("\"p-lock\"") && warnings.contains("unsharable"), "{warnings}");
+
+        let checks = r["share_checks"].as_array().unwrap();
+        let check = |p: &str| checks.iter().find(|c| c["path"] == p).unwrap_or_else(|| panic!("{p} in {checks:?}"));
+        let m = check("mkv/x");
+        assert_eq!((m["shareable"].as_str(), m["target_kind"].as_str()), (Some("no"), Some("kv-secret")));
+        assert_eq!(m["refused_by"]["rule"], "mkv-closed");
+        assert_eq!(m["profiles"]["user"], json!({ "may_share": false, "via": "share" }));
+        let p = check("secret/data/prod/db");
+        assert_eq!(p["shareable"], "restricted");
+        assert_eq!(p["ceiling"]["allowed_grantees"], json!(["group_user:sre"]));
+        assert_eq!(p["profiles"]["user"]["via"], "owner_only");
+        let g = check("grp/x");
+        assert_eq!(g["shareable"], "yes");
+        assert_eq!(g["profiles"]["user"], json!({ "may_share": true, "via": "share" }));
+
+        let violations = r["share_violations"].as_array().unwrap();
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert_eq!(violations[0]["target_path"], "mkv/old");
+        assert_eq!(
+            (violations[0]["violation"].as_str(), violations[0]["rule"].as_str()),
+            (Some("rule-deny"), Some("mkv-closed"))
+        );
+        assert_eq!(r["share_violations_truncated"], false);
+        // Reported, never deleted.
+        assert_eq!(shares.list_shares_for_target(ShareTargetKind::KvSecret, "mkv/old").await.unwrap().len(), 1);
+
+        let outside = report(&core, &root, json!({ "username": "sam", "share_paths": [1] })).await;
+        assert_eq!(status(&outside).map(|(c, _)| c), Some(400));
     }
 
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]

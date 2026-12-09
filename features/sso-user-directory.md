@@ -27,10 +27,16 @@ store, route and whole-vault renewal tests (the renew handlers run through the
 router); the login half is the shared `sso_token_policies` the callbacks call,
 tested through the real barrier, not through a live IdP.
 
+**Phase 3 (T590) — done with caveats.** The record (format version 3) also
+carries the user's second factor: `mfa_required`, an admin-bound TOTP key and
+the security keys the user enrolled. A login of a user who must use MFA gets
+no token until one is verified. Design, API and caveats: features/sso-mfa.md.
+
 | Phase | Scope | Status |
 |---|---|---|
 | 1 (T555) | Directory record, login wiring, `v2/sys/sso/users`, Users → SSO Users tab | Done with caveats |
 | 2 (T571) | Admin-assigned per-user policies, login merge, renewal check, policy picker | Done with caveats |
+| 3 (T590) | Per-user second factor (TOTP, FIDO2) after the IdP login — spec in features/sso-mfa.md | Done with caveats |
 
 ## Motivation
 
@@ -57,12 +63,13 @@ URI, a name containing `/`) to one flat storage key; hex digits never contain
 (`oidc/` or `saml/`, the same key `NsAssignmentStore` and the entity alias
 use), `auth_method`, `role`, `subject`, `email`, `email_source`
 (`none`/`idp`/`admin`), `first_login`, `last_login`, `login_count`,
-`policies` (T571).
+`policies` (T571), `mfa_required`, `totp_mount`, `totp_key`,
+`fido2_credentials`, `totp_used` (T590, features/sso-mfa.md).
 
-Persisted format: `version` 2 (1 was T555; 2 added `policies`). Every field
-after `username` and `mount` is `#[serde(default)]`, so a version-1 record
-reads with no policies and is rewritten as version 2 by the next login or
-edit. A record whose `version` is newer than the running build is read but
+Persisted format: `version` 3 (1 was T555; 2 added `policies`; 3 added the
+second factor). Every field after `username` and `mount` is
+`#[serde(default)]`, so an older record reads with no policies and no second
+factor and is rewritten as version 3 by the next login or edit. A record whose `version` is newer than the running build is read but
 never overwritten (an older binary would drop fields it does not know); the
 login still succeeds and the refusal is logged. That is also what protects an
 assignment during a rolling upgrade: a T555 build refuses to rewrite a
@@ -193,8 +200,8 @@ is a separate decision.
 - Per-mount keys: both backends stamp the literal `oidc/` / `saml/` as
   `mount_path`, so two OIDC mounts share one key space, exactly as their
   namespace assignments already do.
-- `login_count` is read-modify-write without a storage lock; two concurrent
-  logins of the same principal may undercount it by one.
+- Since T590 every read-modify-write of a record holds a per-record storage
+  lock, so concurrent logins no longer undercount `login_count`.
 
 ## Key Reference Files
 

@@ -25,7 +25,9 @@ pub async fn permission_report_options(state: State<'_, AppState>) -> CmdResult<
 /// `approle`, for an AppRole role (`approle_mount`, `role_name`); with `sso`,
 /// for an OIDC/SAML principal (`sso_mount`, `username`, optional `role_name`).
 /// `login_namespace: None` lets the server pick where the login would land;
-/// `Some("")` is the root.
+/// `Some("")` is the root. `share_paths` (T591) asks for a sharing check of each
+/// namespace-qualified policy path (`share_checks` in the answer); blank entries
+/// are dropped and an empty list is not sent.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn permission_report(
@@ -39,6 +41,7 @@ pub async fn permission_report(
     login_namespace: Option<String>,
     machine_mount: Option<String>,
     machine_id: Option<String>,
+    share_paths: Option<Vec<String>>,
 ) -> CmdResult<Value> {
     let mut body = Map::new();
     let mut put = |key: &str, value: Option<String>| {
@@ -59,6 +62,16 @@ pub async fn permission_report(
     // `Some("")` names the root namespace, so it is sent as is (`put` skips blanks).
     if let Some(ns) = login_namespace {
         body.insert("login_namespace".into(), Value::String(ns));
+    }
+    let share_paths: Vec<Value> = share_paths
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .map(Value::String)
+        .collect();
+    if !share_paths.is_empty() {
+        body.insert("share_paths".into(), Value::Array(share_paths));
     }
     let resp = make_request(&state, Operation::Write, "sys/permission-report".to_string(), Some(body)).await?;
     Ok(resp.and_then(|r| r.data).map(Value::Object).unwrap_or(Value::Null))

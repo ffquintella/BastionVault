@@ -112,6 +112,8 @@ impl SamlBackend {
         backend.paths.push(Arc::new(self.role_list_path()));
         backend.paths.push(Arc::new(self.login_path()));
         backend.paths.push(Arc::new(self.callback_path()));
+        // The SSO second factor (T590): `v2/mfa/*`, the factor paths unauth.
+        bv_auth_sso_mfa::register(&mut backend, self.inner.core.clone(), "saml/");
 
         backend
     }

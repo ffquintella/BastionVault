@@ -5,6 +5,7 @@ import { open as shellOpen } from "@tauri-apps/plugin-shell";
 import { AuthLayout } from "../components/AuthLayout";
 import { Modal } from "../components/ui";
 import { UnsealModal } from "../components/UnsealModal";
+import { SsoMfaStep } from "../components/SsoMfaStep";
 import { MACHINE_IDENTITY_MESSAGE } from "../components/SessionMonitor";
 import { useAuthStore } from "../stores/authStore";
 import { useVaultStore } from "../stores/vaultStore";
@@ -217,6 +218,8 @@ export function LoginPage() {
   const [ssoLoaded, setSsoLoaded] = useState(false);
   const [oidcPhase, setOidcPhase] = useState<"idle" | "consent">("idle");
   const [pendingMount, setPendingMount] = useState<string | null>(null);
+  // T590: an SSO login the vault held for its second factor.
+  const [ssoMfa, setSsoMfa] = useState<api.SsoMfaChallenge | null>(null);
 
   // Fetch the SSO provider list on mount. Failure is silent — we
   // just end up with an empty list, the SSO tab hides, and the user
@@ -358,6 +361,14 @@ export function LoginPage() {
       setOidcPhase("consent");
       await shellOpen(start.authUrl);
       const result = await api.oidcLoginComplete({ sessionId });
+      // The loopback session is consumed once the callback has run.
+      sessionId = null;
+      if (result.mfa) {
+        // T590: no token yet; the second step below finishes the sign-in.
+        setSsoMfa(result.mfa);
+        return;
+      }
+      if (!result.token) throw new Error("The vault issued no token for this sign-in.");
       await finalizeLogin(result.token, result.policies);
       navigate("/dashboard");
     } catch (err: unknown) {
@@ -581,7 +592,19 @@ export function LoginPage() {
         </form>
       )}
 
-      {tab === "oidc" && (
+      {tab === "oidc" && ssoMfa && (
+        <SsoMfaStep
+          challenge={ssoMfa}
+          onDone={async (t, p) => {
+            await finalizeLogin(t, p);
+            setSsoMfa(null);
+            navigate("/dashboard");
+          }}
+          onCancel={() => setSsoMfa(null)}
+        />
+      )}
+
+      {tab === "oidc" && !ssoMfa && (
         <div className="space-y-3">
           <p className="text-xs text-[var(--color-text-muted)]">
             Sign in through your organization's identity provider. A new

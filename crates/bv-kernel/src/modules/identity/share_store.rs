@@ -31,6 +31,7 @@ use crate::{
 };
 
 use super::owner_store::OwnerStore;
+use crate::modules::policy::sharing_rules::{SharingLock, SHARING_LOCK_VERSION};
 
 const SHARE_PRIMARY_SUB_PATH: &str = "sharing/primary/";
 const SHARE_BY_GRANTEE_SUB_PATH: &str = "sharing/by-grantee/";
@@ -39,6 +40,14 @@ const SHARE_BY_GRANTEE_SUB_PATH: &str = "sharing/by-grantee/";
 /// `<20-digit-nanos>` so a natural sort yields chronological order;
 /// the aggregator in the system backend walks this flat view.
 pub(crate) const SHARE_HISTORY_SUB_PATH: &str = "sharing/history/";
+/// Per-item sharing locks (T591, features/sharing-rules.md), keyed by the
+/// share store's own `target_hash`: `sys/sharing/locks/<target_hash>`.
+const SHARE_LOCK_SUB_PATH: &str = "sharing/locks/";
+/// History ops of a lock change and of a sharing-rule change (T591).
+pub const SHARE_OP_LOCK: &str = "lock";
+pub const SHARE_OP_UNLOCK: &str = "unlock";
+pub const SHARE_OP_RULE_WRITE: &str = "rule-write";
+pub const SHARE_OP_RULE_DELETE: &str = "rule-delete";
 
 /// History op of a share written through the share API.
 pub const SHARE_OP_GRANT: &str = "grant";
@@ -201,6 +210,7 @@ pub struct ShareStore {
     primary_view: Arc<BarrierView>,
     by_grantee_view: Arc<BarrierView>,
     history_view: Arc<BarrierView>,
+    lock_view: Arc<BarrierView>,
 }
 
 #[maybe_async::maybe_async]
@@ -213,8 +223,9 @@ impl ShareStore {
         let primary_view = Arc::new(system_view.new_sub_view(SHARE_PRIMARY_SUB_PATH));
         let by_grantee_view = Arc::new(system_view.new_sub_view(SHARE_BY_GRANTEE_SUB_PATH));
         let history_view = Arc::new(system_view.new_sub_view(SHARE_HISTORY_SUB_PATH));
+        let lock_view = Arc::new(system_view.new_sub_view(SHARE_LOCK_SUB_PATH));
 
-        Ok(Arc::new(Self { primary_view, by_grantee_view, history_view }))
+        Ok(Arc::new(Self { primary_view, by_grantee_view, history_view, lock_view }))
     }
 
     /// Canonicalize a share target's path. A KV target is already the owner
@@ -523,6 +534,13 @@ impl ShareStore {
 
         let old_hash = Self::target_hash(kind, &old_canonical);
         let new_hash = Self::target_hash(kind, &new_canonical);
+        // A lock is the item's, so it moves with it (T591); written before
+        // the old one is removed, like the shares below.
+        if let Some(mut lock) = self.get_lock(kind, &old_canonical).await? {
+            lock.target_path = new_canonical.clone();
+            self.lock_view.put(&StorageEntry { key: new_hash.clone(), value: serde_json::to_vec(&lock)? }).await?;
+            self.lock_view.delete(&old_hash).await?;
+        }
         let shares = self.list_shares_for_target(kind, &old_canonical).await?;
         let mut moved = 0usize;
 
@@ -746,6 +764,11 @@ impl ShareStore {
         target_path: &str,
         actor_entity_id: &str,
     ) -> Result<usize, RvError> {
+        // The item is gone, so is its lock (T591): a new item of the same
+        // name must not inherit it. Recorded like the revokes below.
+        if Self::canonicalize(kind, target_path).is_some() {
+            self.clear_lock(kind, target_path, actor_entity_id).await?;
+        }
         let shares = self.list_shares_for_target(kind, target_path).await?;
         let count = shares.len();
         for s in shares {
@@ -765,6 +788,88 @@ impl ShareStore {
             .await?;
         }
         Ok(count)
+    }
+
+    /// The lock on `(kind, target_path)`, if any (T591). A record that does not
+    /// parse or has another version is an error, never "unlocked".
+    pub async fn get_lock(&self, kind: ShareTargetKind, target_path: &str) -> Result<Option<SharingLock>, RvError> {
+        let Some(canonical) = Self::canonicalize(kind, target_path) else {
+            return Err(bv_error_string!("invalid share target_path"));
+        };
+        let key = Self::target_hash(kind, &canonical);
+        let Some(entry) = self.lock_view.get(&key).await? else {
+            return Ok(None);
+        };
+        let lock: SharingLock = serde_json::from_slice(&entry.value)
+            .map_err(|e| bv_error_string!(format!("the sharing lock of {canonical} is malformed ({e})")))?;
+        if lock.v != SHARING_LOCK_VERSION {
+            return Err(bv_error_string!(format!(
+                "the sharing lock of {canonical} has version {} and this build reads version {SHARING_LOCK_VERSION}",
+                lock.v
+            )));
+        }
+        Ok(Some(lock))
+    }
+
+    /// Lock sharing on `(kind, target_path)` (idempotent: a new reason or
+    /// actor replaces the old), recorded in the history as `lock`.
+    pub async fn set_lock(
+        &self,
+        kind: ShareTargetKind,
+        target_path: &str,
+        actor_entity_id: &str,
+        reason: &str,
+    ) -> Result<SharingLock, RvError> {
+        let canonical =
+            Self::canonicalize(kind, target_path).ok_or_else(|| bv_error_string!("invalid share target_path"))?;
+        let lock = SharingLock {
+            v: SHARING_LOCK_VERSION,
+            target_kind: kind.as_str().to_string(),
+            target_path: canonical.clone(),
+            locked_by: actor_entity_id.to_string(),
+            locked_at: Utc::now().to_rfc3339(),
+            reason: reason.to_string(),
+        };
+        let key = Self::target_hash(kind, &canonical);
+        self.lock_view.put(&StorageEntry { key, value: serde_json::to_vec(&lock)? }).await?;
+        self.record(SHARE_OP_LOCK, kind.as_str(), &canonical, actor_entity_id).await;
+        Ok(lock)
+    }
+
+    /// Unlock `(kind, target_path)`; `false` when it was not locked. Recorded
+    /// as `unlock` when it was.
+    pub async fn clear_lock(
+        &self,
+        kind: ShareTargetKind,
+        target_path: &str,
+        actor_entity_id: &str,
+    ) -> Result<bool, RvError> {
+        let canonical =
+            Self::canonicalize(kind, target_path).ok_or_else(|| bv_error_string!("invalid share target_path"))?;
+        let key = Self::target_hash(kind, &canonical);
+        if self.lock_view.get(&key).await?.is_none() {
+            return Ok(false);
+        }
+        self.lock_view.delete(&key).await?;
+        self.record(SHARE_OP_UNLOCK, kind.as_str(), &canonical, actor_entity_id).await;
+        Ok(true)
+    }
+
+    /// One history row with no grantee: a lock change or a sharing-rule change
+    /// (`target_kind` `sharing-rule`, `target_path` `<ns>/<name>`). A history
+    /// failure does not fail the change (as for grants), but is logged.
+    pub async fn record(&self, op: &str, target_kind: &str, target_path: &str, actor_entity_id: &str) {
+        let hist = ShareHistoryEntry {
+            ts: Utc::now().to_rfc3339(),
+            actor_entity_id: actor_entity_id.to_string(),
+            op: op.to_string(),
+            target_kind: target_kind.to_string(),
+            target_path: target_path.to_string(),
+            ..Default::default()
+        };
+        if let Err(e) = self.append_history(hist).await {
+            log::warn!("share history: the {op} of {target_kind} {target_path} was not recorded: {e}");
+        }
     }
 
     /// Append an audit entry to the share-history sub-view. Keyed by

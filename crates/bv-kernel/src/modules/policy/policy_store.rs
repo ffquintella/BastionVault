@@ -4856,7 +4856,7 @@ impl PolicyStore {
     /// Upgrade the weak Core reference and fetch the resource-group
     /// store, if the subsystem is loaded. Returns `None` otherwise —
     /// callers treat that as "no asset-group integration this turn".
-    fn resource_group_store(&self) -> Option<Arc<ResourceGroupStore>> {
+    pub(crate) fn resource_group_store(&self) -> Option<Arc<ResourceGroupStore>> {
         let core = self.core.upgrade()?;
         let module = core.module_manager().get_module::<ResourceGroupModule>("resource-group")?;
         module.store()
@@ -4973,7 +4973,7 @@ impl PolicyStore {
     /// Upgrade the weak Core reference and fetch the share store from
     /// the identity module. Returns `None` when the subsystem is not
     /// loaded.
-    fn share_store(&self) -> Option<Arc<ShareStore>> {
+    pub(crate) fn share_store(&self) -> Option<Arc<ShareStore>> {
         let core = self.core.upgrade()?;
         let module = core.module_manager().get_module::<IdentityModule>("identity")?;
         module.share_store()

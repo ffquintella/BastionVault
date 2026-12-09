@@ -163,6 +163,8 @@ const adminNav: NavItem[] = [
   { path: "/asset-groups", label: "Asset Groups" },
   { path: "/policies", label: "Policies" },
   // T573: read-only report of a user's (and machine's) effective permissions.
+  // T591: path-based rules that allow, deny or restrict sharing of the data they match.
+  { path: "/sharing-rules", label: "Sharing rules" },
   { path: "/permission-validator", label: "Permission Validator" },
   { path: "/namespaces", label: "Namespaces" },
   { path: "/mounts", label: "Mounts" },

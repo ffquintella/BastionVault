@@ -293,6 +293,21 @@ export interface SsoUserInfo {
   login_count: number;
   /** Admin-assigned policies added to the SSO role's at each login (T571). */
   policies: string[];
+  /** T590: no token until a second factor is verified. Absent from older servers. */
+  mfa_required?: boolean;
+  /** T590: admin-bound TOTP key (engine mount + key name); empty when none. */
+  totp_mount?: string;
+  totp_key?: string;
+  /** T590: security keys the user enrolled; public metadata only. */
+  fido2_credentials?: SsoFido2CredentialInfo[];
+}
+
+/** One enrolled security key of an SSO user (T590). */
+export interface SsoFido2CredentialInfo {
+  id: string;
+  label: string;
+  created: string;
+  last_used: string;
 }
 
 export interface LockoutConfig {
@@ -1370,6 +1385,102 @@ export interface AuditEvent {
 }
 
 export type ShareTargetKind = "kv-secret" | "resource" | "asset-group" | "file";
+
+// Sharing rules and item locks (T591, features/sharing-rules.md).
+
+/** What a sharing rule says about data matching its path. */
+export type SharingEffect = "deny" | "allow" | "restrict";
+
+/** A sharing rule as `v2/sys/sharing-rules/{name}` returns it. */
+export interface SharingRule {
+  name: string;
+  /** Namespace the rule was written in (`""` = root). */
+  namespace: string;
+  version?: number;
+  path: string;
+  share: SharingEffect;
+  /** `entity:<id>`, `group_user:<name>` or `group_app:<name>`; empty = unconstrained. */
+  allowed_grantees?: string[];
+  /** Share capability names; empty = unconstrained. */
+  max_capabilities?: string[];
+  require_expiry?: boolean;
+  max_ttl?: string;
+  max_ttl_seconds?: number;
+  description?: string;
+  /** The rule as an HCL `sharing_rule` block. */
+  hcl?: string;
+  updated_at?: string;
+  updated_by?: string;
+}
+
+/** `LIST v2/sys/sharing-rules`. */
+export interface SharingRuleList {
+  /** This namespace's rule names. */
+  keys: string[];
+  /** This namespace's rules. */
+  rules: SharingRule[];
+  /** Ancestor namespaces' rules, read-only here. */
+  inherited: SharingRule[];
+}
+
+/** Fields of `write_sharing_rule` when the form (not raw HCL) is used. */
+export interface SharingRuleFields {
+  path: string;
+  share: SharingEffect;
+  allowed_grantees?: string[];
+  max_capabilities?: string[];
+  require_expiry?: boolean;
+  max_ttl?: string;
+  description?: string;
+}
+
+/** `write_sharing_rule` answer: the written rule (null if the server returned none) and warnings. */
+export interface SharingRuleWriteResult {
+  rule: SharingRule | null;
+  warnings: string[];
+}
+
+/** A rule as listed in a sharing status or a report row. */
+export interface SharingRuleRef {
+  name: string;
+  namespace: string;
+  path: string;
+  share: SharingEffect;
+}
+
+export type SharingShareable = "yes" | "no" | "restricted";
+
+/** Why a share is refused: the item lock, or a `deny` rule. */
+export interface SharingRefusedBy {
+  kind: "lock" | "rule";
+  rule?: string;
+  namespace?: string;
+  path?: string;
+}
+
+/** The accumulated `restrict` ceiling; `null` lists mean unconstrained. */
+export interface SharingCeiling {
+  rules: string[];
+  allowed_grantees: string[] | null;
+  max_capabilities: string[] | null;
+  require_expiry: boolean;
+  max_ttl?: string | null;
+  max_ttl_seconds?: number | null;
+}
+
+/** `GET/PUT/DELETE v2/identity/sharing/locks/{kind}/{target}`: the target's sharing status. */
+export interface SharingStatus {
+  target_kind: string;
+  target_path: string;
+  locked: boolean;
+  locked_by?: string;
+  locked_at?: string;
+  reason?: string;
+  shareable: SharingShareable;
+  refused_by: SharingRefusedBy | null;
+  rules: SharingRuleRef[];
+  ceiling: SharingCeiling | null;
+}
 
 export interface OwnerInfo {
   target_kind: string;
@@ -2693,6 +2804,15 @@ export interface PermissionRule {
   qualifier: string | null;
 }
 
+/** A sharing rule reaching under a mount, as the report lists it. */
+export interface PermissionMountSharingRule {
+  name: string;
+  /** Namespace the rule was written in (`""` = root). */
+  namespace: string;
+  path: string;
+  share: SharingEffect;
+}
+
 export interface PermissionMountResult {
   /** False when the session cannot reach this mount at all. */
   reachable: boolean;
@@ -2711,13 +2831,18 @@ export interface PermissionMountResult {
   conditional: boolean;
   /**
    * How the session may share objects at the mount path (T588): `unrestricted`
-   * (root, or `admin` with no `unsharable`), `refused` (`unsharable` applies,
-   * owner included), `delegated` (`share`: objects it does not own too),
-   * `owner_only` (its own objects) or `none` (mount unreachable).
+   * (root, or `admin`), `refused` (a `deny` sharing rule covers the whole mount,
+   * T591), `delegated` (`share`: objects it does not own too), `owner_only`
+   * (its own objects) or `none` (mount unreachable).
    */
   sharing?: "unrestricted" | "refused" | "delegated" | "owner_only" | "none";
-  /** Some ungated rule under the mount carries `unsharable`. */
+  /**
+   * A `deny` sharing rule reaches under the mount (T591). Derived from the
+   * sharing rules, not from ACLs: the per-profile ACL no longer carries it.
+   */
   unsharable_below?: boolean;
+  /** Sharing rules reaching under the mount (T591). */
+  sharing_rules?: PermissionMountSharingRule[];
   rules: PermissionRule[];
 }
 
@@ -2807,4 +2932,39 @@ export interface PermissionReport {
   profiles: PermissionProfile[];
   warnings: string[];
   namespaces: PermissionNamespaceRow[];
+  /** One per requested `share_paths` entry (T591). Absent when none was asked. */
+  share_checks?: PermissionShareCheck[];
+  /** Existing shares a lock or sharing rule would refuse now (T591). */
+  share_violations?: PermissionShareViolation[];
+  /** True when `share_violations` was cut at the server's row limit (500). */
+  share_violations_truncated?: boolean;
+}
+
+/** Per-profile verdict of one sharing check: who may share the path. */
+export interface PermissionShareProfileVerdict {
+  may_share: boolean;
+  /** `root`, `admin`, `share`, `owner_only` or `none`. */
+  via: string;
+}
+
+/** `share_checks` row of the permission report (T591). */
+export interface PermissionShareCheck {
+  path: string;
+  shareable: SharingShareable;
+  refused_by: SharingRefusedBy | null;
+  rules: SharingRuleRef[];
+  ceiling: SharingCeiling | null;
+  locked?: boolean;
+  profiles?: Partial<Record<PermissionProfileName, PermissionShareProfileVerdict>>;
+}
+
+/** `share_violations` row of the permission report (T591). */
+export interface PermissionShareViolation {
+  target_kind: string;
+  target_path: string;
+  grantee: string;
+  /** `locked`, `rule-deny` or `rule-restrict`. */
+  violation: string;
+  rule?: string;
+  detail?: string;
 }

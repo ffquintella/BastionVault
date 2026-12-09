@@ -623,9 +623,39 @@ pub async fn fido2_native_register(
 
     let data = resp.and_then(|r| r.data).ok_or("No challenge data returned")?;
 
+    // 3-7. Run the registration ceremony against the authenticator.
+    let credential_json =
+        register_webauthn(&state, &app_handle, &Value::Object(data), &username, rp_id, rp_name, rp_origin).await?;
+
+    // 8. Send to register/complete
+    let mut body = Map::new();
+    body.insert("username".to_string(), Value::String(username));
+    body.insert("credential".to_string(), Value::String(credential_json));
+
+    make_request(&state, Operation::Write, "auth/userpass/fido2/register/complete".to_string(), Some(body)).await?;
+
+    let _ = app_handle.emit("fido2-status", "complete");
+    Ok(())
+}
+
+/// Run one WebAuthn registration ceremony for the relying party
+/// `(rp_id, rp_name, rp_origin)` and return the `PublicKeyCredential` JSON
+/// the vault's relying party expects. `challenge` is the server's
+/// `RegistrationChallengeResponse`, whole or its inner `publicKey`.
+///
+/// Shared by the userpass enrollment and the SSO second-factor enrollment
+/// (T590), so the two build `clientDataJSON` identically.
+pub(crate) async fn register_webauthn(
+    state: &State<'_, AppState>,
+    app_handle: &AppHandle,
+    challenge: &Value,
+    username: &str,
+    rp_id: String,
+    rp_name: String,
+    rp_origin: String,
+) -> CmdResult<String> {
     // 3. Parse the CreationChallengeResponse
-    let data_value = Value::Object(data.clone());
-    let public_key = data.get("publicKey").unwrap_or(&data_value);
+    let public_key = challenge.get("publicKey").unwrap_or(challenge);
 
     let challenge_b64 = public_key.get("challenge").and_then(|v| v.as_str()).ok_or("Missing challenge in response")?;
     let _challenge_bytes = base64url_decode(challenge_b64)?;
@@ -634,7 +664,7 @@ pub async fn fido2_native_register(
     let user_obj = public_key.get("user").ok_or("Missing user in response")?;
     let user_id_b64 = user_obj.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let user_id = base64url_decode(user_id_b64)?;
-    let user_name = user_obj.get("name").and_then(|v| v.as_str()).unwrap_or(&username);
+    let user_name = user_obj.get("name").and_then(|v| v.as_str()).unwrap_or(username);
     let user_display = user_obj.get("displayName").and_then(|v| v.as_str()).unwrap_or(user_name);
 
     // Parse pubKeyCredParams
@@ -672,8 +702,8 @@ pub async fn fido2_native_register(
 
     // 5-6. Run the registration ceremony against the authenticator.
     let ceremony = run_register_ceremony(
-        &state,
-        &app_handle,
+        state,
+        app_handle,
         RegisterCeremonyArgs {
             rp_id,
             rp_name,
@@ -707,16 +737,7 @@ pub async fn fido2_native_register(
         },
         "extensions": {}
     });
-
-    // 8. Send to register/complete
-    let mut body = Map::new();
-    body.insert("username".to_string(), Value::String(username));
-    body.insert("credential".to_string(), Value::String(credential_json.to_string()));
-
-    make_request(&state, Operation::Write, "auth/userpass/fido2/register/complete".to_string(), Some(body)).await?;
-
-    let _ = app_handle.emit("fido2-status", "complete");
-    Ok(())
+    Ok(credential_json.to_string())
 }
 
 // ── Authentication ───────────────────────────────────────────────────
@@ -738,14 +759,27 @@ pub(crate) async fn assert_webauthn(
     challenge: &Value,
 ) -> CmdResult<String> {
     let (cfg_rp_id, rp_origin, _rp_name) = read_fido2_config(state).await?;
+    assert_webauthn_for_rp(state, app_handle, challenge, &cfg_rp_id, rp_origin).await
+}
 
+/// [`assert_webauthn`] for an explicit relying party: `rp_origin` is hashed
+/// into `clientDataJSON`, `rp_id` is used when the challenge names none. The
+/// SSO second factor (T590) takes both from its own mount's challenge reply
+/// rather than from the userpass FIDO2 config.
+pub(crate) async fn assert_webauthn_for_rp(
+    state: &State<'_, AppState>,
+    app_handle: &AppHandle,
+    challenge: &Value,
+    cfg_rp_id: &str,
+    rp_origin: String,
+) -> CmdResult<String> {
     // WebAuthn wraps the request options in `publicKey`; some callers hand
     // us the inner object directly. Accept either.
     let public_key = challenge.get("publicKey").unwrap_or(challenge);
 
     let challenge_b64 = public_key.get("challenge").and_then(|v| v.as_str()).ok_or("Missing challenge in response")?;
 
-    let rp_id = public_key.get("rpId").and_then(|v| v.as_str()).unwrap_or(&cfg_rp_id);
+    let rp_id = public_key.get("rpId").and_then(|v| v.as_str()).unwrap_or(cfg_rp_id);
 
     // Parse allowCredentials
     let allow_credential_ids: Vec<Vec<u8>> = public_key

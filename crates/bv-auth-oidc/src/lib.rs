@@ -15,6 +15,7 @@
 //!   `role/?`                      — LIST                 all role names
 //!   `auth_url`                    — POST        (unauth) generate consent URL
 //!   `callback`                    — POST        (unauth) finish consent flow
+//!   `v2/mfa/*`                    — POST        second factor (T590, bv-auth-sso-mfa)
 //!
 //! The auth flow runs in two steps:
 //!
@@ -124,6 +125,8 @@ impl OidcBackend {
         backend.paths.push(Arc::new(self.role_list_path()));
         backend.paths.push(Arc::new(self.auth_url_path()));
         backend.paths.push(Arc::new(self.callback_path()));
+        // The SSO second factor (T590): `v2/mfa/*`, the factor paths unauth.
+        bv_auth_sso_mfa::register(&mut backend, self.inner.core.clone(), "oidc/");
 
         backend
     }

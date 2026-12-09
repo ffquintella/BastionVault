@@ -11,6 +11,7 @@ mod leases;
 pub mod mcp;
 pub mod permission_report;
 pub mod self_profile;
+mod sharing_rules;
 mod sso_users;
 mod transfer;
 
@@ -182,6 +183,11 @@ impl SystemBackend {
         let sys_backend_capabilities_self = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_permission_report_options = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_permission_report = self.self_ptr.upgrade().unwrap().clone();
+        let sys_backend_sharing_rules_list = self.self_ptr.upgrade().unwrap().clone();
+        let sys_backend_sharing_rules_read_all = self.self_ptr.upgrade().unwrap().clone();
+        let sys_backend_sharing_rule_read = self.self_ptr.upgrade().unwrap().clone();
+        let sys_backend_sharing_rule_write = self.self_ptr.upgrade().unwrap().clone();
+        let sys_backend_sharing_rule_delete = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_namespace_transfer = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_policy_test = self.self_ptr.upgrade().unwrap().clone();
         let sys_backend_policy_tests_read = self.self_ptr.upgrade().unwrap().clone();
@@ -775,6 +781,73 @@ impl SystemBackend {
                     ]
                 },
                 {
+                    // Sharing rules (T591, features/sharing-rules.md): whether
+                    // items may be shared, by path; bind everyone. Sudo-gated
+                    // via `root_paths`. HTTP shim under /v2/sys only.
+                    pattern: "sharing-rules/?$",
+                    operations: [
+                        {op: Operation::List, handler: sys_backend_sharing_rules_list.handle_sharing_rules_list},
+                        {op: Operation::Read, handler: sys_backend_sharing_rules_read_all.handle_sharing_rules_list}
+                    ],
+                    help: "List the namespace's sharing rules and the inherited ones."
+                },
+                {
+                    pattern: r"sharing-rules/(?P<name>[^/]+)$",
+                    fields: {
+                        "name": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Rule name: a-z, 0-9, '.', '_', '-'."
+                        },
+                        "rule": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "The rule as an HCL `sharing_rule` block or a JSON object (instead of the fields)."
+                        },
+                        "path": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "match.path: a namespace-qualified policy-style glob."
+                        },
+                        "share": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "deny | allow | restrict."
+                        },
+                        "allowed_grantees": {
+                            field_type: FieldType::Array,
+                            required: false,
+                            description: "restrict: entity:<id>, group:<name>, group_app:<name>."
+                        },
+                        "max_capabilities": {
+                            field_type: FieldType::Array,
+                            required: false,
+                            description: "restrict: the most a share may grant."
+                        },
+                        "require_expiry": {
+                            field_type: FieldType::Bool,
+                            required: false,
+                            description: "restrict: every share needs expires_at."
+                        },
+                        "max_ttl": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "restrict: the longest a share may last (e.g. 72h)."
+                        },
+                        "description": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "Free text."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Read, handler: sys_backend_sharing_rule_read.handle_sharing_rule_read},
+                        {op: Operation::Write, handler: sys_backend_sharing_rule_write.handle_sharing_rule_write},
+                        {op: Operation::Delete, handler: sys_backend_sharing_rule_delete.handle_sharing_rule_delete}
+                    ],
+                    help: "Read, write or delete one sharing rule."
+                },
+                {
                     // Permission validator (T573, features/permission-validator.md):
                     // what a user's session, a FerroGate machine and the two
                     // combined may do on every mount in scope. Read-only;
@@ -816,6 +889,10 @@ impl SystemBackend {
                         "machine_id": {
                             field_type: FieldType::Str,
                             description: r#"Machine handle (64-hex); omit to report the user alone."#
+                        },
+                        "share_paths": {
+                            field_type: FieldType::Array,
+                            description: r#"Namespace-qualified paths (at most 50) to check against sharing rules and locks (T591)."#
                         }
                     },
                     operations: [
@@ -1153,6 +1230,26 @@ impl SystemBackend {
                             field_type: FieldType::CommaStringSlice,
                             required: false,
                             description: "Policies added to the SSO role's at each login (T571). Never root. Empty clears them."
+                        },
+                        "mfa_required": {
+                            field_type: FieldType::Bool,
+                            required: false,
+                            description: "Withhold the token until a second factor is verified (T590)."
+                        },
+                        "totp_mount": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "TOTP engine mount of the bound key (T590); sent with totp_key, both empty clear."
+                        },
+                        "totp_key": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "Key name in totp_mount bound as the user's TOTP factor (T590)."
+                        },
+                        "revoke_fido2": {
+                            field_type: FieldType::CommaStringSlice,
+                            required: false,
+                            description: "Credential ids of enrolled security keys to remove (T590)."
                         }
                     },
                     operations: [
@@ -1160,7 +1257,7 @@ impl SystemBackend {
                         {op: Operation::Write,  handler: sys_backend_sso_user_write.handle_sso_user_write},
                         {op: Operation::Delete, handler: sys_backend_sso_user_delete.handle_sso_user_delete}
                     ],
-                    help: "Read, edit the e-mail or assigned policies of, or remove one SSO user directory record."
+                    help: "Read, edit (e-mail, assigned policies, second factor) or remove one SSO user directory record."
                 },
                 {
                     // Multi-tenancy: operate on the caller's *own* namespace —
@@ -1874,7 +1971,7 @@ impl SystemBackend {
             // Admin reads/writes are gated by policy on the explicit
             // mount/name paths instead. `identity/profile/*` is caller-scoped
             // for the same reason and is likewise never root-scoped.
-            root_paths: ["mounts/*", "auth/*", "remount", "policy", "policy/*", "audit", "audit/*", "audit-retention", "seal", "raw/*", "revoke-prefix/*", "leases/revoke-failed", "leases/revoke-failed/*", "cache/flush", "owner/backfill", "sso/settings", "namespaces", "namespaces/*", "namespace-links", "namespace-links/*", "identity/ns-assignment", "identity/ns-assignment/*", "dos/config", "dos/stats", "dos/bans/*", "mcp/config", "mcp/transcripts", "mcp/transcripts/*", "hsm/members", "hsm/members/*", "hsm/nodes", "hsm/nodes/*", "hsm/repair", "hsm/rotate-epoch", "permission-report"],
+            root_paths: ["mounts/*", "auth/*", "remount", "policy", "policy/*", "audit", "audit/*", "audit-retention", "seal", "raw/*", "revoke-prefix/*", "leases/revoke-failed", "leases/revoke-failed/*", "cache/flush", "owner/backfill", "sso/settings", "namespaces", "namespaces/*", "namespace-links", "namespace-links/*", "identity/ns-assignment", "identity/ns-assignment/*", "dos/config", "dos/stats", "dos/bans/*", "mcp/config", "mcp/transcripts", "mcp/transcripts/*", "hsm/members", "hsm/members/*", "hsm/nodes", "hsm/nodes/*", "hsm/repair", "hsm/rotate-epoch", "permission-report", "sharing-rules", "sharing-rules/*"],
             // NB: `mcp/apps/<name>/machine-waiver` is NOT listed here even
             // though it is sudo-gated: `root_paths` only supports an exact
             // path or a trailing-`*` prefix (`new_radix_from_paths` in
@@ -3937,7 +4034,9 @@ impl SystemBackend {
 
                 // `share` (T588) has no `Operation` either; a scope-gated grant
                 // is re-judged with the target's owner, groups and shares, and
-                // an applying `unsharable` or `deny` withholds it.
+                // an applying `deny` withholds it. This is the caller's
+                // capability only: sharing rules and locks (T591) decide
+                // whether the item itself may be shared.
                 if caps.iter().any(|c| c == "share") {
                     let mut probe_req = Request::new(&probe);
                     probe_req.operation = Operation::Read;
@@ -4002,6 +4101,7 @@ impl SystemBackend {
                 groups: m.group_store()?,
                 owners: m.owner_store(),
                 asset_groups,
+                shares: m.share_store(),
             })
         });
         let result = transfer::run_transfer(self.core.as_ref(), req, op, request, stores.as_ref()).await?;

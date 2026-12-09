@@ -96,6 +96,9 @@ bastion_vault = { path = "../..", features = ["test-support"] }
 # configures `bv-server`'s own routes and so has to live there.
 bv-server = { path = "../bv-server", features = ["test-support"] }
 serial_test = "4"
+# The SSO second-factor route test (T590) parks a login the way the OIDC
+# callback does, without an IdP; `bastion_vault` reaches it only transitively.
+bv-auth-sso-mfa = { path = "../bv-auth-sso-mfa" }
 # Dev/CI only — never in a shipped binary. The differential suite
 # (src/modules/policy/differential) runs `ACL::allow_operation`, now a thin
 # host over bv-policy-core, against a frozen copy of the pre-delegation

@@ -118,7 +118,8 @@ async fn seed(core: &Arc<Core>, root: &str) -> IdentityStores {
     }
     let entities = EntityStore::new(core.as_ref()).await.unwrap();
     let groups = GroupStore::new(core.as_ref()).await.unwrap();
-    IdentityStores { entities, groups, owners: None, asset_groups: None }
+    let shares = Some(ShareStore::new(core.as_ref()).await.unwrap());
+    IdentityStores { entities, groups, owners: None, asset_groups: None, shares }
 }
 
 /// Regression (4b review): a fault while checking attached files after a
@@ -175,6 +176,27 @@ async fn a_files_fault_after_a_move_within_a_namespace_names_the_vacated_name() 
     let files = out.warnings.iter().find(|w| w.code == "files-not-transferred").expect("a files warning");
     assert!(files.message.contains("status 500") && !files.message.contains("injected"), "{}", files.message);
     assert!(files.message.contains(VACATED), "{}", files.message);
+}
+
+/// T591: a locked item stays locked wherever it is copied, so the share API
+/// refuses its carried shares in the destination (a warning each); none is
+/// re-created there and the source keeps its own.
+#[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+async fn a_locked_items_lock_travels_and_its_shares_are_refused_there() {
+    let (_bvault, core, root) = new_unseal_test_bastion_vault("ns_transfer_lock").await;
+    let stores = seed(&core, &root).await;
+    let shares = ShareStore::new(core.as_ref()).await.unwrap();
+    shares.set_lock(ShareTargetKind::Resource, "src/srv1", "e-owner", "audit hold").await.unwrap();
+    let (mut caller, request) = srv1_to_dst(&root);
+    caller.path = "sys/namespace-transfer/copy".into();
+
+    let out = run_transfer(core.as_ref(), &caller, TransferOp::Copy, request, Some(&stores)).await.expect("the copy");
+    assert!(out.warnings.iter().any(|w| w.code == "sharing-lock-carried"), "{:?}", out.warnings);
+    assert_eq!(out.transferred.shares, 0, "{:?}", out.warnings);
+    let lock = shares.get_lock(ShareTargetKind::Resource, "dst/srv1").await.unwrap().expect("the copy is locked");
+    assert!(lock.reason.contains("audit hold") && lock.reason.contains("copy"), "{}", lock.reason);
+    assert!(shares.list_shares_for_target(ShareTargetKind::Resource, "dst/srv1").await.unwrap().is_empty());
+    assert_eq!(shares.list_shares_for_target(ShareTargetKind::Resource, "src/srv1").await.unwrap().len(), 3);
 }
 
 /// Regression (4b review): a server fault on one share write says how many

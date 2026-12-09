@@ -257,12 +257,18 @@ Decisions:
   `identity/sharing/for-me` when `list_files` is denied, which is what
   makes a shared file reachable for a grantee who owns nothing.
 
-#### Delegated and refused sharing: `share` and `unsharable` (T588)
+#### Delegated and refused sharing: `share` (T588), sharing rules and locks (T591)
 
-Two policy capabilities decide who may create and manage shares, read off the
-caller's own ACL on the target's policy path (`<ns>/` prefixed in a namespace):
+Since T591 two separate questions are answered by two separate mechanisms:
+**may this item be shared at all** is a property of the item, decided by
+sharing rules and per-item locks (`features/sharing-rules.md`), which bind
+every caller, root included; **who may perform a share** on a shareable item
+is the policy capability `share`, read off the caller's own ACL on the
+target's policy path (`<ns>/` prefixed in a namespace). A grant is refused
+first by a lock or a `deny` rule, then judged by the ACL, then bounded by the
+accumulated `restrict` ceilings.
 
-| Target kind | Policy path read | Also read for `unsharable` / `deny` |
+| Target kind | Policy path read | Also read for `deny` and matched by sharing rules |
 |---|---|---|
 | `kv-secret` | `<mount>data/<name>` (kv-v2), `<mount><name>` (kv) | `<mount><name>`, `<mount>metadata/<name>` |
 | `resource` | `resources/resources/<name>` | `resources/secrets/<name>/` |
@@ -278,27 +284,29 @@ caller's own ACL on the target's policy path (`<ns>/` prefixed in a namespace):
   It never grants on an asset group (that share reaches every present and
   future member) and never comes from a share: the probe asks the share for
   `share`, which no share record carries.
-- **`unsharable`** refuses every new or changed share (the share API's write,
-  a namespace transfer's copy or move) from whoever holds it, the owner and an
-  `admin` token included, with a 403 naming the path. It wins over `share`
-  and over ownership. Listing, reading and revoking stay allowed to the owner
-  and administrators, and **existing shares keep working**: nothing is
-  deleted, and the grantee's access never consults the grantor's policies.
-- **Precedence.** `unsharable` is kept apart from the rules that govern a
-  path (`ACL::unsharable_rules`): it applies on every path its rule matches,
-  however specific a `share` rule is, and an `unsharable`-only rule never
-  hides a broader rule's grants. `deny` applying on any of the target's paths
-  withholds `share` too. A `groups` / `scopes` rule applies when its gate
-  passes for the target, judged as a read of it.
-- **Root** is bound by neither, as by `deny`: the root ACL carries no rule.
-  `sudo` does not lift `unsharable`.
-- **Scope.** Policies are per principal, so "nobody may share" means putting
-  the `unsharable` rule in a policy every principal carries (`default`). The
-  check runs at grant time on the target's own paths: a share on an asset
-  group is not checked against its members' paths.
-- **Upgrade.** A node older than this release refuses a whole policy naming
-  `share` or `unsharable` (unknown capability). Write such a policy only once
-  every node runs this release; unlike `sql_*`, no write gate enforces it.
+- **Sharing rules and locks (T591)** refuse every new or changed share (the
+  share API's write, a namespace transfer's copy or move) on the items they
+  cover, from root, the owner, an `admin` token and a `share` holder alike,
+  with a 403 naming the rule or the lock; `restrict` rules cap the grantee,
+  the capabilities and the lifetime. Listing, reading and revoking stay
+  allowed, and **existing shares keep working**: nothing is deleted, and the
+  Permission Validator reports those a rule or lock would refuse now. A share
+  on an asset group meets the rules and locks of its current members.
+- **`unsharable` (T588) is retired (T591).** It was a policy capability, but
+  policies are bound to principals, so it never bound a principal without the
+  policy. A stored policy naming it still loads and the word has no effect
+  (`Policy::retired_capabilities`; an `unsharable`-only rule is dropped whole);
+  a policy write naming it is refused with a 400; reads, the dry-run and the
+  validator warn. Bit 22 is reserved. To keep the old intent, write a `deny`
+  sharing rule for each path an `unsharable` rule named.
+- **Precedence.** `deny` applying on any of the target's paths withholds
+  `share`. A `groups` / `scopes` rule applies when its gate passes for the
+  target, judged as a read of it.
+- **Root** is bound by no ACL rule, as by `deny`, but sharing rules and locks
+  bind it.
+- **Upgrade.** A node older than T588 refuses a whole policy naming `share`
+  (unknown capability). A 0.53.x node neither reads sharing rules nor locks,
+  and still enforces a stored `unsharable`; no write gate covers either.
 
 ### 6. Baseline seeded policies
 
@@ -389,7 +397,8 @@ owner/share stores the same way.
 | 12 | File-resource sharing GUI: Sharing tab + Share action on the Files page, `file` kind on `/sharing`, share-pointer fallback for grantees | Done |
 | 13 | One GUI sharing surface (`ObjectSharingCard`) behind all four kinds; group grantees revocable everywhere | Done |
 | 14 | GUI grant form offers identity-group grantees (user group / app group) on every kind, not only asset groups | Done |
-| 15 | `share` / `unsharable` policy capabilities: delegated and refused sharing (T588) | Done (API, policy builder, permission validator; the per-object Sharing panels still open only for owners) |
+| 15 | `share` / `unsharable` policy capabilities: delegated and refused sharing (T588) | Done (API, policy builder, permission validator; the per-object Sharing panels still open only for owners); `unsharable` retired by phase 16 |
+| 16 | Sharing rules and item locks decide whether an item may be shared; `unsharable` leaves user policies (T591, `features/sharing-rules.md`) | Done (API, share chokepoint, transfer, permission validator, GUI page and lock toggle) |
 
 Phases 1–6 deliver the two baseline roles the operator asked for
 (`standard-user-readonly` and `secret-author`).
@@ -451,6 +460,13 @@ Phase 15 (T588) adds the `share` and `unsharable` policy capabilities
 `permission_report` tests, and `src/engine_tests/share_capability.rs`
 end to end. The GUI's Sharing panels still open for the owner only, so a
 `share` holder grants through the API or CLI.
+
+Phase 16 (T591) retires `unsharable` and moves "may this item be shared" to
+sharing rules and per-item locks (`features/sharing-rules.md`), evaluated in
+`decide_share` before the ACL. Tests: `bv-kernel`
+`policy::{sharing_rules,share_authority,policy,acl}` and `permission_report`
+tests, the transfer vault test for a locked item, and
+`src/engine_tests/{sharing_rules,share_capability}.rs` end to end.
 
 All four GUI surfaces are one component (Phase 13,
 `gui/src/components/ObjectSharingCard.tsx`); the per-kind cards are

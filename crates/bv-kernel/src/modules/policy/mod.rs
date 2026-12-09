@@ -32,9 +32,12 @@ mod core_bridge;
 mod sql_privileges;
 // The rolling-upgrade write gate for `sql_*` (features/sql-browser.md §13).
 pub mod sql_write_gate;
-// Who may create and manage the shares of a target: `share` / `unsharable` (T588).
+// Who may create and manage the shares of a target: `share` (T588), sharing
+// rules and item locks (T591).
 pub mod share_authority;
 pub use share_authority::{ShareAction, ShareAuthority, ShareDecision};
+// Sharing rules: whether an item may be shared, by path (T591).
+pub mod sharing_rules;
 // Transfer import routes authorized as the item they write (T494).
 pub(crate) mod kv_target;
 pub(crate) mod transfer_target;
@@ -129,7 +132,13 @@ impl PolicyModule {
                 resp_data.insert("policy".into(), Value::String(policy.raw.clone()));
             }
 
-            let resp = Response::data_response(Some(resp_data));
+            let mut resp = Response::data_response(Some(resp_data));
+            // Read-old (T591): the stored text is returned as written, with a
+            // warning that its retired capability has no effect any more.
+            if let Some(note) = policy.retired_capabilities_note() {
+                resp.warnings
+                    .push(format!("{note}. It has no effect, and the policy cannot be saved until it is removed"));
+            }
             if policy.policy_type == PolicyType::Egp || policy.policy_type == PolicyType::Rgp {
                 policy.add_sentinel_policy_data(&resp)?;
             }
@@ -154,6 +163,11 @@ impl PolicyModule {
 
         let mut policy = Policy::from_str(&policy_raw)?;
         policy.name = name.clone();
+        // Write-new (T591): a stored policy naming a retired capability still
+        // loads (it is dropped at parse time), but none may be written again.
+        if let Some(note) = policy.retired_capabilities_note() {
+            return Err(bv_error_response_status!(400, format!("{note}; remove it from the policy")));
+        }
 
         // Multi-tenancy: a policy authored inside a namespace may only
         // reference paths that belong to that namespace. Refused at write time
@@ -422,6 +436,17 @@ impl PolicyModule {
         };
         if let Some(name) = supplied_name {
             policy.name = name;
+        }
+        // A draft naming a retired capability (T591) would be refused on save,
+        // so the dry-run reports it as the error the write would give.
+        if let Some(note) = policy.retired_capabilities_note() {
+            data.insert("parse_ok".into(), Value::Bool(false));
+            data.insert(
+                "errors".into(),
+                Value::Array(vec![Value::String(format!("{note}; remove it from the policy"))]),
+            );
+            data.insert("results".into(), Value::Array(vec![]));
+            return Ok(Some(Response::data_response(Some(data))));
         }
         // ACL::new requires a name; a lone "root" policy would build a
         // superuser ACL, so reject that here — a dry-run must evaluate the

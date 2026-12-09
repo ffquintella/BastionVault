@@ -275,3 +275,135 @@ describe("ObjectSharingCard revoke honours the record's grantee_kind", () => {
     expect(screen.getByText("engineering")).toBeInTheDocument();
   });
 });
+
+describe("SecretSharingPanel lock and sharing-rule status (T591)", () => {
+  const OPEN = {
+    target_kind: "kv-secret",
+    target_path: KV_PATH,
+    locked: false,
+    shareable: "yes",
+    refused_by: null,
+    rules: [],
+    ceiling: null,
+  };
+
+  function mountWithStatus(status: unknown | Error) {
+    mockInvoke.mockImplementation((cmd: string) => {
+      if (cmd === "get_kv_owner") return Promise.resolve({ owned: false });
+      if (cmd === "list_shares_for_target") return Promise.resolve([]);
+      if (cmd === "list_entity_aliases") return Promise.resolve([]);
+      if (cmd === "get_sharing_lock")
+        return status instanceof Error ? Promise.reject(status) : Promise.resolve(status);
+      if (cmd === "set_sharing_lock")
+        return Promise.resolve({ ...OPEN, locked: true, shareable: "no", refused_by: { kind: "lock" } });
+      if (cmd === "clear_sharing_lock") return Promise.resolve(OPEN);
+      return Promise.reject(new Error(`unmocked: ${cmd}`));
+    });
+  }
+
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    useAuthStore.setState({ token: "t", isAuthenticated: true, policies: ["admin"], entityId: "entity-1" });
+  });
+
+  it("reads the status of the target by kind and canonical path", async () => {
+    mountWithStatus(OPEN);
+    await renderPanel();
+    expect(mockInvoke).toHaveBeenCalledWith("get_sharing_lock", { kind: "kv-secret", targetPath: KV_PATH });
+  });
+
+  it("explains a lock, disables the grant button and lets an administrator unlock", async () => {
+    mountWithStatus({
+      ...OPEN,
+      locked: true,
+      locked_by: "entity-9",
+      reason: "audit freeze",
+      shareable: "no",
+      refused_by: { kind: "lock" },
+    });
+    const user = userEvent.setup();
+    await renderPanel();
+    const status = screen.getByTestId("sharing-status");
+    expect(status).toHaveTextContent(/Locked/);
+    expect(status).toHaveTextContent(/nobody can share this KV path/);
+    expect(status).toHaveTextContent("Reason: audit freeze");
+    expect(screen.getByRole("button", { name: /grant access/i })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: /unlock sharing/i }));
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("clear_sharing_lock", { kind: "kv-secret", targetPath: KV_PATH }),
+    );
+    // The answer replaces the status: the form is usable again.
+    await waitFor(() => expect(screen.getByRole("button", { name: /grant access/i })).toBeEnabled());
+  });
+
+  it("locks with an optional reason", async () => {
+    mountWithStatus(OPEN);
+    const user = userEvent.setup();
+    await renderPanel();
+    await user.click(screen.getByRole("button", { name: /lock sharing/i }));
+    await user.type(screen.getByLabelText(/reason/i), "release freeze");
+    await user.click(screen.getByRole("button", { name: /^lock$/i }));
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("set_sharing_lock", {
+        kind: "kv-secret",
+        targetPath: KV_PATH,
+        reason: "release freeze",
+      }),
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: /unlock sharing/i })).toBeInTheDocument());
+  });
+
+  it("names the rule that refuses sharing and disables the grant button", async () => {
+    mountWithStatus({
+      ...OPEN,
+      shareable: "no",
+      refused_by: { kind: "rule", rule: "prod-deny", namespace: "dti", path: "secret/*" },
+      rules: [{ name: "prod-deny", namespace: "dti", path: "secret/*", share: "deny" }],
+    });
+    await renderPanel();
+    expect(screen.getByTestId("sharing-status")).toHaveTextContent("Sharing refused by rule dti/prod-deny");
+    expect(screen.getByRole("button", { name: /grant access/i })).toBeDisabled();
+    // Rules are edited on their own page, not from the item.
+    expect(screen.getByTestId("sharing-status")).toHaveTextContent(/Admin → Sharing rules/);
+  });
+
+  it("describes a restrict ceiling and keeps the grant form available", async () => {
+    mountWithStatus({
+      ...OPEN,
+      shareable: "restricted",
+      rules: [{ name: "sre-only", namespace: "", path: "secret/*", share: "restrict" }],
+      ceiling: {
+        rules: ["sre-only"],
+        allowed_grantees: ["group_user:sre"],
+        max_capabilities: ["list", "read"],
+        require_expiry: true,
+        max_ttl: "72h",
+        max_ttl_seconds: 259200,
+      },
+    });
+    const user = userEvent.setup();
+    await renderPanel();
+    expect(screen.getByTestId("sharing-status")).toHaveTextContent(
+      "Restricted by sre-only: grantees group_user:sre, capabilities list, read, expiry required, max TTL 72h",
+    );
+    await user.click(screen.getByRole("button", { name: /grant access/i }));
+    expect(screen.getByTestId("grant-ceiling")).toHaveTextContent(/Sharing rules limit this share/);
+  });
+
+  it("shows no status and keeps the card usable when the status cannot be read", async () => {
+    mountWithStatus(new Error("404 not found"));
+    await renderPanel();
+    expect(screen.queryByTestId("sharing-status")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /grant access/i })).toBeEnabled();
+  });
+
+  it("shows a lock to a caller who cannot manage, without the toggle", async () => {
+    useAuthStore.setState({ policies: ["default"], entityId: "entity-1" });
+    mountWithStatus({ ...OPEN, locked: true, shareable: "no", refused_by: { kind: "lock" } });
+    await renderPanel();
+    expect(screen.getByTestId("sharing-status")).toHaveTextContent(/nobody can share this KV path/);
+    expect(screen.queryByRole("button", { name: /unlock sharing/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /lock sharing/i })).not.toBeInTheDocument();
+  });
+});

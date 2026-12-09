@@ -341,6 +341,25 @@ pub struct SsoUserInfo {
     /// Admin-assigned policies added to the role's at each login (T571).
     /// Empty from a server that predates them.
     pub policies: Vec<String>,
+    /// T590: the token is withheld until a second factor is verified.
+    /// `false` from a server that predates it.
+    pub mfa_required: bool,
+    /// T590: the admin-bound TOTP key (engine mount + key name), empty when
+    /// none is bound.
+    pub totp_mount: String,
+    pub totp_key: String,
+    /// T590: security keys the principal enrolled; public metadata only.
+    pub fido2_credentials: Vec<SsoFido2CredentialInfo>,
+}
+
+/// One enrolled security key as the admin route lists it (T590): never the
+/// public key or its counter.
+#[derive(Serialize, Default, Debug, PartialEq)]
+pub struct SsoFido2CredentialInfo {
+    pub id: String,
+    pub label: String,
+    pub created: String,
+    pub last_used: String,
 }
 
 fn sso_user_from_map(data: &Map<String, Value>) -> SsoUserInfo {
@@ -360,6 +379,27 @@ fn sso_user_from_map(data: &Map<String, Value>) -> SsoUserInfo {
             .get("policies")
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+        mfa_required: data.get("mfa_required").and_then(Value::as_bool).unwrap_or(false),
+        totp_mount: get_str("totp_mount"),
+        totp_key: get_str("totp_key"),
+        fido2_credentials: data
+            .get("fido2_credentials")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_object())
+                    .map(|c| {
+                        let s = |k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        SsoFido2CredentialInfo {
+                            id: s("id"),
+                            label: s("label"),
+                            created: s("created"),
+                            last_used: s("last_used"),
+                        }
+                    })
+                    .collect()
+            })
             .unwrap_or_default(),
     }
 }
@@ -382,25 +422,51 @@ pub async fn list_sso_users(state: State<'_, AppState>) -> CmdResult<Vec<SsoUser
         .unwrap_or_default())
 }
 
+/// What `update_sso_user` changes; `None` leaves a field alone.
+#[derive(Default)]
+struct SsoUserChanges {
+    email: Option<String>,
+    policies: Option<Vec<String>>,
+    mfa_required: Option<bool>,
+    /// Sent as a pair; both empty clears the binding (T590).
+    totp: Option<(String, String)>,
+    revoke_fido2: Option<Vec<String>>,
+}
+
 /// The write body of `update_sso_user`: only the fields being changed, so a
 /// policies-only edit cannot clear the e-mail and vice versa.
-fn sso_user_update_body(email: Option<String>, policies: Option<Vec<String>>) -> Result<Map<String, Value>, String> {
+fn sso_user_update_body(changes: SsoUserChanges) -> Result<Map<String, Value>, String> {
     let mut body = Map::new();
-    if let Some(email) = email {
+    if let Some(email) = changes.email {
         body.insert("email".to_string(), Value::String(email));
     }
-    if let Some(policies) = policies {
+    if let Some(policies) = changes.policies {
         body.insert("policies".to_string(), Value::Array(policies.into_iter().map(Value::String).collect()));
     }
+    if let Some(required) = changes.mfa_required {
+        body.insert("mfa_required".to_string(), Value::Bool(required));
+    }
+    if let Some((mount, key)) = changes.totp {
+        body.insert("totp_mount".to_string(), Value::String(mount));
+        body.insert("totp_key".to_string(), Value::String(key));
+    }
+    if let Some(ids) = changes.revoke_fido2.filter(|ids| !ids.is_empty()) {
+        body.insert("revoke_fido2".to_string(), Value::Array(ids.into_iter().map(Value::String).collect()));
+    }
     if body.is_empty() {
-        return Err("nothing to update: pass an email or policies".to_string());
+        return Err("nothing to update".to_string());
     }
     Ok(body)
 }
 
 /// Set (or, with `""`, clear) an SSO user's contact e-mail, and/or set (or,
 /// with `[]`, clear) the policies added to the role's at their next login
-/// (T571). An admin-set address is kept across later logins.
+/// (T571), and/or the second factor (T590): the MFA switch, a TOTP binding
+/// (`totp_mount` + `totp_key`, both empty clear it) and security keys to
+/// revoke. An admin-set address is kept across later logins.
+// Each argument is a named IPC field the frontend sends; folding them into a
+// struct would change the command's wire shape for every caller.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn update_sso_user(
     state: State<'_, AppState>,
@@ -408,8 +474,16 @@ pub async fn update_sso_user(
     username: String,
     email: Option<String>,
     policies: Option<Vec<String>>,
+    mfa_required: Option<bool>,
+    totp_mount: Option<String>,
+    totp_key: Option<String>,
+    revoke_fido2: Option<Vec<String>>,
 ) -> CmdResult<SsoUserInfo> {
-    let body = sso_user_update_body(email, policies)?;
+    let totp = match (totp_mount, totp_key) {
+        (None, None) => None,
+        (m, k) => Some((m.unwrap_or_default(), k.unwrap_or_default())),
+    };
+    let body = sso_user_update_body(SsoUserChanges { email, policies, mfa_required, totp, revoke_fido2 })?;
     let resp = make_request_root(&state, Operation::Write, sso_user_path(&mount, &username), Some(body)).await?;
     let data = resp.and_then(|r| r.data).ok_or("sys/sso/users returned no record")?;
     Ok(sso_user_from_map(&data))

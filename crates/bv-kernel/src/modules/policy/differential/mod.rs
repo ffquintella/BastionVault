@@ -495,7 +495,6 @@ fn capability_bit_layout_matches_core() {
         (Capability::SqlExport, bv_policy_core::CAP_SQL_EXPORT),
         (Capability::SqlScript, bv_policy_core::CAP_SQL_SCRIPT),
         (Capability::Share, bv_policy_core::CAP_SHARE),
-        (Capability::Unsharable, bv_policy_core::CAP_UNSHARABLE),
     ];
     for (cap, bit) in pairs {
         assert_eq!(cap.to_bits(), bit, "{cap}");
@@ -503,9 +502,10 @@ fn capability_bit_layout_matches_core() {
     assert_eq!(Capability::iter().count(), pairs.len(), "a Capability was added without a bv-policy-core constant");
     let sql = Capability::iter().filter(Capability::is_sql).fold(0, |acc, c| acc | c.to_bits());
     assert_eq!(sql, bv_policy_core::CAP_SQL_ALL);
-    let sharing = Capability::Share.to_bits() | Capability::Unsharable.to_bits();
-    assert_eq!(sharing, bv_policy_core::CAP_SHARE_ALL);
+    let sharing = Capability::Share.to_bits();
     assert_eq!(sql | Capability::Connect.to_bits() | sharing, bv_policy_core::CAP_PROBE_ONLY);
+    // Bit 22 was `unsharable` (T588) and is reserved since T591.
+    assert!(Capability::iter().all(|c| c.to_bits() & bv_policy_core::CAP_RESERVED_22 == 0));
 }
 
 fn acl_of(policies: &[&str]) -> ACL {

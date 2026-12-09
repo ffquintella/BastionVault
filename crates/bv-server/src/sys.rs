@@ -852,6 +852,48 @@ async fn sys_sso_users_list_request_handler(
     handle_request(core, &mut r).await
 }
 
+/// LIST / GET `/v2/sys/sharing-rules` (T591) — the namespace's sharing rules
+/// and the inherited ones. Shim over the sudo-gated logical route; the
+/// namespace header selects the namespace.
+async fn sys_sharing_rules_list_request_handler(
+    req: HttpRequest,
+    core: web::Data<Arc<Core>>,
+) -> Result<HttpResponse, HttpError> {
+    let mut r = request_auth(&req);
+    r.path = "sys/sharing-rules".to_string();
+    r.operation = match *req.method() {
+        actix_web::http::Method::GET => Operation::Read,
+        _ => Operation::List,
+    };
+    copy_namespace_header(&req, &mut r);
+    handle_request(core, &mut r).await
+}
+
+/// GET / POST|PUT / DELETE `/v2/sys/sharing-rules/{name}` (T591) — one
+/// sharing rule. Sudo-gated by the logical route.
+async fn sys_sharing_rule_request_handler(
+    req: HttpRequest,
+    mut body: web::Bytes,
+    name: web::Path<String>,
+    core: web::Data<Arc<Core>>,
+) -> Result<HttpResponse, HttpError> {
+    let mut r = request_auth(&req);
+    r.path = format!("sys/sharing-rules/{}", name.into_inner());
+    copy_namespace_header(&req, &mut r);
+    match *req.method() {
+        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+            r.operation = Operation::Write;
+            if !body.is_empty() {
+                r.body = Some(serde_json::from_slice(&body)?);
+                body.clear();
+            }
+        }
+        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        _ => r.operation = Operation::Read,
+    }
+    handle_request(core, &mut r).await
+}
+
 /// GET / POST|PUT / DELETE `/v2/sys/sso/users/{mount}/{name}` — read, edit the
 /// e-mail or assigned policies of (T571), or remove one SSO user directory
 /// record (T555).

@@ -378,6 +378,19 @@ pub(crate) const V2_ONLY: &[ResourceSpec] = &[
         route!(routed Get => sys_permission_report_request_handler, "sys/permission-report"),
         route!(routed Post => sys_permission_report_request_handler, "sys/permission-report"),
     ]),
+    // Sharing rules (T591, features/sharing-rules.md): whether items may be
+    // shared, by path. Sudo-gated by the sys backend's `root_paths`; the
+    // namespace header selects the namespace.
+    resource!("/sharing-rules" => [
+        route!(routed List => sys_sharing_rules_list_request_handler, "sys/sharing-rules"),
+        route!(routed Get => sys_sharing_rules_list_request_handler, "sys/sharing-rules"),
+    ]),
+    resource!("/sharing-rules/{name}" => [
+        route!(routed Get => sys_sharing_rule_request_handler, "sys/sharing-rules/{name}"),
+        route!(routed Post => sys_sharing_rule_request_handler, "sys/sharing-rules/{name}"),
+        route!(routed Put => sys_sharing_rule_request_handler, "sys/sharing-rules/{name}"),
+        route!(routed Delete => sys_sharing_rule_request_handler, "sys/sharing-rules/{name}"),
+    ]),
     // Copy or move one resource or KV secret to another namespace
     // (features/cross-namespace-copy-move.md, T494).
     resource!("/namespace-transfer/{op}" => [

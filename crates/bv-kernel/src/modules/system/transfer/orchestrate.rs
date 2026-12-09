@@ -15,7 +15,7 @@ use crate::{
     kernel_api::{namespace::normalize_path, VaultCtx},
     logical::{Operation, Request, Response},
     modules::{
-        identity::{EntityStore, GroupStore, OwnerStore},
+        identity::{EntityStore, GroupStore, OwnerStore, ShareStore},
         namespace::router::{is_header_scoped_path, qualify_path_in_namespace, NAMESPACE_HEADER},
         policy::{
             policy_store::{group_change_pending, moving_key_pending},
@@ -62,6 +62,12 @@ pub const CODE_GROUP_MEMBERSHIP_NOT_CARRIED: &str = "group-membership-not-carrie
 /// Files attached to the source resource stay where they are (subject: the
 /// source resource name).
 pub const CODE_FILES_NOT_TRANSFERRED: &str = "files-not-transferred";
+/// Sharing is locked on the source (T591), so the destination was locked too
+/// before its shares were carried; they are refused there (subject: source).
+pub const CODE_SHARING_LOCK_CARRIED: &str = "sharing-lock-carried";
+/// Whether the source is locked could not be checked, or its lock could not
+/// be carried, so none of its shares was carried (subject: source).
+pub const CODE_SHARING_LOCK_NOT_CARRIED: &str = "sharing-lock-not-carried";
 
 /// `on_conflict = rename` tries the name, then `<name>-2` up to this suffix.
 const RENAME_MAX_SUFFIX: usize = 100;
@@ -151,6 +157,9 @@ pub struct IdentityStores {
     pub owners: Option<Arc<OwnerStore>>,
     /// For the pending T507 asset-group key switch; `None` checks nothing.
     pub asset_groups: Option<Arc<ResourceGroupStore>>,
+    /// The source's sharing lock (T591). `None`: no share is carried, since
+    /// a lock that cannot be read must not be bypassed by the copy.
+    pub shares: Option<Arc<ShareStore>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

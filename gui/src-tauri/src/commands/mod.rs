@@ -151,6 +151,8 @@ pub mod sql_workspace;
 pub mod ssh;
 pub mod ssh_security_key;
 pub mod sso_admin;
+/// The SSO second factor's `v2/mfa/*` steps (T590).
+pub mod sso_mfa;
 pub mod system;
 pub mod totp;
 pub mod users;

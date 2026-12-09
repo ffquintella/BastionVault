@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use crate::logical::{Auth, Request};
-use crate::modules::credential::login_audit_store::sso_users::{sso_token_policies, SsoLogin, SsoUserStore};
+use crate::modules::credential::login_audit_store::sso_users::{
+    sso_token_policies, SsoFido2Credential, SsoLogin, SsoUserEdit, SsoUserStore,
+};
 use crate::test_utils::TestHttpServer;
 
 /// What a successful OIDC/SAML callback writes, without an IdP.
@@ -304,4 +306,150 @@ async fn test_sso_assigned_policies_reach_login_and_gate_renewal() {
         let err = renew(&server, &path, sso_auth("dev", user, &mount, &minted)).await.unwrap_err();
         assert!(err.contains("assigned policies changed"), "{kind}: {err}");
     }
+}
+
+/// T590: the second-factor fields on the admin route — validated, applied,
+/// and read back without anything secret.
+#[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+async fn test_sso_user_mfa_fields_on_the_admin_route() {
+    let mut server = TestHttpServer::new("test_sso_user_mfa_fields_on_the_admin_route", true).await;
+    let root = server.root_token.clone();
+    server.token = root.clone();
+    server.url_prefix = server.url_prefix.trim_end_matches("/v1").to_string();
+    seed(&server, "oidc/", "dora", None).await;
+    let one = "v2/sys/sso/users/oidc/dora";
+
+    for bad in [
+        json!({ "totp_mount": "totp" }),
+        json!({ "totp_key": "k" }),
+        json!({ "totp_mount": "../x", "totp_key": "k" }),
+        json!({ "mfa_required": "yes" }),
+        json!({ "revoke_fido2": ["nope"] }),
+    ] {
+        let (s, r) = server.write(one, body(bad.clone()), Some(&root)).unwrap();
+        assert_eq!(s, 400, "{bad}: {r:?}");
+    }
+    let (_, r) = server.read(one, Some(&root)).unwrap();
+    assert_eq!(data(&r)["mfa_required"], json!(false), "refused writes changed nothing: {r:?}");
+
+    let (s, r) = server
+        .write(one, body(json!({ "mfa_required": true, "totp_mount": "totp", "totp_key": "dora-key" })), Some(&root))
+        .unwrap();
+    assert_eq!(s, 200, "{r:?}");
+    let d = data(&r);
+    assert_eq!(d["mfa_required"], json!(true));
+    assert_eq!(d["totp_mount"], json!("totp/"));
+    assert_eq!(d["totp_key"], json!("dora-key"));
+    assert_eq!(d["fido2_credentials"], json!([]));
+
+    // A key enrolled through a login is listed by id and label only.
+    let store = SsoUserStore::from_core(server.core.as_ref()).unwrap();
+    store
+        .apply_edit("oidc/", "dora", &SsoUserEdit { totp: Some(Default::default()), ..Default::default() })
+        .await
+        .unwrap();
+    let key = SsoFido2Credential {
+        id: "Y3JlZC1pZA".into(),
+        label: "desk key".into(),
+        created: "2026-12-01T00:00:00+00:00".into(),
+        last_used: String::new(),
+        passkey: json!({ "cred_id": "Y3JlZC1pZA", "cose_pub_key": "SECRET-COSE", "sign_count": 42, "created_at": 1 }),
+    };
+    assert!(store.enroll_first_fido2_credential("oidc/", "dora", key).await.unwrap());
+    for path in [one, "v2/sys/sso/users"] {
+        let (s, r) = server.read(path, Some(&root)).unwrap();
+        assert_eq!(s, 200, "{r:?}");
+        let text = r.to_string();
+        for leaked in ["SECRET-COSE", "sign_count", "passkey", "totp_used", "cose_pub_key"] {
+            assert!(!text.contains(leaked), "{path} leaks {leaked}: {text}");
+        }
+    }
+    let (_, r) = server.read(one, Some(&root)).unwrap();
+    assert_eq!(data(&r)["fido2_credentials"][0]["id"], json!("Y3JlZC1pZA"));
+    assert_eq!(data(&r)["fido2_credentials"][0]["label"], json!("desk key"));
+
+    let (s, r) = server.write(one, body(json!({ "revoke_fido2": ["Y3JlZC1pZA"] })), Some(&root)).unwrap();
+    assert_eq!(s, 200, "{r:?}");
+    assert_eq!(data(&r)["fido2_credentials"], json!([]));
+    assert_eq!(data(&r)["mfa_required"], json!(true), "revoking a key leaves the requirement on");
+}
+
+/// T590: a login parked for its second factor, released through the real
+/// router by a TOTP code from a real TOTP engine; the parked id is never a
+/// vault token, is single use, and the token it yields renews.
+#[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+async fn test_sso_mfa_totp_login_end_to_end() {
+    let mut server = TestHttpServer::new("test_sso_mfa_totp_login_end_to_end", true).await;
+    let root = server.root_token.clone();
+    server.token = root.clone();
+    server.url_prefix = server.url_prefix.trim_end_matches("/v1").to_string();
+
+    for (path, payload) in [
+        ("v1/sys/auth/oidc", json!({ "type": "oidc" })),
+        ("v1/sys/mounts/totp", json!({ "type": "totp" })),
+        ("v1/totp/keys/carol-key", json!({ "generate": true, "issuer": "BV", "account_name": "carol" })),
+        ("v1/auth/oidc/role/staff", json!({ "policies": "default" })),
+    ] {
+        let (s, r) = server.write(path, body(payload), Some(&root)).unwrap();
+        assert!((200..300).contains(&s), "{path}: {s} {r:?}");
+    }
+    seed(&server, "oidc/", "carol", None).await;
+    let (s, r) = server
+        .write(
+            "v2/sys/sso/users/oidc/carol",
+            body(json!({ "mfa_required": true, "totp_mount": "totp", "totp_key": "carol-key" })),
+            Some(&root),
+        )
+        .unwrap();
+    assert_eq!(s, 200, "{r:?}");
+
+    // What the OIDC callback does once the IdP login is decided.
+    let mut req = Request::new("auth/oidc/callback");
+    let view = server.core.router.matching_view("auth/oidc/").unwrap().expect("the oidc mount's view");
+    req.storage = Some(view as std::sync::Arc<dyn crate::storage::Storage>);
+    let mut auth = sso_auth("staff", "carol", "oidc/", &["default"]);
+    auth.display_name = "carol".into();
+    let login = SsoLogin::new("oidc/", "oidc", "carol", "staff", "sub-1", None);
+    let parked =
+        bv_auth_sso_mfa::hold_or_issue(server.core.as_ref(), &req, "oidc/", "carol", login, auth).await.unwrap();
+    assert!(parked.auth.is_none(), "no token before the second factor");
+    let d = parked.data.unwrap();
+    assert_eq!(d["factors"], json!(["totp"]));
+    let mfa_token = d["mfa_token"].as_str().unwrap().to_string();
+
+    // The parked id is not a vault token.
+    let (s, r) = server.read("v1/auth/token/lookup-self", Some(&mfa_token)).unwrap();
+    assert!(s == 403 || s == 400, "an mfa_token must not authenticate: {s} {r:?}");
+
+    // The factor path needs no token; a wrong code is refused.
+    let factor = "v2/auth/oidc/v2/mfa/totp";
+    let (s, r) = server.write(factor, body(json!({ "mfa_token": mfa_token, "code": "abcdef" })), Some("")).unwrap();
+    assert_eq!(s, 400, "{r:?}");
+    assert!(r.to_string().contains("invalid TOTP code"), "{r:?}");
+
+    let (s, r) = server.read("v1/totp/code/carol-key", Some(&root)).unwrap();
+    assert_eq!(s, 200, "{r:?}");
+    let code = data(&r)["code"].as_str().unwrap().to_string();
+    let (s, r) = server.write(factor, body(json!({ "mfa_token": mfa_token, "code": code })), Some("")).unwrap();
+    assert_eq!(s, 200, "{r:?}");
+    let token = r["auth"]["client_token"].as_str().unwrap().to_string();
+    assert!(!token.is_empty());
+
+    let (s, r) = server.read("v1/auth/token/lookup-self", Some(&token)).unwrap();
+    assert_eq!(s, 200, "{r:?}");
+    assert_eq!(data(&r)["display_name"], json!("oidc-carol"));
+    assert_eq!(data(&r)["meta"]["role"], json!("staff"));
+
+    // Single use: the same id and code cannot mint a second token.
+    let (s, r) = server.write(factor, body(json!({ "mfa_token": mfa_token, "code": code })), Some("")).unwrap();
+    assert_eq!(s, 400, "{r:?}");
+
+    // The token renews through the OIDC backend like a callback's would.
+    let (s, r) =
+        server.write(&format!("v1/auth/token/renew/{token}"), body(json!({ "increment": 60 })), Some(&root)).unwrap();
+    assert_eq!(s, 200, "renewal of an MFA-issued token: {r:?}");
+
+    // The directory counts the completed login, not the parked one twice.
+    let rec = SsoUserStore::from_core(server.core.as_ref()).unwrap().get("oidc/", "carol").await.unwrap().unwrap();
+    assert_eq!(rec.login_count, 2, "seed + the completed MFA login");
 }

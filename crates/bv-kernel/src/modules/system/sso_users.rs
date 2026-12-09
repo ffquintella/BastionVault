@@ -3,7 +3,9 @@
 //! `auth/<mount>/users-info`, root namespace only. HTTP: `/v2/sys` only.
 //! Since T571 a write also sets the policies the callbacks add to the role's,
 //! so `update` on `sys/sso/users/*` grants policies, like `update` on an auth
-//! role does.
+//! role does. Since T590 it also sets the second factor (`mfa_required`, a
+//! TOTP binding) and revokes enrolled security keys; a read never returns a
+//! key's public key or counter, nor the TOTP replay digests.
 
 use serde_json::{json, Value};
 
@@ -14,15 +16,22 @@ use crate::{
     logical::{Backend, Request, Response},
     modules::{
         credential::login_audit_store::sso_users::{
-            normalize_email, normalize_sso_policies, SsoUserEdit, SsoUserRecord, SsoUserStore,
+            normalize_email, normalize_sso_policies, normalize_totp_binding, SsoTotpBinding, SsoUserEdit,
+            SsoUserRecord, SsoUserStore,
         },
         identity::{IdentityModule, UserAuditEntry},
         namespace::router::namespace_header_from_map,
     },
 };
 
-/// The API shape of one record. `version` stays internal.
+/// The API shape of one record. `version`, `totp_used` and each security
+/// key's `passkey` (public key, counter) stay internal.
 fn record_json(r: &SsoUserRecord) -> Value {
+    let keys: Vec<Value> = r
+        .fido2_credentials
+        .iter()
+        .map(|c| json!({ "id": c.id, "label": c.label, "created": c.created, "last_used": c.last_used }))
+        .collect();
     json!({
         "username": r.username,
         "mount": r.mount,
@@ -35,7 +44,38 @@ fn record_json(r: &SsoUserRecord) -> Value {
         "last_login": r.last_login,
         "login_count": r.login_count,
         "policies": r.policies,
+        "mfa_required": r.mfa_required,
+        "totp_mount": r.totp_mount,
+        "totp_key": r.totp_key,
+        "fido2_credentials": keys,
     })
+}
+
+/// `revoke_fido2` as sent: a list of credential ids or one comma-separated
+/// string. Entries are kept as typed; an unknown one is refused by the store.
+fn requested_ids(v: &Value) -> Result<Vec<String>, RvError> {
+    match v {
+        Value::Array(items) => items
+            .iter()
+            .map(|i| {
+                i.as_str()
+                    .map(|s| s.trim().to_string())
+                    .ok_or_else(|| bv_error_response_status!(400, "revoke_fido2: every entry must be a string"))
+            })
+            .collect(),
+        Value::String(s) if s.trim().is_empty() => Ok(Vec::new()),
+        Value::String(s) => Ok(s.split(',').map(|i| i.trim().to_string()).collect()),
+        _ => Err(bv_error_response_status!(400, "revoke_fido2: expected a list of credential ids")),
+    }
+}
+
+/// An optional string field (`""` clears), `400` for another type.
+fn optional_string(req: &Request, key: &str) -> Result<Option<String>, RvError> {
+    match optional_field(req, key)? {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(bv_error_response_status!(400, &format!("{key}: expected a string"))),
+    }
 }
 
 /// A body field, `None` when the request does not carry it. Present but of
@@ -142,12 +182,14 @@ impl SystemBackend {
         }
     }
 
-    /// `WRITE sys/sso/users/<mount>/<name>` `{email?, policies?}`: set (or,
-    /// empty, clear) the e-mail and/or the assigned policies (T571). At least
-    /// one is required; both are validated before anything is written. Only
-    /// for a principal that has logged in: 404 otherwise. New policies apply
-    /// from the next login; a token already issued keeps its policies, and
-    /// its renewal is refused once they no longer match (see the callbacks).
+    /// `WRITE sys/sso/users/<mount>/<name>` `{email?, policies?, mfa_required?,
+    /// totp_mount?, totp_key?, revoke_fido2?}`: set (or, empty, clear) the
+    /// e-mail, the assigned policies (T571), the second factor (T590: the
+    /// switch, a TOTP binding sent as a pair, keys to revoke). At least one is
+    /// required; all are validated before anything is written. Only for a
+    /// principal that has logged in: 404 otherwise. New policies and MFA
+    /// settings apply from the next login; a token already issued keeps its
+    /// policies, and its renewal is refused once they no longer match.
     pub async fn handle_sso_user_write(
         &self,
         _backend: &dyn Backend,
@@ -172,8 +214,29 @@ impl SystemBackend {
                 Some(normalize_sso_policies(&requested_policies(&v)?).map_err(|e| bv_error_response_status!(400, &e))?)
             }
         };
-        if email.is_none() && policies.is_none() {
-            return Err(bv_error_response_status!(400, "email or policies is required (send \"\" or [] to clear one)"));
+        let mfa_required = match optional_field(req, "mfa_required")? {
+            None => None,
+            Some(Value::Bool(b)) => Some(b),
+            Some(_) => return Err(bv_error_response_status!(400, "mfa_required: expected true or false")),
+        };
+        let totp = match (optional_string(req, "totp_mount")?, optional_string(req, "totp_key")?) {
+            (None, None) => None,
+            (mount, key) => {
+                let (mount, key) = (mount.unwrap_or_default(), key.unwrap_or_default());
+                normalize_totp_binding(&mount, &key).map_err(|e| bv_error_response_status!(400, &e))?;
+                Some(SsoTotpBinding { mount, key })
+            }
+        };
+        let revoke_fido2 = match optional_field(req, "revoke_fido2")? {
+            None => None,
+            Some(v) => Some(requested_ids(&v)?),
+        };
+        if email.is_none() && policies.is_none() && mfa_required.is_none() && totp.is_none() && revoke_fido2.is_none() {
+            return Err(bv_error_response_status!(
+                400,
+                "one of email, policies, mfa_required, totp_mount/totp_key or revoke_fido2 is required \
+                 (send \"\" or [] to clear one)"
+            ));
         }
         let mut changed: Vec<String> = Vec::new();
         if email.is_some() {
@@ -183,7 +246,20 @@ impl SystemBackend {
             // Policy names are not secret; the e-mail value is never logged.
             changed.push(format!("policies={}", p.join(",")));
         }
-        let edit = SsoUserEdit { email, policies };
+        if let Some(required) = mfa_required {
+            changed.push(format!("mfa_required={required}"));
+        }
+        if let Some(b) = &totp {
+            // A mount path and a key name, not the key's secret.
+            match normalize_totp_binding(&b.mount, &b.key).ok().flatten() {
+                Some(b) => changed.push(format!("totp={}{}", b.mount, b.key)),
+                None => changed.push("totp=cleared".to_string()),
+            }
+        }
+        if let Some(ids) = &revoke_fido2 {
+            changed.push(format!("revoke_fido2={}", ids.len()));
+        }
+        let edit = SsoUserEdit { email, policies, mfa_required, totp, revoke_fido2 };
         let Some(record) = self.sso_user_store()?.apply_edit(&mount, &name, &edit).await? else {
             return Err(bv_error_response_status!(404, "no SSO user with that mount and name"));
         };

@@ -304,7 +304,7 @@ describe("PermissionValidatorPage", () => {
     expect(screen.getByText("From identity groups: p-group")).toBeInTheDocument();
   });
 
-  it("shows the sharing verdict: delegated, refused and refused below (T588)", async () => {
+  it("shows the sharing verdict: delegated, refused, a deny rule below and the mount's rules (T588, T591)", async () => {
     const profiles = { user: { operable: true, via: "binding", evaluated_policies: ["p-user"], missing_policies: [] } };
     const mount = (path: string, user: unknown) => ({
       path,
@@ -327,8 +327,18 @@ describe("PermissionValidatorPage", () => {
             profiles,
             mounts: [
               mount("secret/", result(["read", "share"], { sharing: "delegated" })),
-              mount("mkv/", result(["unsharable"], { sharing: "refused", granted_below: [] })),
-              mount("grp/", result(["read"], { sharing: "owner_only", unsharable_below: true })),
+              mount("mkv/", result(["read"], { sharing: "refused" })),
+              mount(
+                "grp/",
+                result(["read"], {
+                  sharing: "owner_only",
+                  unsharable_below: true,
+                  sharing_rules: [
+                    { name: "prod-deny", namespace: "", path: "grp/prod/*", share: "deny" },
+                    { name: "sre-only", namespace: "dti", path: "dti/grp/*", share: "restrict" },
+                  ],
+                }),
+              ),
             ],
           },
         ],
@@ -343,12 +353,97 @@ describe("PermissionValidatorPage", () => {
     expect(secret.getByText("share")).toBeInTheDocument();
     expect(secret.getByText("may share others' objects")).toBeInTheDocument();
     const mkv = within(screen.getByTestId("mount--mkv/"));
-    expect(mkv.getByText("unsharable")).toBeInTheDocument();
+    expect(mkv.queryByText("unsharable")).not.toBeInTheDocument();
     expect(mkv.getByText("sharing refused")).toBeInTheDocument();
-    expect(mkv.queryByText("sharing refused below")).not.toBeInTheDocument();
+    expect(mkv.queryByText("a deny sharing rule applies under this mount")).not.toBeInTheDocument();
     const grp = within(screen.getByTestId("mount--grp/"));
-    expect(grp.getByText("sharing refused below")).toBeInTheDocument();
+    expect(grp.getByText("a deny sharing rule applies under this mount")).toBeInTheDocument();
+    expect(grp.getByTestId("mount-sharing-rules")).toHaveTextContent("sharing rules: prod-deny (deny), dti/sre-only (restrict)");
     expect(grp.queryByText("may share others' objects")).not.toBeInTheDocument();
+  });
+
+  it("sends the sharing-check paths and renders share_checks and share_violations (T591)", async () => {
+    serve({
+      machineAuth: false,
+      report: {
+        ...REPORT,
+        subject: { user: REPORT.subject.user },
+        profiles: [REPORT.profiles[0]],
+        warnings: [],
+        share_checks: [
+          {
+            path: "secret/data/prod/db",
+            shareable: "no",
+            locked: false,
+            refused_by: { kind: "rule", rule: "prod-deny", namespace: "", path: "secret/*" },
+            rules: [{ name: "prod-deny", namespace: "", path: "secret/*", share: "deny" }],
+            ceiling: null,
+            profiles: { user: { may_share: false, via: "none" } },
+          },
+          {
+            path: "secret/data/team/x",
+            shareable: "restricted",
+            locked: false,
+            refused_by: null,
+            rules: [],
+            ceiling: {
+              rules: ["sre-only"],
+              allowed_grantees: ["group_user:sre"],
+              max_capabilities: ["read"],
+              require_expiry: true,
+              max_ttl: "72h",
+              max_ttl_seconds: 259200,
+            },
+            profiles: { user: { may_share: true, via: "share" } },
+          },
+        ],
+        share_violations: [
+          {
+            target_kind: "kv-secret",
+            target_path: "secret/prod/db",
+            grantee: "group_user:ops",
+            violation: "rule-deny",
+            rule: "prod-deny",
+            detail: "denied by rule prod-deny",
+          },
+        ],
+        share_violations_truncated: true,
+        namespaces: [],
+      },
+    });
+    renderPage();
+    await waitFor(() => expect(screen.getByLabelText("User")).toHaveValue("alice"));
+    fireEvent.change(screen.getByLabelText("Sharing checks (optional)"), {
+      target: { value: "secret/data/prod/db\n\n  secret/data/team/x  \n" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+    await screen.findByTestId("share-checks");
+    expect(reportCalls()[0][1]).toMatchObject({ sharePaths: ["secret/data/prod/db", "secret/data/team/x"] });
+
+    const checks = within(screen.getByTestId("share-checks"));
+    expect(checks.getByText("not shareable")).toBeInTheDocument();
+    expect(checks.getByText("refused by rule prod-deny (secret/*)")).toBeInTheDocument();
+    expect(checks.getByText("restricted")).toBeInTheDocument();
+    expect(checks.getByText(/grantees: group_user:sre; capabilities: read; max ttl 72h/)).toBeInTheDocument();
+    expect(checks.getByText("may share")).toBeInTheDocument();
+    expect(checks.getByText("may not share")).toBeInTheDocument();
+
+    const violations = within(screen.getByTestId("share-violations"));
+    expect(violations.getByText("secret/prod/db")).toBeInTheDocument();
+    expect(violations.getByText("group_user:ops")).toBeInTheDocument();
+    expect(violations.getByText("rule-deny")).toBeInTheDocument();
+    expect(violations.getByText("denied by rule prod-deny")).toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent(/cut at the server's row limit/);
+  });
+
+  it("sends no share paths when the field is empty", async () => {
+    serve({ machineAuth: false });
+    renderPage();
+    await waitFor(() => expect(screen.getByLabelText("User")).toHaveValue("alice"));
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+    await screen.findByText("Namespace (root)");
+    expect(reportCalls()[0][1]).toMatchObject({ sharePaths: null });
+    expect(screen.queryByTestId("share-checks")).not.toBeInTheDocument();
   });
 
   it("offers the AppRole subject only when an approle mount exists", async () => {

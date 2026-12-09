@@ -378,3 +378,109 @@ pub async fn transfer_resource_owner(
     make_request(&state, Operation::Write, "sys/resource-owner/transfer".into(), Some(body)).await?;
     Ok(())
 }
+
+// ── Sharing rules and item locks (T591, features/sharing-rules.md) ──
+//
+// Leading-slash `/v2/` paths: the embedded backend reads `/v2/` as API
+// version 2 and the remote backend sends a leading-slash path verbatim.
+// The server is the enforcer; these only forward and return its data.
+
+fn data_value(resp: Option<bv_client::JsonResponse>) -> Value {
+    resp.and_then(|r| r.data).map(Value::Object).unwrap_or(Value::Null)
+}
+
+/// `LIST /v2/sys/sharing-rules`: `{ keys, rules, inherited }`. A missing
+/// field is returned as an empty array so the page never branches on it.
+#[tauri::command]
+pub async fn list_sharing_rules(state: State<'_, AppState>) -> CmdResult<Value> {
+    let resp = make_request(&state, Operation::List, "/v2/sys/sharing-rules".to_string(), None).await?;
+    let mut data = resp.and_then(|r| r.data).unwrap_or_default();
+    for key in ["keys", "rules", "inherited"] {
+        if !data.get(key).is_some_and(Value::is_array) {
+            data.insert(key.into(), Value::Array(Vec::new()));
+        }
+    }
+    Ok(Value::Object(data))
+}
+
+/// `GET /v2/sys/sharing-rules/{name}`: one rule (see `SharingRule` in `types.ts`).
+#[tauri::command]
+pub async fn read_sharing_rule(state: State<'_, AppState>, name: String) -> CmdResult<Value> {
+    let resp = make_request(&state, Operation::Read, format!("/v2/sys/sharing-rules/{name}"), None).await?;
+    Ok(data_value(resp))
+}
+
+/// `POST /v2/sys/sharing-rules/{name}`. With `rule` the body is
+/// `{"rule": "<HCL or JSON>"}`; otherwise `fields` (a JSON object with
+/// `path`, `share`, `allowed_grantees`, ...) is sent as the body. Returns
+/// `{ "rule": <written rule or null>, "warnings": [string] }`.
+#[tauri::command]
+pub async fn write_sharing_rule(
+    state: State<'_, AppState>,
+    name: String,
+    rule: Option<String>,
+    fields: Option<Value>,
+) -> CmdResult<Value> {
+    let mut body = Map::new();
+    match (rule.filter(|r| !r.trim().is_empty()), fields) {
+        (Some(text), _) => {
+            body.insert("rule".into(), Value::String(text));
+        }
+        (None, Some(Value::Object(f))) => body = f,
+        _ => return Err("a sharing rule needs `rule` text or `fields`".into()),
+    }
+    let resp = make_request(&state, Operation::Write, format!("/v2/sys/sharing-rules/{name}"), Some(body)).await?;
+    let warnings = resp.as_ref().map(|r| r.warnings.clone()).unwrap_or_default();
+    let mut out = Map::new();
+    out.insert("rule".into(), data_value(resp));
+    out.insert("warnings".into(), Value::Array(warnings.into_iter().map(Value::String).collect()));
+    Ok(Value::Object(out))
+}
+
+/// `DELETE /v2/sys/sharing-rules/{name}`.
+#[tauri::command]
+pub async fn delete_sharing_rule(state: State<'_, AppState>, name: String) -> CmdResult<()> {
+    make_request(&state, Operation::Delete, format!("/v2/sys/sharing-rules/{name}"), None).await?;
+    Ok(())
+}
+
+fn lock_path(kind: &str, target_path: &str) -> String {
+    format!("/v2/identity/sharing/locks/{kind}/{}", b64url(target_path))
+}
+
+/// `GET /v2/identity/sharing/locks/{kind}/{target}`: the target's sharing
+/// status (`SharingStatus` in `types.ts`).
+#[tauri::command]
+pub async fn get_sharing_lock(state: State<'_, AppState>, kind: String, target_path: String) -> CmdResult<Value> {
+    let resp = make_request(&state, Operation::Read, lock_path(&kind, &target_path), None).await?;
+    Ok(data_value(resp))
+}
+
+/// `PUT` the lock (optional `reason`); answers the new sharing status.
+#[tauri::command]
+pub async fn set_sharing_lock(
+    state: State<'_, AppState>,
+    kind: String,
+    target_path: String,
+    reason: Option<String>,
+) -> CmdResult<Value> {
+    let mut body = Map::new();
+    if let Some(r) = reason.filter(|r| !r.trim().is_empty()) {
+        body.insert("reason".into(), Value::String(r));
+    }
+    let resp = make_request(
+        &state,
+        Operation::Write,
+        lock_path(&kind, &target_path),
+        if body.is_empty() { None } else { Some(body) },
+    )
+    .await?;
+    Ok(data_value(resp))
+}
+
+/// `DELETE` the lock; answers the new sharing status.
+#[tauri::command]
+pub async fn clear_sharing_lock(state: State<'_, AppState>, kind: String, target_path: String) -> CmdResult<Value> {
+    let resp = make_request(&state, Operation::Delete, lock_path(&kind, &target_path), None).await?;
+    Ok(data_value(resp))
+}

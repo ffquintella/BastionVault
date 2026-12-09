@@ -75,6 +75,9 @@ members = [
     "crates/bv-auth-saml",
     "crates/bv-auth-oidc",
     "crates/bv-auth-fido2",
+    # Tier 3: the SSO second factor the OIDC and SAML backends share (T590).
+    # features/sso-mfa.md.
+    "crates/bv-auth-sso-mfa",
     "crates/bv-auth-cert",
     "crates/bv-engine-rustion",
     "crates/bv-engine-resource",

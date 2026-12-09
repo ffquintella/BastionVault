@@ -235,13 +235,13 @@ fn an_undecodable_record_is_skipped_by_the_listing() {
 
 /// A record exactly as the T555 build (version 1) wrote it: every field but
 /// `policies`. Read-old/write-new: it reads with no policies, a login keeps
-/// every field, and the rewrite is version 2.
+/// every field, and the rewrite is the current version.
 const V1_RECORD: &str = r#"{"version":1,"username":"olga","mount":"oidc/","auth_method":"oidc","role":"default",
     "subject":"sub-123","email":"olga@corp.example","email_source":"admin",
     "first_login":"2026-11-20T10:00:00+00:00","last_login":"2026-11-21T10:00:00+00:00","login_count":4}"#;
 
 #[test]
-fn a_version_1_record_reads_with_no_policies_and_is_rewritten_as_version_2() {
+fn a_version_1_record_reads_with_no_policies_and_is_rewritten_as_the_current_version() {
     let (mem, store) = store();
     let key = record_key("oidc/", "olga");
     mem.map.lock().unwrap().insert(key.clone(), V1_RECORD.as_bytes().to_vec());
@@ -262,7 +262,7 @@ fn a_version_1_record_reads_with_no_policies_and_is_rewritten_as_version_2() {
     let set = block_on(store.set_policies("oidc/", "olga", &["ops".into()])).unwrap().unwrap();
     assert_eq!(set.policies, vec!["ops"]);
     let raw: serde_json::Value = serde_json::from_slice(&mem.map.lock().unwrap()[&key]).unwrap();
-    assert_eq!(raw["version"], serde_json::json!(2));
+    assert_eq!(raw["version"], serde_json::json!(SSO_USER_RECORD_VERSION));
     assert_eq!(raw["policies"], serde_json::json!(["ops"]));
 }
 
@@ -316,7 +316,11 @@ fn policy_assignment_refuses_malformed_names_and_root() {
     block_on(store.record_login(&login("quinn", None))).unwrap();
     block_on(store.set_policies("oidc/", "quinn", &["ops".into()])).unwrap();
     assert!(block_on(store.set_policies("oidc/", "quinn", &["root".into()])).is_err());
-    let edit = SsoUserEdit { email: Some("q@example.com".into()), policies: Some(vec!["bad name".into()]) };
+    let edit = SsoUserEdit {
+        email: Some("q@example.com".into()),
+        policies: Some(vec!["bad name".into()]),
+        ..Default::default()
+    };
     assert!(block_on(store.apply_edit("oidc/", "quinn", &edit)).is_err());
     let rec = block_on(store.get("oidc/", "quinn")).unwrap().unwrap();
     assert_eq!(rec.policies, vec!["ops"]);
@@ -329,7 +333,11 @@ fn policy_assignment_refuses_malformed_names_and_root() {
 fn one_edit_sets_email_and_policies_together() {
     let (_, store) = store();
     block_on(store.record_login(&login("rita", Some("rita@idp.example")))).unwrap();
-    let edit = SsoUserEdit { email: Some("rita@corp.example".into()), policies: Some(vec!["ops".into()]) };
+    let edit = SsoUserEdit {
+        email: Some("rita@corp.example".into()),
+        policies: Some(vec!["ops".into()]),
+        ..Default::default()
+    };
     let rec = block_on(store.apply_edit("oidc/", "rita", &edit)).unwrap().unwrap();
     assert_eq!((rec.email.as_str(), rec.email_source), ("rita@corp.example", EmailSource::Admin));
     assert_eq!(rec.policies, vec!["ops"]);
@@ -397,4 +405,192 @@ fn email_normalization() {
     assert_eq!(normalize_email("@b.c"), None);
     assert_eq!(normalize_email("a b@c.d"), None);
     assert_eq!(normalize_email(""), None);
+}
+
+// ── T590: second factor ────────────────────────────────────────────────
+
+/// A record exactly as the T571 build (version 2) wrote it: no second-factor
+/// field. It reads as "MFA not required", so its logins are unchanged.
+const V2_RECORD: &str = r#"{"version":2,"username":"vera","mount":"oidc/","auth_method":"oidc","role":"default",
+    "subject":"sub-9","email":"vera@corp.example","email_source":"idp",
+    "first_login":"2026-11-20T10:00:00+00:00","last_login":"2026-11-21T10:00:00+00:00","login_count":2,
+    "policies":["ops"]}"#;
+
+fn credential(id: &str) -> SsoFido2Credential {
+    SsoFido2Credential {
+        id: id.into(),
+        label: "yubikey".into(),
+        created: "2026-12-01T00:00:00+00:00".into(),
+        last_used: String::new(),
+        passkey: serde_json::json!({"cred_id": id, "cose_pub_key": "AA", "sign_count": 3, "created_at": 1}),
+    }
+}
+
+fn mfa_edit(required: bool, mount: &str, key: &str) -> SsoUserEdit {
+    SsoUserEdit {
+        mfa_required: Some(required),
+        totp: Some(SsoTotpBinding { mount: mount.into(), key: key.into() }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_version_2_record_reads_with_no_second_factor_and_keeps_its_fields_on_rewrite() {
+    let (mem, store) = store();
+    let key = record_key("oidc/", "vera");
+    mem.map.lock().unwrap().insert(key.clone(), V2_RECORD.as_bytes().to_vec());
+
+    let settings = block_on(store.mfa_settings("oidc/", "vera")).unwrap();
+    assert_eq!(settings, SsoMfaSettings::default(), "old data: MFA not required");
+    assert!(!settings.needs_enrollment());
+
+    let after = block_on(store.record_login(&login("vera", None))).unwrap();
+    assert_eq!(after.version, 3);
+    assert_eq!(after.policies, vec!["ops"]);
+    assert_eq!(after.login_count, 3);
+    assert!(!after.mfa_required && after.fido2_credentials.is_empty());
+}
+
+#[test]
+fn mfa_fields_are_admin_set_and_survive_logins() {
+    let (_, store) = store();
+    block_on(store.record_login(&login("walt", None))).unwrap();
+    let rec = block_on(store.apply_edit("oidc/", "walt", &mfa_edit(true, " totp ", "walt-key"))).unwrap().unwrap();
+    assert!(rec.mfa_required);
+    assert_eq!((rec.totp_mount.as_str(), rec.totp_key.as_str()), ("totp/", "walt-key"));
+
+    let after = block_on(store.record_login(&login("walt", None))).unwrap();
+    assert!(after.mfa_required, "a login never clears the admin's switch");
+    assert_eq!(after.totp_key, "walt-key");
+
+    let s = block_on(store.mfa_settings("oidc", "walt")).unwrap();
+    assert!(s.required && !s.needs_enrollment());
+    assert_eq!(s.totp, Some(SsoTotpBinding { mount: "totp/".into(), key: "walt-key".into() }));
+
+    // Both empty clears the binding; the requirement stays.
+    let cleared = block_on(store.apply_edit("oidc/", "walt", &mfa_edit(true, "", ""))).unwrap().unwrap();
+    assert!(cleared.totp_mount.is_empty() && cleared.totp_key.is_empty());
+    assert!(block_on(store.mfa_settings("oidc/", "walt")).unwrap().needs_enrollment());
+}
+
+#[test]
+fn a_half_or_malformed_totp_binding_is_refused_and_writes_nothing() {
+    let (mem, store) = store();
+    block_on(store.record_login(&login("xena", None))).unwrap();
+    let before = mem.map.lock().unwrap().clone();
+    for (m, k) in [("totp/", ""), ("", "k"), ("../totp", "k"), ("totp/", "a b"), ("to tp", "k"), ("a//b", "k")] {
+        assert!(block_on(store.apply_edit("oidc/", "xena", &mfa_edit(true, m, k))).is_err(), "{m:?} {k:?}");
+    }
+    assert_eq!(*mem.map.lock().unwrap(), before, "a refused edit leaves the record untouched");
+    assert_eq!(normalize_totp_binding("ns1/totp", "alice-key").unwrap().unwrap().mount, "ns1/totp/");
+}
+
+#[test]
+fn a_tampered_stored_binding_refuses_instead_of_reading_as_no_mfa() {
+    let (mem, store) = store();
+    let tampered = SsoUserRecord {
+        version: SSO_USER_RECORD_VERSION,
+        username: "yuri".into(),
+        mount: "oidc/".into(),
+        mfa_required: true,
+        totp_mount: "totp/".into(),
+        ..Default::default()
+    };
+    mem.map.lock().unwrap().insert(record_key("oidc/", "yuri"), serde_json::to_vec(&tampered).unwrap());
+    assert!(block_on(store.mfa_settings("oidc/", "yuri")).is_err());
+    mem.map.lock().unwrap().insert(record_key("oidc/", "zoe"), b"{not json".to_vec());
+    assert!(block_on(store.mfa_settings("oidc/", "zoe")).is_err(), "undecodable is an error, never 'no MFA'");
+}
+
+#[test]
+fn enrollment_adds_only_the_first_key_and_only_while_it_is_needed() {
+    let (_, store) = store();
+    block_on(store.record_login(&login("abe", None))).unwrap();
+    // Not required: no enrollment.
+    assert!(!block_on(store.enroll_first_fido2_credential("oidc/", "abe", credential("k1"))).unwrap());
+    block_on(store.apply_edit("oidc/", "abe", &SsoUserEdit { mfa_required: Some(true), ..Default::default() }))
+        .unwrap();
+    assert!(block_on(store.enroll_first_fido2_credential("oidc/", "abe", credential("k1"))).unwrap());
+    // A second pending login cannot add another one.
+    assert!(!block_on(store.enroll_first_fido2_credential("oidc/", "abe", credential("k2"))).unwrap());
+    let s = block_on(store.mfa_settings("oidc/", "abe")).unwrap();
+    assert_eq!(s.fido2_credentials.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["k1"]);
+    assert!(!s.needs_enrollment());
+}
+
+#[test]
+fn revoking_a_key_needs_an_existing_id() {
+    let (_, store) = store();
+    block_on(store.record_login(&login("bea", None))).unwrap();
+    block_on(store.apply_edit("oidc/", "bea", &SsoUserEdit { mfa_required: Some(true), ..Default::default() }))
+        .unwrap();
+    block_on(store.enroll_first_fido2_credential("oidc/", "bea", credential("k1"))).unwrap();
+    let unknown = SsoUserEdit { revoke_fido2: Some(vec!["nope".into()]), ..Default::default() };
+    assert!(block_on(store.apply_edit("oidc/", "bea", &unknown)).is_err());
+    let revoke = SsoUserEdit { revoke_fido2: Some(vec!["k1".into()]), ..Default::default() };
+    let rec = block_on(store.apply_edit("oidc/", "bea", &revoke)).unwrap().unwrap();
+    assert!(rec.fido2_credentials.is_empty());
+    assert!(rec.mfa_required, "revoking a key never turns the requirement off");
+}
+
+#[test]
+fn a_credential_update_runs_against_the_stored_key_and_can_refuse() {
+    let (_, store) = store();
+    block_on(store.record_login(&login("cal", None))).unwrap();
+    block_on(store.apply_edit("oidc/", "cal", &SsoUserEdit { mfa_required: Some(true), ..Default::default() }))
+        .unwrap();
+    block_on(store.enroll_first_fido2_credential("oidc/", "cal", credential("k1"))).unwrap();
+    let found = block_on(store.update_fido2_credential("oidc/", "cal", "k1", |c| {
+        c.last_used = "now".into();
+        Ok(())
+    }))
+    .unwrap();
+    assert!(found);
+    let refused =
+        block_on(store.update_fido2_credential("oidc/", "cal", "k1", |_| Err(RvError::ErrString("no".into()))));
+    assert!(refused.is_err());
+    assert!(!block_on(store.update_fido2_credential("oidc/", "cal", "gone", |_| Ok(()))).unwrap());
+    let rec = block_on(store.get("oidc/", "cal")).unwrap().unwrap();
+    assert_eq!(rec.fido2_credentials[0].last_used, "now");
+}
+
+#[test]
+fn a_totp_code_is_accepted_once_per_binding_and_then_refused_as_a_replay() {
+    let (mem, store) = store();
+    block_on(store.record_login(&login("dan", None))).unwrap();
+    block_on(store.apply_edit("oidc/", "dan", &mfa_edit(true, "totp", "dan"))).unwrap();
+    let b = SsoTotpBinding { mount: "totp/".into(), key: "dan".into() };
+    let now = 1_700_000_000;
+    assert!(block_on(store.consume_totp_code("oidc/", "dan", &b, "123456", now)).unwrap());
+    assert!(!block_on(store.consume_totp_code("oidc/", "dan", &b, " 123456 ", now + 30)).unwrap(), "replay");
+    assert!(block_on(store.consume_totp_code("oidc/", "dan", &b, "654321", now + 30)).unwrap());
+    // Expired digests are pruned, so the same digits are a new code later.
+    assert!(block_on(store.consume_totp_code("oidc/", "dan", &b, "123456", now + TOTP_USED_TTL_SECS + 1)).unwrap());
+    // The code itself is never stored.
+    let raw = String::from_utf8(mem.map.lock().unwrap()[&record_key("oidc/", "dan")].clone()).unwrap();
+    assert!(!raw.contains("123456") && !raw.contains("654321"), "{raw}");
+    // A binding that changed under the login refuses.
+    let other = SsoTotpBinding { mount: "totp/".into(), key: "eve".into() };
+    assert!(block_on(store.consume_totp_code("oidc/", "dan", &other, "111111", now)).is_err());
+}
+
+#[test]
+fn record_lock_names_are_fixed_length_and_per_record() {
+    let a = record_lock_name("oidc/", "alice");
+    assert!(a.starts_with(RECORD_LOCK_PREFIX) && a.len() <= 64, "{a}");
+    assert_ne!(a, record_lock_name("saml/", "alice"));
+    assert_ne!(a, record_lock_name("oidc/", "alice2"));
+    assert_eq!(record_lock_name("oidc/", &"x".repeat(MAX_SSO_USERNAME_LEN)).len(), a.len());
+}
+
+#[test]
+fn a_stored_login_is_revalidated_on_the_way_back() {
+    let l = login("fay", Some("fay@example.com"));
+    let back: SsoLogin = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+    assert_eq!(back.revalidated(), Some(l));
+    let forged: SsoLogin = serde_json::from_value(serde_json::json!({
+        "mount": "oidc/", "auth_method": "oidc", "username": "(unknown)", "role": "r", "subject": "s", "email": null
+    }))
+    .unwrap();
+    assert_eq!(forged.revalidated(), None);
 }

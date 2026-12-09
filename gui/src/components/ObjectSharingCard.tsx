@@ -17,6 +17,8 @@ import type {
   ShareEntry,
   ShareGranteeKind,
   ShareTargetKind,
+  SharingCeiling,
+  SharingStatus,
 } from "../lib/types";
 import { SqlGateNotice } from "./PolicySqlGateNotice";
 import {
@@ -201,6 +203,35 @@ function GranteeCell({ share }: { share: ShareEntry }) {
   );
 }
 
+/** "grantees …, capabilities …, expiry required, max TTL …" for a restrict ceiling. */
+function describeCeiling(c: SharingCeiling): string {
+  const parts: string[] = [];
+  if (c.allowed_grantees) parts.push(`grantees ${c.allowed_grantees.join(", ") || "none"}`);
+  if (c.max_capabilities) parts.push(`capabilities ${c.max_capabilities.join(", ") || "none"}`);
+  if (c.max_ttl) parts.push(`expiry required, max TTL ${c.max_ttl}`);
+  else if (c.require_expiry) parts.push("expiry required");
+  return parts.length > 0 ? parts.join(", ") : "no further constraint";
+}
+
+/** Rule name as the server reports it: `<namespace>/<name>`, bare in the root. */
+function ruleLabel(r: { name: string; namespace?: string | null }): string {
+  return r.namespace ? `${r.namespace}/${r.name}` : r.name;
+}
+
+/**
+ * Why a grant is refused, from the target's sharing status; `null` when it is
+ * not (T591). UX only: the server enforces the lock and the rules.
+ */
+function refusalText(status: SharingStatus | null): string | null {
+  if (!status) return null;
+  if (status.locked) return "Locked: nobody can share this item.";
+  if (status.refused_by?.kind === "rule") {
+    return `Sharing refused by rule ${ruleLabel({ name: status.refused_by.rule ?? "?", namespace: status.refused_by.namespace })}.`;
+  }
+  if (status.shareable === "no") return "Sharing is refused for this item.";
+  return null;
+}
+
 /**
  * Owner card + shares table + grant/revoke + admin transfer for one
  * shareable object, of any `ShareTargetKind`.
@@ -240,6 +271,12 @@ export function ObjectSharingCard({
   const [fetchedOwner, setFetchedOwner] = useState<OwnerInfo | null>(null);
   const [shares, setShares] = useState<ShareEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  // Lock and sharing-rule status of the target (T591). `null` when it could
+  // not be read: the card then shows nothing extra and stays usable.
+  const [status, setStatus] = useState<SharingStatus | null>(null);
+  const [showLock, setShowLock] = useState(false);
+  const [lockReason, setLockReason] = useState("");
+  const [lockBusy, setLockBusy] = useState(false);
 
   // The call site's value wins whenever it supplies one; `null` from it
   // is a real answer ("unowned"), not "not supplied".
@@ -250,7 +287,11 @@ export function ObjectSharingCard({
   const isAdmin = isAdminPolicy(policies);
   const isCaller = useIsCallerEntity();
   const isOwner = owner?.owned === true && isCaller(owner.entity_id);
-  const canGrant = isOwner || isAdmin;
+  const canManage = isOwner || isAdmin;
+  const refusal = refusalText(status);
+  // Locked or refused by a rule: the form is disabled with the reason. The
+  // server is the enforcer; a stale status only changes this explanation.
+  const canGrant = canManage && refusal === null;
   // A dedicated claim endpoint is open to everyone (the server rejects
   // an already-owned target); a transfer-to-self is admin-only.
   const canClaim = !owner?.owned && (ownerApi.claim !== undefined || isAdmin);
@@ -278,6 +319,8 @@ export function ObjectSharingCard({
     if (!openGrant || loading) return;
     if (canGrant) {
       setShowGrant(true);
+    } else if (canManage && refusal) {
+      toast("error", refusal);
     } else {
       toast("error", `Only the owner or an admin can share this ${noun}.`);
     }
@@ -288,14 +331,19 @@ export function ObjectSharingCard({
   async function load() {
     setLoading(true);
     try {
-      const [o, s] = await Promise.all([
+      const [o, s, st] = await Promise.all([
         ownerApi.read
           ? ownerApi.read(target).catch(() => null)
           : Promise.resolve(null),
         api.listSharesForTarget(kind, target).catch(() => [] as ShareEntry[]),
+        // A failure (older server, no access) must not break the card.
+        Promise.resolve()
+          .then(() => api.getSharingLock(kind, target))
+          .catch(() => null),
       ]);
       setFetchedOwner(o);
       setShares(s);
+      setStatus(st ?? null);
     } finally {
       setLoading(false);
     }
@@ -326,6 +374,32 @@ export function ObjectSharingCard({
       // A grant naming sql_* is refused with a 409 while a cluster node
       // cannot parse it yet; say so rather than echoing the raw refusal.
       toast("error", describeSqlWriteError(e));
+    }
+  }
+
+  async function handleLock() {
+    setLockBusy(true);
+    try {
+      setStatus(await api.setSharingLock(kind, target, lockReason.trim() || undefined));
+      toast("success", "Sharing locked");
+      setShowLock(false);
+      setLockReason("");
+    } catch (e: unknown) {
+      toast("error", extractError(e));
+    } finally {
+      setLockBusy(false);
+    }
+  }
+
+  async function handleUnlock() {
+    setLockBusy(true);
+    try {
+      setStatus(await api.clearSharingLock(kind, target));
+      toast("success", "Sharing unlocked");
+    } catch (e: unknown) {
+      toast("error", extractError(e));
+    } finally {
+      setLockBusy(false);
     }
   }
 
@@ -458,11 +532,84 @@ export function ObjectSharingCard({
         )}
       </Card>
 
+      {status && (canManage || status.locked || status.shareable !== "yes") && (
+        <Card
+          title="Sharing status"
+          actions={
+            canManage ? (
+              status.locked ? (
+                <Button size="sm" variant="secondary" loading={lockBusy} onClick={() => void handleUnlock()}>
+                  Unlock sharing
+                </Button>
+              ) : (
+                <Button size="sm" variant="secondary" onClick={() => setShowLock(true)}>
+                  Lock sharing
+                </Button>
+              )
+            ) : null
+          }
+        >
+          <div className="space-y-1 text-sm min-w-0" data-testid="sharing-status">
+            {status.locked ? (
+              <>
+                <div className="flex flex-wrap items-center gap-1 min-w-0">
+                  <span>Locked</span>
+                  {status.locked_by && (
+                    <>
+                      <span>by</span>
+                      <EntityLabel entityId={status.locked_by} callerEntityId={entityId} />
+                    </>
+                  )}
+                  <span>— nobody can share this {noun}</span>
+                </div>
+                {status.reason && (
+                  <div className="text-xs text-[var(--color-text-muted)] break-words">Reason: {status.reason}</div>
+                )}
+                {status.locked_at && (
+                  <div className="text-xs text-[var(--color-text-muted)]">
+                    since {new Date(status.locked_at).toLocaleString()}
+                  </div>
+                )}
+                {status.rules
+                  .filter((r) => r.share === "deny")
+                  .map((r) => (
+                    <div key={`${r.namespace}|${r.name}`} className="text-xs text-[var(--color-text-muted)] truncate">
+                      Also refused by rule {ruleLabel(r)}
+                    </div>
+                  ))}
+              </>
+            ) : status.refused_by?.kind === "rule" ? (
+              <div className="truncate" title={status.refused_by.path ?? ""}>
+                Sharing refused by rule {ruleLabel({ name: status.refused_by.rule ?? "?", namespace: status.refused_by.namespace })}
+              </div>
+            ) : status.shareable === "no" ? (
+              <div>Sharing is refused for this {noun}.</div>
+            ) : status.shareable === "restricted" && status.ceiling ? (
+              <div className="break-words">
+                Restricted by {status.ceiling.rules.join(", ")}: {describeCeiling(status.ceiling)}
+              </div>
+            ) : (
+              <div className="text-[var(--color-text-muted)]">No lock or sharing rule applies to this {noun}.</div>
+            )}
+            {!status.locked && status.shareable === "no" && (
+              <div className="text-xs text-[var(--color-text-muted)]">
+                Sharing rules bind everyone, owners and administrators included; edit them in Admin → Sharing rules.
+              </div>
+            )}
+          </div>
+        </Card>
+      )}
+
       <Card
         title="Shares"
         actions={
-          canGrant ? (
-            <Button size="sm" onClick={() => setShowGrant(true)}>
+          canManage ? (
+            <Button
+              size="sm"
+              disabled={refusal !== null}
+              title={refusal ?? undefined}
+              onClick={() => setShowGrant(true)}
+            >
               Grant access
             </Button>
           ) : null
@@ -474,7 +621,9 @@ export function ObjectSharingCard({
             description={
               canGrant
                 ? "Nobody else has access through an explicit share yet."
-                : `Only the owner or an admin can grant new shares on this ${noun}.`
+                : canManage
+                  ? `${refusal} Nobody else has access through an explicit share.`
+                  : `Only the owner or an admin can grant new shares on this ${noun}.`
             }
           />
         ) : (
@@ -529,7 +678,7 @@ export function ObjectSharingCard({
                 header: "",
                 className: "text-right w-24",
                 render: (s: ShareEntry) =>
-                  canGrant ? (
+                  canManage ? (
                     <Button
                       variant="danger"
                       size="sm"
@@ -569,6 +718,11 @@ export function ObjectSharingCard({
         }
       >
         <div className="space-y-3">
+          {status?.shareable === "restricted" && status.ceiling && (
+            <p className="text-xs text-[var(--color-text-muted)] break-words" data-testid="grant-ceiling">
+              Sharing rules limit this share: {describeCeiling(status.ceiling)}.
+            </p>
+          )}
           {granteeKinds.length > 1 && (
             <div>
               <Select
@@ -710,6 +864,34 @@ export function ObjectSharingCard({
             onChange={(e) => setExpires(e.target.value)}
             placeholder="2026-12-31T23:59:59Z"
             hint="RFC3339 timestamp. Leave empty for no expiry."
+          />
+        </div>
+      </Modal>
+
+      <Modal
+        open={showLock}
+        onClose={() => setShowLock(false)}
+        title={`Lock sharing of ${title}`}
+        actions={
+          <>
+            <Button variant="ghost" onClick={() => setShowLock(false)}>
+              Cancel
+            </Button>
+            <Button onClick={() => void handleLock()} loading={lockBusy}>
+              Lock
+            </Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <p className="text-sm text-[var(--color-text-muted)]">
+            While locked, nobody can create or change a share of this {noun}, owners and administrators included.
+            Existing shares keep working and can still be revoked. The change is recorded in the share history.
+          </p>
+          <Input
+            label="Reason (optional)"
+            value={lockReason}
+            onChange={(e) => setLockReason(e.target.value)}
           />
         </div>
       </Modal>

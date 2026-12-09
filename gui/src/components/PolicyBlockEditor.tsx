@@ -289,16 +289,11 @@ export function PolicyBlockEditor({ value, onChange, onParseError }: Props) {
                   deny overrides every other capability and always wins on merge.
                 </p>
               )}
-              {b.capabilities.includes("share") && !b.capabilities.includes("unsharable") && (
+              {b.capabilities.includes("share") && (
                 <p className="text-xs text-[var(--color-text-muted)]">
                   share lets holders share objects under this path that they do not own, limited to the capabilities
-                  they hold here; it grants no read or write by itself.
-                </p>
-              )}
-              {b.capabilities.includes("unsharable") && (
-                <p className="text-xs text-[var(--color-text-muted)]">
-                  unsharable refuses every new or changed share here for whoever holds this policy, owners included,
-                  and wins over share; existing shares keep working and can still be revoked.
+                  they hold here; it grants no read or write by itself. Which items may be shared at all is set by
+                  sharing rules and item locks (Admin → Sharing rules).
                 </p>
               )}
               {b.capabilities.includes("connect") && (

@@ -22,6 +22,7 @@
  * CodeMirror, no HCL library.
  */
 
+import type { PolicyTestCase } from "./types";
 import { SQL_CAPABILITIES, SQL_PARAMETERS_NOTE, isSqlCapability, namesSql } from "./sqlPrivileges";
 
 /** The ten ACL capabilities recognized by the backend `Capability` enum. */
@@ -41,16 +42,28 @@ export const CAPABILITIES = [
 export type Capability = (typeof CAPABILITIES)[number];
 
 /**
- * The sharing capabilities (T588, features/per-user-scoping.md §5): `share`
+ * The sharing capability (T588, features/per-user-scoping.md §5): `share`
  * lets a caller manage the shares of objects it does not own under the rule's
- * path; `unsharable` refuses every new or changed share there, the owner's
- * included, and wins over `share`. Neither grants a read or a write.
+ * path. It grants no read or write. Whether an item may be shared at all is no
+ * longer a capability: it is set by sharing rules and per-item locks (T591,
+ * features/sharing-rules.md).
  */
-export const SHARE_CAPABILITIES = ["share", "unsharable"] as const;
+export const SHARE_CAPABILITIES = ["share"] as const;
+
+/**
+ * Capabilities the server no longer accepts in a policy write. A stored policy
+ * naming one still loads (the server drops the word), so the parser reads it
+ * and the lint reports it as an error rather than "unknown capability".
+ */
+export const RETIRED_CAPABILITIES = ["unsharable"] as const;
+
+function isRetiredCapability(c: string): boolean {
+  return (RETIRED_CAPABILITIES as readonly string[]).includes(c);
+}
 
 /**
  * Every capability the server parses, in its canonical order: the ten above,
- * the eleven `sql_*` ones (features/sql-browser.md §3.1) and the sharing pair.
+ * the eleven `sql_*` ones (features/sql-browser.md §3.1) and `share`.
  * `CAPABILITIES` stays the ten generic chips; the others have their own groups.
  */
 export const ALL_CAPABILITIES: readonly string[] = [...CAPABILITIES, ...SQL_CAPABILITIES, ...SHARE_CAPABILITIES];
@@ -611,7 +624,15 @@ export function lintPolicyModel(model: PolicyModel, activeNamespace = ""): LintF
     }
 
     for (const c of caps) {
-      if (!CAPABILITY_SET.has(c)) {
+      if (isRetiredCapability(c)) {
+        findings.push({
+          severity: "error",
+          message:
+            `\`${c}\` is no longer a policy capability (T591): the server refuses a policy naming it. ` +
+            `Whether an item may be shared is set by sharing rules (Admin → Sharing rules) and per-item locks; remove it.`,
+          path: b.path,
+        });
+      } else if (!CAPABILITY_SET.has(c)) {
         findings.push({ severity: "error", message: `unknown capability "${c}"`, path: b.path });
       }
     }
@@ -633,16 +654,8 @@ export function lintPolicyModel(model: PolicyModel, activeNamespace = ""): LintF
       });
     }
 
-    if (!hasDeny && caps.includes("share") && caps.includes("unsharable")) {
-      findings.push({
-        severity: "warning",
-        message: "unsharable overrides share on this rule: nobody holding it may create a share here",
-        path: b.path,
-      });
-    }
-
-    // `unsharable` restricts sharing and grants nothing, so it does not count.
-    if (!hasDeny && (b.path === "*" || b.path === "") && caps.some((c) => c !== "unsharable")) {
+    // A retired capability grants nothing, so it does not count.
+    if (!hasDeny && (b.path === "*" || b.path === "") && caps.some((c) => !isRetiredCapability(c))) {
       findings.push({
         severity: "warning",
         message: "this rule grants access to every path — review carefully",
@@ -825,9 +838,15 @@ function flattenRules(models: PolicyModel[]): ClassifiedRule[] {
     const policyName = model.name?.trim() || `policy-${i + 1}`;
     for (const block of model.blocks) {
       if (block.groups?.length || block.scopes?.length) continue;
+      // The server drops a retired capability from a stored policy, and a rule
+      // that carried nothing else must not compete for precedence (it would
+      // hide a broader rule's grants).
+      const rawCaps = block.capabilities ?? [];
+      const caps = rawCaps.filter((c) => !isRetiredCapability(c));
+      if (rawCaps.length > 0 && caps.length === 0) continue;
       const existing = byPath.get(block.path);
       if (existing) {
-        for (const c of block.capabilities ?? []) {
+        for (const c of caps) {
           if (!existing.capabilities.includes(c)) existing.capabilities.push(c);
         }
         if (!existing.policies.includes(policyName)) existing.policies.push(policyName);
@@ -838,7 +857,7 @@ function flattenRules(models: PolicyModel[]): ClassifiedRule[] {
         kind,
         base,
         path: block.path,
-        capabilities: [...(block.capabilities ?? [])],
+        capabilities: [...caps],
         policies: [policyName],
       });
     }
@@ -895,31 +914,9 @@ function selectWinner(rules: ClassifiedRule[], target: string): ClassifiedRule |
   return best;
 }
 
-/**
- * Mirrors `ACL::new` (T588): `unsharable` is kept apart from the rules that
- * govern a path, so a rule carrying only `unsharable` never wins precedence
- * (it would hide a broader rule's grants), and it applies on every path it
- * matches, however specific the winning rule is.
- */
-function governs(r: ClassifiedRule): boolean {
-  return !(r.capabilities.includes("unsharable") && r.capabilities.every((c) => c === "unsharable"));
-}
-
 function verdictFor(rules: ClassifiedRule[], target: string, capability: string): PreviewVerdict {
-  const locked = rules.some((r) => r.capabilities.includes("unsharable") && ruleMatchesPath(r.path, target));
-  const best = selectWinner(rules.filter(governs), target);
+  const best = selectWinner(rules, target);
   if (!best) {
-    if (capability === "unsharable" && locked) {
-      return {
-        allowed: true,
-        matchedPath: null,
-        matchKind: "none",
-        deniedByDeny: false,
-        grantingPolicies: [],
-        draftOnlyAllowed: false,
-        preview: true,
-      };
-    }
     return {
       allowed: false,
       matchedPath: null,
@@ -932,10 +929,9 @@ function verdictFor(rules: ClassifiedRule[], target: string, capability: string)
   }
   const deniedByDeny = best.capabilities.includes("deny");
   const isRoot = best.capabilities.includes("root");
-  let granted = isRoot || best.capabilities.includes(capability);
-  if (capability === "unsharable") granted = locked;
-  // `unsharable` wins over `share` wherever it applies.
-  if (capability === "share" && locked) granted = false;
+  // A retired capability (`unsharable`) never matches anything: the server
+  // drops it from a stored policy, so not even `root` grants it.
+  const granted = !isRetiredCapability(capability) && (isRoot || best.capabilities.includes(capability));
   return {
     allowed: !deniedByDeny && granted,
     matchedPath: best.path,
@@ -977,4 +973,163 @@ export function previewCapability(
 
   const combined = verdictFor(flattenRules([model, ...attached]), target, capability);
   return { ...combined, draftOnlyAllowed: draftOnly.allowed };
+}
+
+// ---------------------------------------------------------------------------
+// Test-case helper
+// ---------------------------------------------------------------------------
+
+/** Most cases one Helper click may add; the rest are dropped and reported. */
+export const HELPER_MAX_CASES = 200;
+
+/** Sample segment standing in for a `*` / `+` wildcard in a generated path. */
+export const HELPER_SAMPLE_SEGMENT = "helper-sample";
+
+/** Segment used to build paths that no rule of the policy should reach. */
+const HELPER_UNLISTED_SEGMENT = "__helper_unlisted__";
+
+/**
+ * Capabilities probed on every rule for a "must be denied" case. `root`,
+ * `deny` and the `sql_*` set are left out: `root` is not grantable by a rule
+ * worth testing, `deny` is the other side of the verdict, and a `sql_*`
+ * capability is only ever checked on a synthetic path (features/sql-browser.md
+ * §3.2), so a generic probe says nothing about it. A capability a rule lists
+ * is always tested, whatever it is.
+ */
+const HELPER_PROBE_CAPABILITIES = [
+  "read",
+  "list",
+  "create",
+  "update",
+  "delete",
+  "patch",
+  "sudo",
+  "connect",
+  ...SHARE_CAPABILITIES,
+] as const;
+
+/** Capabilities probed on a path no rule matches. */
+const HELPER_UNLISTED_CAPABILITIES = ["read", "update", "delete"] as const;
+
+export interface HelperCaseResult {
+  /** New cases only: nothing here repeats an existing case or another entry. */
+  cases: PolicyTestCase[];
+  allow: number;
+  deny: number;
+  /** Candidates dropped because one already exists (path + capability). */
+  duplicates: number;
+  /** Candidates dropped because the preview disagreed with the intent
+   *  (a broader or more specific rule decides) or cannot be evaluated here. */
+  skipped: number;
+  /** True when the cap cut candidates off. */
+  truncated: boolean;
+}
+
+/** Concrete request path for a rule path: wildcards replaced by a sample segment. */
+export function helperConcretePath(rulePath: string): string {
+  const p = stripLeadingSlash(rulePath);
+  const segments = p.split("/").map((s) => (s === "+" ? HELPER_SAMPLE_SEGMENT : s));
+  let out = segments.join("/");
+  if (out.endsWith("*")) out = out.slice(0, -1) + HELPER_SAMPLE_SEGMENT;
+  return out;
+}
+
+function caseKey(path: string, capability: string): string {
+  return `${stripLeadingSlash(path.trim())}\u0000${capability}`;
+}
+
+/**
+ * Generate effectivity test cases from a policy's path rules, to be reviewed
+ * and edited by the operator before they are run or saved:
+ *
+ *  1. every capability a rule lists is expected `allow` on the rule's concrete
+ *     path (a rule carrying `deny` expects `deny` for all of them instead);
+ *  2. every probe capability the rule does not list is expected `deny`;
+ *  3. a few paths no rule matches are expected `deny` for read/update/delete.
+ *
+ * Every expectation is checked with {@link previewCapability} and a candidate
+ * is dropped, never emitted wrongly, when the preview disagrees with the
+ * intent — typically because another rule overlaps. The preview excludes
+ * group- and scope-gated rules, so those yield no cases. Rules needing a
+ * required parameter other than `env` are skipped too, since a case cannot
+ * supply it. The expectations stay non-authoritative: Run decides.
+ */
+export function generateHelperCases(
+  blocks: PolicyBlock[],
+  existing: Pick<PolicyTestCase, "path" | "capability">[] = [],
+  max: number = HELPER_MAX_CASES,
+): HelperCaseResult {
+  const model: PolicyModel = { blocks };
+  const seen = new Set(existing.map((c) => caseKey(c.path, c.capability)));
+  const out: PolicyTestCase[] = [];
+  const result: HelperCaseResult = { cases: out, allow: 0, deny: 0, duplicates: 0, skipped: 0, truncated: false };
+
+  const push = (path: string, capability: string, expect: "allow" | "deny", env?: string) => {
+    const key = caseKey(path, capability);
+    if (seen.has(key)) {
+      result.duplicates++;
+      return;
+    }
+    if (out.length >= max) {
+      result.truncated = true;
+      return;
+    }
+    // Only a verdict the preview confirms is worth proposing.
+    const v = previewCapability(model, path, capability);
+    if (v.allowed !== (expect === "allow")) {
+      result.skipped++;
+      return;
+    }
+    seen.add(key);
+    out.push({ path, capability, expect, note: "helper", ...(env ? { env } : {}) });
+    result[expect]++;
+  };
+
+  // Rules the preview cannot judge: gated rules are layered additively on the
+  // server, and extra required parameters cannot be supplied by a case.
+  const evaluable = (b: PolicyBlock) =>
+    !b.groups?.length && !b.scopes?.length && (b.requiredParameters ?? []).every((p) => p === "env");
+
+  const rules = blocks.filter((b) => b.path.trim());
+  const unevaluable = rules.filter((b) => !evaluable(b));
+  result.skipped += unevaluable.length;
+  const judged = rules.filter(evaluable);
+
+  // 1 + 2: per-rule cases.
+  for (const b of judged) {
+    const path = helperConcretePath(b.path);
+    const env = envRestrictionOf(b)[0];
+    const listed = b.capabilities.filter((c) => c !== "deny" && c !== "root" && !isRetiredCapability(c));
+    const denies = b.capabilities.includes("deny");
+    if (denies) {
+      const all = new Set<string>([...listed, ...HELPER_PROBE_CAPABILITIES]);
+      for (const c of all) push(path, c, "deny", env);
+      continue;
+    }
+    for (const c of listed) push(path, c, "allow", env);
+    for (const c of HELPER_PROBE_CAPABILITIES) {
+      if (!b.capabilities.includes(c) && !b.capabilities.includes("root")) push(path, c, "deny", env);
+    }
+  }
+
+  // 3: paths no rule matches. The preview must report "no rule matched".
+  const unlisted = new Set<string>(["sys/policies/acl/__helper__", `${HELPER_UNLISTED_SEGMENT}/x`]);
+  for (const b of rules) {
+    const segs = helperConcretePath(b.path).split("/").filter(Boolean);
+    // Under the rule's parent, and beside it (under the grandparent).
+    for (const keep of [segs.length - 1, segs.length - 2]) {
+      if (keep < 0) continue;
+      const prefix = segs.slice(0, keep).join("/");
+      unlisted.add(`${prefix ? `${prefix}/` : ""}${HELPER_UNLISTED_SEGMENT}/x`);
+    }
+  }
+  for (const path of unlisted) {
+    if (previewCapability(model, path, "read").matchedPath !== null) {
+      result.skipped++;
+      continue;
+    }
+    for (const c of HELPER_UNLISTED_CAPABILITIES) push(path, c, "deny");
+  }
+
+  return result;
 }

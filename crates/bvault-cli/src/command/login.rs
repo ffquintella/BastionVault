@@ -152,6 +152,10 @@ impl CommandExecutor for Login {
         }
 
         let response_value = ret.response_data.ok_or(RvError::ErrResponseDataInvalid)?;
+        if let Some(hint) = mfa_hold_hint(&response_value) {
+            println!("{hint}");
+            std::process::exit(2);
+        }
 
         let secret: Secret = serde_json::from_value(response_value)?;
         let auth = match &secret.auth {
@@ -182,6 +186,55 @@ impl CommandExecutor for Login {
         }
 
         self.output.print_secret(&secret, None)
+    }
+}
+
+/// T590: a login held for its second factor carries no token, only
+/// `{mfa_required, mfa_token, factors, needs_enrollment}`. Explain that, and
+/// how to finish it, instead of reporting a missing-auth "bug". The
+/// `mfa_token` is not printed here: it is in the response the caller holds.
+fn mfa_hold_hint(response: &Value) -> Option<String> {
+    let data = response.get("data").filter(|d| d.is_object()).unwrap_or(response);
+    if response.get("auth").is_some_and(|a| !a.is_null()) || data.get("mfa_required") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let factors: Vec<&str> = data
+        .get("factors")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let next = if data.get("needs_enrollment") == Some(&Value::Bool(true)) {
+        "this account must first enroll a security key, which needs the GUI or a WebAuthn client \
+         (auth/<path>/v2/mfa/fido2/register/{begin,complete})"
+            .to_string()
+    } else if factors.contains(&"totp") {
+        "finish with: bvault write auth/<path>/v2/mfa/totp mfa_token=<mfa_token> code=<code>".to_string()
+    } else {
+        "finish with a security key through auth/<path>/v2/mfa/fido2/{begin,complete}".to_string()
+    };
+    Some(format!(
+        "Error authenticating: this login requires a second factor ({}) and no token was issued; {next}.",
+        if factors.is_empty() { "none enrolled".to_string() } else { factors.join(", ") }
+    ))
+}
+
+#[cfg(test)]
+mod mfa_hint_tests {
+    use serde_json::json;
+
+    use super::mfa_hold_hint;
+
+    #[test]
+    fn a_held_login_explains_the_second_factor_and_a_token_reply_does_not() {
+        let held =
+            json!({ "data": { "mfa_required": true, "mfa_token": "bvmfa_x", "factors": ["totp"] }, "auth": null });
+        let hint = mfa_hold_hint(&held).unwrap();
+        assert!(hint.contains("second factor (totp)") && hint.contains("v2/mfa/totp"), "{hint}");
+        assert!(!hint.contains("bvmfa_x"), "the mfa_token is never echoed: {hint}");
+        let enroll = json!({ "data": { "mfa_required": true, "factors": [], "needs_enrollment": true } });
+        assert!(mfa_hold_hint(&enroll).unwrap().contains("enroll a security key"));
+        assert!(mfa_hold_hint(&json!({ "auth": { "client_token": "t" }, "data": null })).is_none());
+        assert!(mfa_hold_hint(&json!({ "data": { "mfa_required": false } })).is_none());
     }
 }
 

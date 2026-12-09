@@ -18,7 +18,10 @@ use serde_json::{Map, Value};
 
 use super::Module;
 use crate::kernel_api::VaultCtx;
-use crate::modules::policy::share_authority::{check_delegated_grant, decide_share, ShareAction, ShareDecision};
+use crate::modules::policy::{
+    share_authority::{check_delegated_grant, decide_share, ShareAction, ShareAuthority, ShareDecision},
+    sharing_rules::{grantee_key, SharingVerdict},
+};
 use crate::{
     bv_error_response_status, bv_error_string,
     context::Context,
@@ -118,6 +121,9 @@ impl IdentityBackend {
         let h_share_get = self.inner.clone();
         let h_share_put = self.inner.clone();
         let h_share_delete = self.inner.clone();
+        let h_lock_read = self.inner.clone();
+        let h_lock_set = self.inner.clone();
+        let h_lock_clear = self.inner.clone();
         let h_share_for_me = self.inner.clone();
         let h_share_for_me2 = self.inner.clone();
 
@@ -360,6 +366,34 @@ impl IdentityBackend {
                         {op: Operation::Read, handler: h_owner_file.handle_file_owner_read}
                     ],
                     help: "Read the owner record for a file resource."
+                },
+                // Per-item sharing lock and sharing status (T591,
+                // features/sharing-rules.md). v2 only.
+                {
+                    pattern: r"sharing/locks/(?P<kind>[^/]+)/(?P<target>[^/]+)$",
+                    fields: {
+                        "kind": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Target kind: kv-secret, resource, file or asset-group."
+                        },
+                        "target": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "base64url of the target path, as in sharing/by-target."
+                        },
+                        "reason": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "Why sharing is locked (shown with the lock; at most 512 characters)."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Read, handler: h_lock_read.handle_share_lock_read},
+                        {op: Operation::Write, handler: h_lock_set.handle_share_lock_set},
+                        {op: Operation::Delete, handler: h_lock_clear.handle_share_lock_clear}
+                    ],
+                    help: "Read the target's sharing status, or lock / unlock sharing on it (owner or administrator)."
                 },
                 {
                     pattern: r"sharing/by-target/(?P<kind>[^/]+)/(?P<target>[^/]+)/(?P<grantee>[^/]+)$",
@@ -1033,41 +1067,56 @@ impl IdentityBackendInner {
         Ok(scoped.id)
     }
 
+    /// The policy store, or an explicit error: sharing is never authorized
+    /// without it.
+    fn share_policy_store(&self) -> Result<Arc<crate::modules::policy::PolicyStore>, RvError> {
+        self.core
+            .module_manager()
+            .get_module::<crate::modules::policy::PolicyModule>("policy")
+            .map(|m| m.policy_store.load_full())
+            .ok_or_else(|| bv_error_string!("policy module unavailable: sharing cannot be authorized"))
+    }
+
     /// Authorize the caller to `action` the shares of `(kind, target_path)`
-    /// (T588, `policy::share_authority`). Root passes; a rule carrying
-    /// `unsharable` on the target refuses every grant, the owner's and an
-    /// `admin` token's included, but never listing or revoking; the owner and
-    /// an `admin` token pass; a caller whose policy grants `share` on the
-    /// target passes, bounded to the capabilities it holds there.
+    /// (T588, T591; `policy::share_authority`). A grant is first refused by
+    /// the target's lock or a `deny` sharing rule, root, owner and `admin`
+    /// included; then root, the owner and an `admin` token pass, and a caller
+    /// whose policy grants `share` on the target passes, bounded to the
+    /// capabilities it holds there. Listing, reading and revoking are never
+    /// refused by a lock or a rule. Returns the target's sharing verdict too
+    /// (default for `Manage`), whose `restrict` ceiling the grant must meet.
     async fn require_share_admin(
         &self,
         req: &Request,
         kind: ShareTargetKind,
         target_path: &str,
         action: ShareAction,
-    ) -> Result<ShareDecision, RvError> {
+    ) -> Result<(ShareDecision, SharingVerdict), RvError> {
         let auth = req.auth.as_ref().ok_or_else(|| bv_error_response_status!(401, "no authenticated caller"))?;
+        let rules = match action {
+            ShareAction::Grant => {
+                let ns = req.namespace_path.as_deref();
+                self.share_policy_store()?.sharing_verdict(kind, target_path, ns).await?
+            }
+            ShareAction::Manage => SharingVerdict::default(),
+        };
 
-        // The root ACL carries no rule, so nothing binds it (as `deny`).
+        // The root ACL carries no rule, so no ACL rule binds it (as `deny`);
+        // the lock and the sharing rules do.
         if auth.policies.iter().any(|p| p == "root") {
-            return Ok(ShareDecision::Unrestricted);
+            let root = ShareAuthority { is_root: true, acl_path: target_path.to_string(), ..Default::default() };
+            return decide_share(action, kind, false, false, &root, &rules).map(|d| (d, rules));
         }
         let is_admin = auth.policies.iter().any(|p| p == "admin");
         let is_owner = if is_admin { false } else { self.caller_owns_share_target(req, kind, target_path).await? };
-        // Listing, reading and revoking never widen access, so `unsharable`
-        // does not stop the owner or an administrator from cleaning up.
+        // Listing, reading and revoking never widen access, so neither a lock
+        // nor a rule stops the owner or an administrator from cleaning up.
         if action == ShareAction::Manage && (is_admin || is_owner) {
-            return Ok(ShareDecision::Unrestricted);
+            return Ok((ShareDecision::Unrestricted, rules));
         }
 
-        let policy_store = self
-            .core
-            .module_manager()
-            .get_module::<crate::modules::policy::PolicyModule>("policy")
-            .map(|m| m.policy_store.load_full())
-            .ok_or_else(|| bv_error_string!("policy module unavailable: sharing cannot be authorized"))?;
-        let authority = policy_store.share_authority(req, kind, target_path).await?;
-        decide_share(action, kind, is_admin, is_owner, &authority)
+        let authority = self.share_policy_store()?.share_authority(req, kind, target_path).await?;
+        decide_share(action, kind, is_admin, is_owner, &authority, &rules).map(|d| (d, rules))
     }
 
     /// Whether the caller's entity owns `(kind, target_path)`: the owner store
@@ -1499,11 +1548,13 @@ impl IdentityBackendInner {
         let grantee_kind =
             ShareGranteeKind::parse(&grantee_kind_str).ok_or_else(|| bv_error_string!("invalid grantee_kind"))?;
 
-        // A `share` holder that does not own the target grants only what it
-        // holds there itself (T588); owners and administrators are unbounded.
-        let decision = self.require_share_admin(req, kind, &target_path, ShareAction::Grant).await?;
+        // A lock or a `deny` sharing rule refuses the grant, whoever asks
+        // (T591). A `share` holder that does not own the target grants only
+        // what it holds there itself (T588); owners and administrators are
+        // unbounded by the ACL.
+        let (decision, rules) = self.require_share_admin(req, kind, &target_path, ShareAction::Grant).await?;
+        let requested = share_store::normalize_capabilities(kind, capabilities.clone())?;
         if let ShareDecision::Delegated { held, acl_path } = &decision {
-            let requested = share_store::normalize_capabilities(kind, capabilities.clone())?;
             check_delegated_grant(&requested, held, acl_path)?;
         }
 
@@ -1520,7 +1571,25 @@ impl IdentityBackendInner {
         // lives. Grant-path only -- `handle_share_delete` deliberately uses
         // the literal id, so a share written before this landed (or by an
         // older peer) stays revocable by the id the GUI lists for it.
-        let grantee = self.scope_grantee_to_namespace(grantee, grantee_kind, req).await?;
+        //
+        // A `restrict` sharing rule's ceiling (T591) binds the grant as
+        // requested; the grantee may be named as requested or as re-pointed
+        // (the same login), so the re-pointing is tried only if needed.
+        let grantee = match &rules.ceiling {
+            None => self.scope_grantee_to_namespace(grantee, grantee_kind, req).await?,
+            Some(ceiling) => {
+                let now = chrono::Utc::now();
+                let asked = grantee_key(grantee_kind.as_str(), &grantee);
+                if ceiling.check(std::slice::from_ref(&asked), &requested, &expires_at, now).is_ok() {
+                    self.scope_grantee_to_namespace(grantee, grantee_kind, req).await?
+                } else {
+                    let scoped = self.scope_grantee_to_namespace(grantee, grantee_kind, req).await?;
+                    let both = [asked, grantee_key(grantee_kind.as_str(), &scoped)];
+                    ceiling.check(&both, &requested, &expires_at, now)?;
+                    scoped
+                }
+            }
+        };
 
         let share = SecretShare {
             target_kind: kind.as_str().to_string(),
@@ -1557,6 +1626,102 @@ impl IdentityBackendInner {
             ShareGranteeKind::parse(&grantee_kind_str).ok_or_else(|| bv_error_string!("invalid grantee_kind"))?;
         store.delete_share_with_kind_audited(kind, &target_path, grantee_kind, &grantee, &actor, "revoke").await?;
         Ok(None)
+    }
+
+    // ── Per-item sharing locks (T591) ──────────────────────────────
+
+    /// `(kind, target)` of a lock route, scoped as the share routes scope
+    /// it. Refuses `/v1`: the route is new and `v1` is frozen.
+    async fn lock_target(&self, req: &Request, write: bool) -> Result<(ShareTargetKind, String), RvError> {
+        if req.api_version < 2 {
+            return Err(bv_error_response_status!(400, "identity/sharing/locks is served under /v2 only"));
+        }
+        let kind_str = req.get_data("kind")?.as_str().unwrap_or("").to_string();
+        let target_b64 = req.get_data("target")?.as_str().unwrap_or("").to_string();
+        let kind =
+            ShareTargetKind::parse(&kind_str).ok_or_else(|| bv_error_response_status!(400, "invalid share kind"))?;
+        let target_path = decode_b64url_path(&target_b64)
+            .ok_or_else(|| bv_error_response_status!(400, "invalid target segment (expected base64url)"))?;
+        let split = self.kv_keys_split().await?;
+        if write {
+            refuse_moving_kv_share(kind, &target_path, req, split)?;
+        }
+        let scoped = scope_share_target(kind, target_path, req, split);
+        if ShareStore::canonicalize(kind, &scoped).is_none() {
+            return Err(bv_error_response_status!(400, "invalid share target_path"));
+        }
+        Ok((kind, scoped))
+    }
+
+    /// Only root, an `admin` token or the target's owner may lock or unlock
+    /// sharing on it; a `share` holder may not (it is a delegate of sharing,
+    /// not of the item).
+    async fn require_lock_admin(&self, req: &Request, kind: ShareTargetKind, target: &str) -> Result<(), RvError> {
+        let auth = req.auth.as_ref().ok_or_else(|| bv_error_response_status!(401, "no authenticated caller"))?;
+        if auth.policies.iter().any(|p| p == "root" || p == "admin") {
+            return Ok(());
+        }
+        if self.caller_owns_share_target(req, kind, target).await? {
+            return Ok(());
+        }
+        Err(bv_error_response_status!(
+            403,
+            "only the target's owner or an administrator can lock or unlock sharing on it"
+        ))
+    }
+
+    /// The sharing status of `(kind, target)` as the lock routes answer it.
+    async fn sharing_status(&self, req: &Request, kind: ShareTargetKind, target: &str) -> Result<Response, RvError> {
+        let verdict = self.share_policy_store()?.sharing_verdict(kind, target, req.namespace_path.as_deref()).await?;
+        let mut data = verdict.to_json();
+        data.insert("target_kind".into(), Value::String(kind.as_str().to_string()));
+        data.insert("target_path".into(), Value::String(display_share_target(target, req)));
+        Ok(Response::data_response(Some(data)))
+    }
+
+    /// `GET v2/identity/sharing/locks/<kind>/<target>`: the lock, the rules
+    /// that match and the verdict. Whoever may list the target's shares.
+    pub async fn handle_share_lock_read(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let (kind, target) = self.lock_target(req, false).await?;
+        self.require_share_admin(req, kind, &target, ShareAction::Manage).await?;
+        self.sharing_status(req, kind, &target).await.map(Some)
+    }
+
+    /// `PUT v2/identity/sharing/locks/<kind>/<target>`: lock sharing on the
+    /// target for everyone. Recorded in the share history as `lock`.
+    pub async fn handle_share_lock_set(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let (kind, target) = self.lock_target(req, true).await?;
+        self.require_lock_admin(req, kind, &target).await?;
+        let reason = req.get_data("reason").ok().and_then(|v| v.as_str().map(str::trim).map(String::from));
+        let reason = reason.unwrap_or_default();
+        if reason.chars().count() > 512 || reason.chars().any(char::is_control) {
+            return Err(bv_error_response_status!(400, "reason: at most 512 characters, no control characters"));
+        }
+        let actor = caller_audit_actor(req);
+        self.resolve_share_store()?.set_lock(kind, &target, &actor, &reason).await?;
+        self.sharing_status(req, kind, &target).await.map(Some)
+    }
+
+    /// `DELETE v2/identity/sharing/locks/<kind>/<target>`: unlock. Recorded
+    /// as `unlock` when it was locked.
+    pub async fn handle_share_lock_clear(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let (kind, target) = self.lock_target(req, true).await?;
+        self.require_lock_admin(req, kind, &target).await?;
+        let actor = caller_audit_actor(req);
+        self.resolve_share_store()?.clear_lock(kind, &target, &actor).await?;
+        self.sharing_status(req, kind, &target).await.map(Some)
     }
 
     // ── Entity + owner lookup ──────────────────────────────────────

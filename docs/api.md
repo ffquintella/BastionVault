@@ -625,6 +625,12 @@ Request body:
 }
 ~~~
 
+**`unsharable` is refused (T591).** A policy naming the retired `unsharable`
+capability is refused with **`400`** (`... names \`unsharable\` on <paths>: it
+is no longer a policy capability (T591) ...`); `POST /v2/sys/policies/acl/test`
+reports the same as a parse error. A stored policy that still names it loads,
+the word has no effect, and a read of it carries a warning.
+
 **A policy written in a namespace** (`X-BastionVault-Namespace: a`) may name
 only paths confined to `a`: each rule's path starts with `a/` (`a/*`,
 `a/secret/*`, `a/se*`, `a/+/x`) or is exactly `a`, plus the exact routes
@@ -835,6 +841,7 @@ POST /v2/sys/permission-report
 | `login_namespace` | no | namespace the modelled login lands in (`""` = root); omitted: the user's default (first assigned namespace, else root). One the user's namespace assignment excludes is a 400 |
 | `machine_id` | no | 64-hex FerroGate machine handle; adds the `machine` and `effective` profiles (for `approle`, `subject.machine` also reports `bound_to_role` and `environments`). Without a FerroGate mount it is a 400 (`machine_auth_available: false`) |
 | `machine_mount` | no | FerroGate mount, default `ferrogate/` |
+| `share_paths` | no | Up to 50 namespace-qualified policy paths (`secret/data/prod/db`, `resources/resources/db1`, ...) to check against sharing rules and locks (T591); answered in `share_checks` |
 
 Response (abridged):
 
@@ -877,9 +884,26 @@ Response (abridged):
   under the mount; `granted_below` summarises their ungated grants and is not a
   verdict. `conditional` marks a `groups`/`scopes` rule, which applies per
   object. `sharing` (T588) is the mount path's sharing verdict:
-  `unrestricted`, `refused` (`unsharable`), `delegated` (`share`),
-  `owner_only`, or `none` when unreachable; `unsharable_below` flags an
-  ungated `unsharable` rule under the mount.
+  `refused` when a `deny` sharing rule covers the whole mount (T591; it binds
+  root too), else `unrestricted`, `delegated` (`share`), `owner_only`, or
+  `none` when unreachable. `sharing_rules` lists the sharing rules that can
+  match an item under the mount (`name`, `namespace`, `path`, `share`).
+  `unsharable_below` is kept for compatibility and since T591 means "a `deny`
+  sharing rule reaches under the mount" (it no longer reads ACLs).
+- `share_checks` (one per `share_paths` entry): `path`, `namespace`,
+  `target_kind` / `target` (the item the path names, or null), `shareable`
+  (`yes` / `no` / `restricted`), `locked`, `locked_by`, `locked_at`,
+  `reason`, `refused_by` (`{kind: "lock"|"rule", rule, namespace, path,
+  member}` or null), `rules`, `ceiling`, and `profiles.<name>` =
+  `{may_share, via}` with `via` `root`, `admin`, `share`, `owner_only` (only
+  if the session owns the item) or `none`.
+- `share_violations`: existing, unexpired shares in the namespaces in scope
+  that a lock or rule would refuse now: `target_kind`, `target_path`,
+  `namespace`, `grantee_kind`, `grantee`, `capabilities`, `expires_at`,
+  `violation` (`locked`, `rule-deny`, `rule-restrict`), `rule`, `detail`. At
+  most 500, then `share_violations_truncated: true`. Nothing is deleted.
+- `warnings` also names every evaluated policy that still stores the retired
+  `unsharable` (T591).
 - `via` is why the session may operate in the namespace (`binding`,
   `child_visible`, `assignment`, `root_policy`) or why not (`not_operable`,
   `login_refused`). `global` mounts (`sys/`, `auth/`, `identity/`, ...) are
@@ -1162,13 +1186,100 @@ Who may call these (`by-target` routes), besides the route's own ACL check
   namespace) — list, read and revoke, and grant only capabilities it holds on
   the target itself (403 `not held on <path>: <caps>` otherwise). Never a grant
   on an `asset-group`.
-- **`unsharable`** on any of the target's policy paths refuses every grant,
-  the owner's and an administrator's included (403 `sharing is refused on this
-  target: a policy rule carrying \`unsharable\` applies to <path>`). Listing,
-  reading and revoking stay allowed, and existing shares keep working.
+- **Sharing rules and locks** (T591, below) refuse a grant first, for every
+  caller, root included: 403 `sharing is locked on <path> ...` or `sharing is
+  refused on <path> by sharing rule <name> (namespace <ns>, path <glob>) ...`.
+  A `restrict` rule's ceiling then bounds the grant: 403 `sharing rule(s)
+  <names> allow sharing this target with <grantees> only ...`, `... grant
+  <caps> only; refused: <caps>`, `... require an expiry ...` or `... cap a
+  share of this target at <ttl> ...`. Listing, reading and revoking are never
+  refused by them, and existing shares keep working. A grant on an asset
+  group meets the rules and locks of its current members (`... through its
+  member <member>`).
+- The policy capability `unsharable` (T588) is retired (T591): a stored policy
+  naming it loads and the word has no effect.
 
 Anyone else gets 403 `only the target's owner, an administrator, or a caller
 whose policy grants \`share\` on <path> can manage its shares`.
+
+#### Sharing rules (T591)
+
+`v2` only. Whether an item may be shared, by path; binds every caller, root
+included. Spec: [features/sharing-rules.md](../features/sharing-rules.md).
+Every route needs `sudo` on it (the sys backend's `root_paths`); the namespace
+header selects the namespace, as for policies.
+
+```
+LIST|GET /v2/sys/sharing-rules
+GET      /v2/sys/sharing-rules/{name}
+POST|PUT /v2/sys/sharing-rules/{name}
+DELETE   /v2/sys/sharing-rules/{name}
+```
+
+Write body: `{"rule": "<HCL or JSON>"}`, or the fields themselves:
+
+~~~json
+{ "path": "secret/data/prod/*", "share": "restrict",
+  "allowed_grantees": ["group:sre", "entity:3f1c..."], "max_capabilities": ["read", "list"],
+  "require_expiry": true, "max_ttl": "72h", "description": "prod to SRE only" }
+~~~
+
+~~~hcl
+sharing_rule "prod-restricted" {
+  match {
+    path = "secret/data/prod/*"
+  }
+  share            = "restrict"
+  allowed_grantees = ["group:sre"]
+  max_capabilities = ["read", "list"]
+  max_ttl          = "72h"
+}
+~~~
+
+- `share`: `deny` (refuse), `allow` (neutral; never overrides a `deny`) or
+  `restrict` (needs at least one of the four ceilings; they are refused on the
+  other two). `max_ttl` implies `require_expiry`. Grantees are stored as
+  `entity:<id>`, `group_user:<name>`, `group_app:<name>` (`group:` is a user
+  group). Unknown fields, and any key in `match` but `path`, are a 400.
+- `path`: a policy-style glob (trailing `*` prefix, `+` one segment), matched
+  against every policy path of the target (all kv-v2 forms of a secret,
+  `resources/resources/<n>` and `resources/secrets/<n>/`, `files/files/<id>`,
+  `resource-group/groups/<n>`). Inside namespace `a` it must start with `a/`
+  (400 otherwise). Rules of every ancestor namespace apply too.
+- A rule as read: `name`, `namespace`, `version`, `match`, `path`, `share`,
+  `allowed_grantees`, `max_capabilities`, `require_expiry`, `max_ttl`,
+  `max_ttl_seconds`, `description`, `hcl`, `updated_at`, `updated_by`. The
+  list returns `keys`, `rules` (this namespace) and `inherited` (ancestors').
+- Writes and deletes are recorded in the share history (`rule-write`,
+  `rule-delete`, target kind `sharing-rule`).
+
+#### Item locks (T591)
+
+`v2` only (`/v1/...` is a 400). `{kind}` and `{target}` as in
+`identity/sharing/by-target/...`.
+
+```
+GET          /v2/identity/sharing/locks/{kind}/{target}
+PUT|POST     /v2/identity/sharing/locks/{kind}/{target}     { "reason": "..." }
+DELETE       /v2/identity/sharing/locks/{kind}/{target}
+```
+
+`GET` is open to whoever may list the target's shares; `PUT` / `DELETE` to
+root, an `admin` token or the owner (a `share` holder gets 403). All three
+answer the target's sharing status:
+
+~~~json
+{ "target_kind": "kv-secret", "target_path": "secret/prod/db",
+  "locked": true, "locked_by": "<entity id>", "locked_at": "2026-12-09T10:00:00Z", "reason": "audit hold",
+  "shareable": "no", "refused_by": { "kind": "lock", "member": null },
+  "rules": [ { "name": "prod-restricted", "namespace": "", "path": "secret/data/prod/*", "share": "restrict" } ],
+  "ceiling": null }
+~~~
+
+Lock changes are recorded in the share history (`lock`, `unlock`). Deleting
+the item clears its lock; renaming it moves the lock; a namespace transfer
+locks the copy before carrying its shares (which are then refused there,
+warning `sharing-lock-carried`).
 
 `identity/sharing/for-me` returns the caller's direct entity shares
 plus group shares the caller is entitled to (group shares only
@@ -3947,7 +4058,7 @@ that each OIDC/SAML login adds to the role's (see **Assigned policies**).
 ~~~
 LIST|GET  /v2/sys/sso/users                    # { keys, records, total }
 GET       /v2/sys/sso/users/{mount}/{name}     # one record; 404 if none
-POST|PUT  /v2/sys/sso/users/{mount}/{name}     # { "email"?: "...", "policies"?: [...] }
+POST|PUT  /v2/sys/sso/users/{mount}/{name}     # { "email"?, "policies"?, "mfa_required"?, "totp_mount"?, "totp_key"?, "revoke_fido2"? }
 DELETE    /v2/sys/sso/users/{mount}/{name}     # remove the record; 404 if none
 ~~~
 
@@ -4006,6 +4117,47 @@ logged at `ERROR` (target `sso`, mount and error only) and an exhausted
 namespace `max_entities` quota issues the token without `entity_id`. Reading
 the assigned policies is the one directory step that can refuse a login, as
 described above.
+
+**Second factor (T590, `features/sso-mfa.md`).** The write also takes
+`mfa_required` (bool), `totp_mount` + `totp_key` (a TOTP engine mount and a
+key name in it, sent together; both `""` clear the binding; a half binding, a
+mount with `..` or empty segments, or a key outside word characters and `-`
+is a `400`) and `revoke_fido2` (credential ids, array or comma-separated; an
+id the record does not hold is a `400`). A read returns `mfa_required`,
+`totp_mount` (stored with a trailing slash), `totp_key` and
+`fido2_credentials` (`id`, `label`, `created`, `last_used` per key) — never a
+key's public key or signature counter, nor the TOTP replay digests. With
+`mfa_required`, a login gets no token from its callback; instead:
+
+~~~
+POST /v1/auth/{mount}/callback   (OIDC or SAML, unchanged request)
+→ 200 { "data": { "mfa_required": true, "mfa_token": "bvmfa_<64 hex>",
+                  "factors": ["fido2", "totp"], "needs_enrollment": false,
+                  "expires_in": 300, "username": "<principal>" } }
+~~~
+
+The login is released by one of these unauthenticated paths on the same
+mount (`/v1/` or `/v2/` prefix; the logical paths are `v2/` only):
+
+~~~
+POST auth/{mount}/v2/mfa/totp                     { "mfa_token", "code" }          → auth
+POST auth/{mount}/v2/mfa/fido2/begin              { "mfa_token" }                  → { publicKey, rp_id, rp_origin, rp_name }
+POST auth/{mount}/v2/mfa/fido2/complete           { "mfa_token", "credential" }    → auth
+POST auth/{mount}/v2/mfa/fido2/register/begin     { "mfa_token" }                  → { publicKey, rp_id, rp_origin, rp_name }
+POST auth/{mount}/v2/mfa/fido2/register/complete  { "mfa_token", "credential", "label"? } → { registered, factors: ["fido2"], needs_enrollment: false }
+GET|POST|DELETE auth/{mount}/v2/mfa/config        { "rp_id", "rp_origin", "rp_name"? }  (ACL-gated; the mount's FIDO2 relying party)
+~~~
+
+`credential` is the JSON-encoded `PublicKeyCredential` (assertion or
+attestation). `register/*` is open only while `needs_enrollment` holds (MFA
+required, no TOTP key, no security key); it issues no token, and the new key
+must then sign through `fido2/*`. The `mfa_token` is single use, expires after
+300 s and is not a vault token (it is stored only as a hash); five failed
+factors, or a security-key counter regression, delete it. A TOTP code accepted
+once is refused for 15 minutes. Errors are `400` (`403` for a closed
+enrollment); a factor that is configured but cannot be checked here (TOTP
+engine not loaded, no relying party) refuses the callback itself. The token a
+factor path issues renews through the mount like a callback's.
 
 ## MCP Endpoints
 

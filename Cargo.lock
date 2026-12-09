@@ -1613,6 +1613,7 @@ dependencies = [
  "maybe-async",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -1701,6 +1702,7 @@ version = "0.41.8"
 dependencies = [
  "async-trait",
  "bv-auth-audit",
+ "bv-auth-sso-mfa",
  "bv-context",
  "bv-errors",
  "bv-kernel-api",
@@ -1726,6 +1728,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "bv-auth-audit",
+ "bv-auth-sso-mfa",
  "bv-context",
  "bv-errors",
  "bv-kernel-api",
@@ -1743,6 +1746,30 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "x509-parser",
+]
+
+[[package]]
+name = "bv-auth-sso-mfa"
+version = "0.41.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bv-auth-audit",
+ "bv-auth-fido2",
+ "bv-context",
+ "bv-errors",
+ "bv-kernel-api",
+ "bv-logical",
+ "bv-storage",
+ "chrono",
+ "ciborium",
+ "ed25519-dalek 3.0.0",
+ "log",
+ "maybe-async",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -2308,6 +2335,7 @@ dependencies = [
  "blake3",
  "bv-audit",
  "bv-auth-audit",
+ "bv-auth-sso-mfa",
  "bv-auth-userpass",
  "bv-context",
  "bv-core",
