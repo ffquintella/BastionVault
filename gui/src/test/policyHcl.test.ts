@@ -425,6 +425,21 @@ describe("generateHelperCases", () => {
     }
   });
 
+  it("never expects deny for list where a scope/group-gated rule grants list", () => {
+    // The backend waives the gate for LIST: the gated `resources/*` rule grants
+    // list (filtered) even on a path whose exact rule withholds it.
+    const r = generateHelperCases(
+      blocks(
+        `path "r/*" {\n capabilities = ["read", "list"]\n scopes = ["shared"]\n}\n` +
+          `path "r/search" {\n capabilities = ["update"]\n}\n`,
+      ),
+    );
+    expect(find(r, "r/search", "list")).toBeUndefined();
+    // read stays deny: the gate is consulted for it and the preview is right.
+    expect(find(r, "r/search", "read")?.expect).toBe("deny");
+    expect(find(r, "r/search", "update")?.expect).toBe("allow");
+  });
+
   it("replaces trailing * and + segments with the sample segment", () => {
     expect(helperConcretePath("secret/data/*")).toBe("secret/data/helper-sample");
     expect(helperConcretePath("/rustion/+/keys")).toBe("rustion/helper-sample/keys");

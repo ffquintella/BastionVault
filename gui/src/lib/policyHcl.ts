@@ -1064,10 +1064,24 @@ export function generateHelperCases(
   const out: PolicyTestCase[] = [];
   const result: HelperCaseResult = { cases: out, allow: 0, deny: 0, duplicates: 0, skipped: 0, truncated: false };
 
+  // The backend waives the group/scope gate for LIST: a gated rule that lists
+  // `list` (or `root`) grants it on every path it covers, narrowed to the
+  // permitted entries in the response, even where a more specific ungated rule
+  // withholds it. The preview excludes gated rules, so it would call that
+  // `deny`; a `deny` expectation for list there would fail every Run.
+  const gatedListRules: ClassifiedRule[] = blocks
+    .filter((b) => (b.groups?.length || b.scopes?.length) && b.path.trim())
+    .filter((b) => b.capabilities.includes("list") || b.capabilities.includes("root"))
+    .map((b) => ({ ...classifyPath(b.path), path: b.path, capabilities: b.capabilities, policies: [] }));
+
   const push = (path: string, capability: string, expect: "allow" | "deny", env?: string) => {
     const key = caseKey(path, capability);
     if (seen.has(key)) {
       result.duplicates++;
+      return;
+    }
+    if (expect === "deny" && capability === "list" && selectWinner(gatedListRules, stripLeadingSlash(path))) {
+      result.skipped++;
       return;
     }
     if (out.length >= max) {

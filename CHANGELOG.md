@@ -575,6 +575,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### Policies: Helper no longer proposes a wrong `list` denial
+
+- **The Helper on the Validate & test tab no longer generates `list` cases expecting `deny` on a path covered by a scope- or group-gated rule that grants `list`** (T589, S44)
+  -- The server waives the gate for LIST, so such a rule grants `list` (narrowed to the permitted entries) even where a more specific rule withholds it; the client preview excludes gated rules and expected `deny`, so those cases always failed on Run. They are now skipped and counted with the other cases the preview cannot judge.
+
 #### GUI packaging: pin the Tauri npm packages to the published crate minors
 
 - **`make package` / `make gui-windows-msi` no longer abort with "Found version mismatched Tauri packages"** (T586, S30)
