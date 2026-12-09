@@ -241,7 +241,8 @@ hint when the policy meta tag is missing.
 
 Decisions:
 - A sharee cannot re-share — share creation is gated on the target's
-  owner / sudo-equivalent policies.
+  owner, an `admin` token, or a policy that grants `share` on the target's
+  path (T586, below); a share never conveys `share`.
 - `delete` propagates: `cascade_delete_target` clears every share on a
   target when the target itself is deleted, including group shares.
 - GUI flow: per-target Sharing tab on Resources / KV / Files pages,
@@ -255,6 +256,49 @@ Decisions:
   id, so it is outside the share. The Files page falls back to
   `identity/sharing/for-me` when `list_files` is denied, which is what
   makes a shared file reachable for a grantee who owns nothing.
+
+#### Delegated and refused sharing: `share` and `unsharable` (T586)
+
+Two policy capabilities decide who may create and manage shares, read off the
+caller's own ACL on the target's policy path (`<ns>/` prefixed in a namespace):
+
+| Target kind | Policy path read | Also read for `unsharable` / `deny` |
+|---|---|---|
+| `kv-secret` | `<mount>data/<name>` (kv-v2), `<mount><name>` (kv) | `<mount><name>`, `<mount>metadata/<name>` |
+| `resource` | `resources/resources/<name>` | `resources/secrets/<name>/` |
+| `file` | `files/files/<id>` | — |
+| `asset-group` | `resource-group/groups/<name>` | — |
+
+- **`share`** lets a caller that does not own the target list, read, revoke
+  and grant its shares, on the paths the rule matches only. It grants no read
+  or write. A `share` holder may grant only the capabilities it holds on the
+  target itself (`read`, `list`, `update`, `delete`, `create` on the policy
+  path; for a resource also on its credentials, `connect` on the credentials,
+  `sql_*` on `…/sql/server`); anything else is a 403 naming what is not held.
+  It never grants on an asset group (that share reaches every present and
+  future member) and never comes from a share: the probe asks the share for
+  `share`, which no share record carries.
+- **`unsharable`** refuses every new or changed share (the share API's write,
+  a namespace transfer's copy or move) from whoever holds it, the owner and an
+  `admin` token included, with a 403 naming the path. It wins over `share`
+  and over ownership. Listing, reading and revoking stay allowed to the owner
+  and administrators, and **existing shares keep working**: nothing is
+  deleted, and the grantee's access never consults the grantor's policies.
+- **Precedence.** `unsharable` is kept apart from the rules that govern a
+  path (`ACL::unsharable_rules`): it applies on every path its rule matches,
+  however specific a `share` rule is, and an `unsharable`-only rule never
+  hides a broader rule's grants. `deny` applying on any of the target's paths
+  withholds `share` too. A `groups` / `scopes` rule applies when its gate
+  passes for the target, judged as a read of it.
+- **Root** is bound by neither, as by `deny`: the root ACL carries no rule.
+  `sudo` does not lift `unsharable`.
+- **Scope.** Policies are per principal, so "nobody may share" means putting
+  the `unsharable` rule in a policy every principal carries (`default`). The
+  check runs at grant time on the target's own paths: a share on an asset
+  group is not checked against its members' paths.
+- **Upgrade.** A node older than this release refuses a whole policy naming
+  `share` or `unsharable` (unknown capability). Write such a policy only once
+  every node runs this release; unlike `sql_*`, no write gate enforces it.
 
 ### 6. Baseline seeded policies
 
@@ -345,6 +389,7 @@ owner/share stores the same way.
 | 12 | File-resource sharing GUI: Sharing tab + Share action on the Files page, `file` kind on `/sharing`, share-pointer fallback for grantees | Done |
 | 13 | One GUI sharing surface (`ObjectSharingCard`) behind all four kinds; group grantees revocable everywhere | Done |
 | 14 | GUI grant form offers identity-group grantees (user group / app group) on every kind, not only asset groups | Done |
+| 15 | `share` / `unsharable` policy capabilities: delegated and refused sharing (T586) | Done (API, policy builder, permission validator; the per-object Sharing panels still open only for owners) |
 
 Phases 1–6 deliver the two baseline roles the operator asked for
 (`standard-user-readonly` and `secret-author`).
@@ -397,6 +442,15 @@ the GUI for sharing + owner transfer are all live. The `file` target
 kind — present in the store, the evaluator and the cascade-delete path
 since the file-resource work — is now surfaced in the GUI too (Phase
 12), so all four kinds are shareable from the desktop app.
+
+Phase 15 (T586) adds the `share` and `unsharable` policy capabilities
+(§5, "Delegated and refused sharing"): `PolicyStore::share_authority` and
+`policy::share_authority::decide_share` replace the owner-only check of
+`identity/sharing/by-target/...`. Tests: `bv-policy-core` `decide` tests,
+`bv-kernel` `policy::{policy,acl,kv_target,share_authority}` and
+`permission_report` tests, and `src/engine_tests/share_capability.rs`
+end to end. The GUI's Sharing panels still open for the owner only, so a
+`share` holder grants through the API or CLI.
 
 All four GUI surfaces are one component (Phase 13,
 `gui/src/components/ObjectSharingCard.tsx`); the per-kind cards are

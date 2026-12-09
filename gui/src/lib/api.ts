@@ -544,6 +544,12 @@ export const writeSecretEnv = (
   mount?: string,
   mountType?: string,
 ) => invoke<void>("write_secret_env", { path, env, data, mount, mountType });
+/** KV v2: the tags on a secret (empty on KV v1). */
+export const readSecretTags = (path: string, mount?: string, mountType?: string) =>
+  invoke<string[]>("read_secret_tags", { path, mount, mountType });
+/** KV v2: replace a secret's tags; the server trims, lower-cases and dedupes. */
+export const writeSecretTags = (path: string, tags: string[], mount?: string, mountType?: string) =>
+  invoke<void>("write_secret_tags", { path, tags, mount, mountType });
 export const deleteSecret = (path: string, mount?: string, mountType?: string) =>
   invoke<void>("delete_secret", { path, mount, mountType });
 

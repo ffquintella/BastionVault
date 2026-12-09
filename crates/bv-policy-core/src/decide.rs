@@ -474,9 +474,10 @@ mod tests {
         assert_eq!(SQL_CAPS.iter().fold(0, |all, bit| all | bit), ALL_SQL);
         assert_eq!(ALL_SQL.count_ones(), 11);
         assert_eq!(ALL_SQL & ((CAP_CONNECT << 1) - 1), 0);
-        // The public masks T9 is stated over are exactly these bits.
+        // The public masks T9 is stated over are exactly these bits, plus the
+        // sharing pair above them (T586).
         assert_eq!(crate::CAP_SQL_ALL, ALL_SQL);
-        assert_eq!(crate::CAP_PROBE_ONLY, ALL_SQL | CAP_CONNECT);
+        assert_eq!(crate::CAP_PROBE_ONLY, ALL_SQL | CAP_CONNECT | crate::CAP_SHARE_ALL);
         for op in PLAIN_OPS {
             assert_eq!(op.required_capability().unwrap() & crate::CAP_PROBE_ONLY, 0, "{op:?}");
         }
@@ -596,6 +597,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ── Sharing capabilities (T586, features/per-user-scoping.md §5) ────
+
+    /// `share`, `unsharable` and both together.
+    const SHARE_SETS: [u32; 3] = [crate::CAP_SHARE, crate::CAP_UNSHARABLE, crate::CAP_SHARE_ALL];
+
+    #[test]
+    fn the_sharing_bits_are_the_two_above_the_sql_bits() {
+        assert_eq!(crate::CAP_SHARE, 1 << 21);
+        assert_eq!(crate::CAP_UNSHARABLE, 1 << 22);
+        assert_eq!(crate::CAP_SHARE_ALL & (ALL_SQL | CAP_CONNECT | ((CAP_CONNECT << 1) - 1)), 0);
+        for op in PLAIN_OPS {
+            assert_eq!(op.required_capability().unwrap() & crate::CAP_SHARE_ALL, 0, "{op:?}");
+        }
+    }
+
+    /// `share` alone grants no operation, wherever the rule sits; a probe
+    /// reports the bit and nothing else.
+    #[test]
+    fn no_sharing_capability_grants_a_plain_operation() {
+        let none = Rules::default();
+        for bits in SHARE_SETS {
+            let rule = rule_caps(bits);
+            let layered = Rules::of(&[Rule { matches: true, gate: true, has_filter: true, cand: rule }]);
+            let placements = [
+                (Index { exact: Some(rule), ..Index::default() }, none, none),
+                (Index { non_exact: Some(rule), ..Index::default() }, none, none),
+                (Index::default(), layered, none),
+                (Index::default(), none, layered),
+            ];
+            for op in PLAIN_OPS {
+                for (placement, (idx, gated, scoped)) in placements.iter().enumerate() {
+                    let at = alloc::format!("caps = {bits:#x}, {op:?}, placement {placement}");
+                    let mut fx = Trace::default();
+                    assert_eq!(decide(&q(op, false), idx, gated, scoped, &mut fx), REFUSED, "{at}");
+                    assert!(!fx.grants_live && !fx.filters_live, "{at}");
+                    let d = decide(&q(op, true), idx, gated, scoped, &mut Trace::default());
+                    assert_eq!(d, Decision { caps: bits, ..REFUSED }, "probe, {at}");
+                }
+            }
+        }
+    }
+
+    /// Adding the sharing bits to any plain grant never changes a verdict.
+    #[test]
+    fn sharing_bits_never_change_a_plain_verdict() {
+        for plain in 0..(1u32 << 9) {
+            let plain = plain << 1;
+            for op in PLAIN_OPS {
+                let without = decide_for(rule_caps(plain), op);
+                for bits in SHARE_SETS {
+                    let with = decide_for(rule_caps(plain | bits), op);
+                    assert_eq!(
+                        (with.allowed, with.root_privs, with.filtered),
+                        (without.allowed, without.root_privs, without.filtered),
+                        "plain = {plain:#x}, sharing = {bits:#x}, {op:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `unsharable` wins over `share` in one bitmap; an applying deny leaves
+    /// neither; `share` alone grants it.
+    #[test]
+    fn unsharable_and_deny_win_over_share() {
+        assert!(crate::share_granted(crate::CAP_SHARE));
+        assert!(crate::share_granted(crate::CAP_SHARE | CAP_READ | CAP_SUDO));
+        assert!(!crate::share_granted(crate::CAP_SHARE_ALL));
+        assert!(!crate::share_granted(crate::CAP_UNSHARABLE));
+        assert!(!crate::share_granted(crate::CAP_SHARE | CAP_DENY));
+        assert!(!crate::share_granted(CAP_READ | crate::CAP_UPDATE | CAP_SUDO));
+        // A layered deny wipes a governing `share` in a probe.
+        let rules = [(SQL_ROOT, crate::CAP_SHARE, Via::Ungated), (SQL_OBJECT, CAP_DENY, Via::Scoped)];
+        let (d, _) = decide_sql(&rules, SQL_OBJECT, true);
+        assert_eq!(d, DENIED);
+        assert!(!crate::share_granted(d.caps));
+        // A layered `unsharable` is OR'd in beside a governing `share`.
+        let rules = [(SQL_ROOT, crate::CAP_SHARE, Via::Ungated), (SQL_OBJECT, crate::CAP_UNSHARABLE, Via::Gated)];
+        let (d, _) = decide_sql(&rules, SQL_OBJECT, true);
+        assert_eq!(d.caps, crate::CAP_SHARE_ALL);
+        assert!(!crate::share_granted(d.caps));
     }
 
     /// `decide` has no notion of an SQL path: among ungated rules the most

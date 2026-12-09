@@ -71,7 +71,7 @@ function renderPage() {
 
 /** Click through `folders` (as listed) and select the leaf `key`. */
 async function select(folders: string[], key: string) {
-  for (const f of folders) await userEvent.click(await screen.findByText(f));
+  for (const f of folders) await userEvent.click(await screen.findByText(f.replace(/\/$/, "")));
   await userEvent.click(await screen.findByText(key));
   return screen.findByRole("button", { name: BUTTON });
 }

@@ -66,11 +66,29 @@ function capVariant(cap: string): "success" | "warning" | "error" | "info" | "ne
     case "root":
       return "error";
     case "deny":
+    case "unsharable":
       return "neutral";
+    case "share":
+      return "warning";
     default:
       return "success";
   }
 }
+
+/** The `sharing` verdict (T586), as a badge; nothing for the plain owner-only case. */
+const SHARING_BADGES: Record<string, { variant: "success" | "warning" | "error" | "info" | "neutral"; label: string; title: string }> = {
+  unrestricted: { variant: "info", label: "shares any object", title: "Root, or an administrator: may share any object here" },
+  delegated: {
+    variant: "warning",
+    label: "may share others' objects",
+    title: "`share` holds here: may share objects it does not own, limited to what it holds",
+  },
+  refused: {
+    variant: "neutral",
+    label: "sharing refused",
+    title: "`unsharable` applies here: no new or changed share, owners included",
+  },
+};
 
 function CapBadges({ caps }: { caps: string[] }) {
   if (caps.length === 0) return <span className="text-xs text-[var(--color-text-muted)]">none</span>;
@@ -86,7 +104,8 @@ function CapBadges({ caps }: { caps: string[] }) {
 /** Does this mount grant the profile anything at all? */
 function hasAccess(r: PermissionMountResult | undefined): boolean {
   if (!r || !r.reachable) return false;
-  return r.visible || r.granted_below.length > 0 || !r.capabilities.every((c) => c === "deny");
+  // `unsharable` restricts sharing and grants nothing, like `deny`.
+  return r.visible || r.granted_below.length > 0 || !r.capabilities.every((c) => c === "deny" || c === "unsharable");
 }
 
 function ResultCell({ result }: { result: PermissionMountResult | undefined }) {
@@ -111,6 +130,16 @@ function ResultCell({ result }: { result: PermissionMountResult | undefined }) {
         </div>
       )}
       {result.conditional && <Badge variant="warning" label="conditional" />}
+      {result.sharing && SHARING_BADGES[result.sharing] && (
+        <span title={SHARING_BADGES[result.sharing].title}>
+          <Badge variant={SHARING_BADGES[result.sharing].variant} label={SHARING_BADGES[result.sharing].label} />
+        </span>
+      )}
+      {result.unsharable_below && result.sharing !== "refused" && (
+        <div className="text-xs text-[var(--color-text-muted)] truncate" title="Some rule under this mount carries `unsharable`">
+          sharing refused below
+        </div>
+      )}
     </div>
   );
 }

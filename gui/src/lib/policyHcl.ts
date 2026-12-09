@@ -41,11 +41,19 @@ export const CAPABILITIES = [
 export type Capability = (typeof CAPABILITIES)[number];
 
 /**
- * Every capability the server parses: the ten above plus the eleven `sql_*`
- * ones (features/sql-browser.md §3.1). `CAPABILITIES` stays the ten, which
- * are the generic chips; the SQL ones are offered only on resource paths.
+ * The sharing capabilities (T586, features/per-user-scoping.md §5): `share`
+ * lets a caller manage the shares of objects it does not own under the rule's
+ * path; `unsharable` refuses every new or changed share there, the owner's
+ * included, and wins over `share`. Neither grants a read or a write.
  */
-export const ALL_CAPABILITIES: readonly string[] = [...CAPABILITIES, ...SQL_CAPABILITIES];
+export const SHARE_CAPABILITIES = ["share", "unsharable"] as const;
+
+/**
+ * Every capability the server parses, in its canonical order: the ten above,
+ * the eleven `sql_*` ones (features/sql-browser.md §3.1) and the sharing pair.
+ * `CAPABILITIES` stays the ten generic chips; the others have their own groups.
+ */
+export const ALL_CAPABILITIES: readonly string[] = [...CAPABILITIES, ...SQL_CAPABILITIES, ...SHARE_CAPABILITIES];
 
 const CAPABILITY_SET = new Set<string>(ALL_CAPABILITIES);
 
@@ -625,7 +633,16 @@ export function lintPolicyModel(model: PolicyModel, activeNamespace = ""): LintF
       });
     }
 
-    if (!hasDeny && (b.path === "*" || b.path === "") && caps.length > 0) {
+    if (!hasDeny && caps.includes("share") && caps.includes("unsharable")) {
+      findings.push({
+        severity: "warning",
+        message: "unsharable overrides share on this rule: nobody holding it may create a share here",
+        path: b.path,
+      });
+    }
+
+    // `unsharable` restricts sharing and grants nothing, so it does not count.
+    if (!hasDeny && (b.path === "*" || b.path === "") && caps.some((c) => c !== "unsharable")) {
       findings.push({
         severity: "warning",
         message: "this rule grants access to every path — review carefully",
@@ -878,9 +895,31 @@ function selectWinner(rules: ClassifiedRule[], target: string): ClassifiedRule |
   return best;
 }
 
+/**
+ * Mirrors `ACL::new` (T586): `unsharable` is kept apart from the rules that
+ * govern a path, so a rule carrying only `unsharable` never wins precedence
+ * (it would hide a broader rule's grants), and it applies on every path it
+ * matches, however specific the winning rule is.
+ */
+function governs(r: ClassifiedRule): boolean {
+  return !(r.capabilities.includes("unsharable") && r.capabilities.every((c) => c === "unsharable"));
+}
+
 function verdictFor(rules: ClassifiedRule[], target: string, capability: string): PreviewVerdict {
-  const best = selectWinner(rules, target);
+  const locked = rules.some((r) => r.capabilities.includes("unsharable") && ruleMatchesPath(r.path, target));
+  const best = selectWinner(rules.filter(governs), target);
   if (!best) {
+    if (capability === "unsharable" && locked) {
+      return {
+        allowed: true,
+        matchedPath: null,
+        matchKind: "none",
+        deniedByDeny: false,
+        grantingPolicies: [],
+        draftOnlyAllowed: false,
+        preview: true,
+      };
+    }
     return {
       allowed: false,
       matchedPath: null,
@@ -893,8 +932,12 @@ function verdictFor(rules: ClassifiedRule[], target: string, capability: string)
   }
   const deniedByDeny = best.capabilities.includes("deny");
   const isRoot = best.capabilities.includes("root");
+  let granted = isRoot || best.capabilities.includes(capability);
+  if (capability === "unsharable") granted = locked;
+  // `unsharable` wins over `share` wherever it applies.
+  if (capability === "share" && locked) granted = false;
   return {
-    allowed: !deniedByDeny && (isRoot || best.capabilities.includes(capability)),
+    allowed: !deniedByDeny && granted,
     matchedPath: best.path,
     matchKind: best.kind,
     deniedByDeny,

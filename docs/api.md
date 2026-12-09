@@ -876,7 +876,10 @@ Response (abridged):
   listed for the session. `rules` are the ACL's rules that can govern a path
   under the mount; `granted_below` summarises their ungated grants and is not a
   verdict. `conditional` marks a `groups`/`scopes` rule, which applies per
-  object.
+  object. `sharing` (T586) is the mount path's sharing verdict:
+  `unrestricted`, `refused` (`unsharable`), `delegated` (`share`),
+  `owner_only`, or `none` when unreachable; `unsharable_below` flags an
+  ungated `unsharable` rule under the mount.
 - `via` is why the session may operate in the namespace (`binding`,
   `child_visible`, `assignment`, `root_policy`) or why not (`not_operable`,
   `login_refused`). `global` mounts (`sys/`, `auth/`, `identity/`, ...) are
@@ -1146,6 +1149,26 @@ Put body:
 
 - `grantee_kind`: `entity` (default) | `group_user` | `group_app`.
 - `target_kind`: `kv-secret` | `resource` | `asset-group` | `file`.
+
+Who may call these (`by-target` routes), besides the route's own ACL check
+(T586, `features/per-user-scoping.md` §5):
+
+- **Root** — always.
+- **The target's owner, or a token carrying the `admin` policy** — list, read,
+  revoke and grant any capability.
+- **A caller whose policy grants `share` on the target's policy path**
+  (`<mount>data/<name>` for a kv-v2 secret, `resources/resources/<name>`,
+  `files/files/<id>`, `resource-group/groups/<name>`, `<ns>/`-prefixed in a
+  namespace) — list, read and revoke, and grant only capabilities it holds on
+  the target itself (403 `not held on <path>: <caps>` otherwise). Never a grant
+  on an `asset-group`.
+- **`unsharable`** on any of the target's policy paths refuses every grant,
+  the owner's and an administrator's included (403 `sharing is refused on this
+  target: a policy rule carrying \`unsharable\` applies to <path>`). Listing,
+  reading and revoking stay allowed, and existing shares keep working.
+
+Anyone else gets 403 `only the target's owner, an administrator, or a caller
+whose policy grants \`share\` on <path> can manage its shares`.
 
 `identity/sharing/for-me` returns the caller's direct entity shares
 plus group shares the caller is entitled to (group shares only

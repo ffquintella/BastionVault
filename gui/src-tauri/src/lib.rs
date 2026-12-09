@@ -401,6 +401,8 @@ pub fn run() {
             commands::secrets::write_secret_env,
             commands::secrets::delete_secret,
             commands::secrets::list_secret_versions,
+            commands::secrets::read_secret_tags,
+            commands::secrets::write_secret_tags,
             commands::secrets::read_secret_version,
             commands::secrets::soft_delete_secret_versions,
             commands::secrets::undelete_secret_versions,

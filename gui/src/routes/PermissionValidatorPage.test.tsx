@@ -304,6 +304,53 @@ describe("PermissionValidatorPage", () => {
     expect(screen.getByText("From identity groups: p-group")).toBeInTheDocument();
   });
 
+  it("shows the sharing verdict: delegated, refused and refused below (T586)", async () => {
+    const profiles = { user: { operable: true, via: "binding", evaluated_policies: ["p-user"], missing_policies: [] } };
+    const mount = (path: string, user: unknown) => ({
+      path,
+      qualified_path: path,
+      kind: "secret",
+      type: "kv-v2",
+      global: false,
+      results: { user },
+    });
+    serve({
+      machineAuth: false,
+      report: {
+        ...REPORT,
+        subject: { user: REPORT.subject.user },
+        profiles: [REPORT.profiles[0]],
+        warnings: [],
+        namespaces: [
+          {
+            path: "",
+            profiles,
+            mounts: [
+              mount("secret/", result(["read", "share"], { sharing: "delegated" })),
+              mount("mkv/", result(["unsharable"], { sharing: "refused", granted_below: [] })),
+              mount("grp/", result(["read"], { sharing: "owner_only", unsharable_below: true })),
+            ],
+          },
+        ],
+      },
+    });
+    renderPage();
+    await waitFor(() => expect(screen.getByLabelText("User")).toHaveValue("alice"));
+    fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+    await screen.findByText("Namespace (root)");
+
+    const secret = within(screen.getByTestId("mount--secret/"));
+    expect(secret.getByText("share")).toBeInTheDocument();
+    expect(secret.getByText("may share others' objects")).toBeInTheDocument();
+    const mkv = within(screen.getByTestId("mount--mkv/"));
+    expect(mkv.getByText("unsharable")).toBeInTheDocument();
+    expect(mkv.getByText("sharing refused")).toBeInTheDocument();
+    expect(mkv.queryByText("sharing refused below")).not.toBeInTheDocument();
+    const grp = within(screen.getByTestId("mount--grp/"));
+    expect(grp.getByText("sharing refused below")).toBeInTheDocument();
+    expect(grp.queryByText("may share others' objects")).not.toBeInTheDocument();
+  });
+
   it("offers the AppRole subject only when an approle mount exists", async () => {
     serve({ machineAuth: false });
     renderPage();

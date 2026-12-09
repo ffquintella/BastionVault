@@ -7,6 +7,8 @@ import {
   envRestrictionOf,
   withEnvRestriction,
   CAPABILITIES,
+  ALL_CAPABILITIES,
+  SHARE_CAPABILITIES,
   type PolicyBlock,
   type PolicyModel,
 } from "../lib/policyHcl";
@@ -274,6 +276,54 @@ describe("policyHcl — capability set", () => {
     expect([...CAPABILITIES].sort()).toEqual(
       ["connect", "create", "delete", "deny", "list", "patch", "read", "root", "sudo", "update"].sort(),
     );
+  });
+});
+
+describe("policyHcl — sharing capabilities (T586)", () => {
+  const lint = (hcl: string) => lintPolicyModel(parsePolicyHcl(hcl).model);
+
+  it("accepts share and unsharable, last in the server's canonical order", () => {
+    expect([...SHARE_CAPABILITIES]).toEqual(["share", "unsharable"]);
+    expect(ALL_CAPABILITIES.slice(-2)).toEqual(["share", "unsharable"]);
+    const findings = lint(`path "secret/data/team/*" { capabilities = ["read", "share"] }`);
+    expect(findings.some((f) => /unknown capability/.test(f.message))).toBe(false);
+    expect(lint(`path "x" { capabilities = ["shared"] }`).some((f) => /unknown capability "shared"/.test(f.message))).toBe(
+      true,
+    );
+  });
+
+  it("round-trips through HCL", () => {
+    const hcl = `path "secret/data/hr/*" {\n  capabilities = ["read", "unsharable"]\n}\n`;
+    const { model } = parsePolicyHcl(hcl);
+    expect(model.blocks[0].capabilities).toEqual(["read", "unsharable"]);
+    expect(parsePolicyHcl(serializePolicyModel(model)).model).toEqual(model);
+  });
+
+  it("warns that unsharable overrides share on one rule, and an unsharable-only `*` grants nothing", () => {
+    expect(lint(`path "a/*" { capabilities = ["share", "unsharable"] }`).some((f) => /unsharable overrides share/.test(f.message))).toBe(true);
+    expect(lint(`path "a/*" { capabilities = ["share"] }`).some((f) => /unsharable overrides/.test(f.message))).toBe(false);
+    expect(lint(`path "*" { capabilities = ["unsharable"] }`).some((f) => /every path/.test(f.message))).toBe(false);
+  });
+
+  it("previews unsharable winning over share wherever it matches, without hiding a broader grant", () => {
+    const { model } = parsePolicyHcl(`
+      path "secret/*" { capabilities = ["read", "share"] }
+      path "secret/data/hr/*" { capabilities = ["unsharable"] }
+    `);
+    expect(previewCapability(model, "secret/data/team/x", "share").allowed).toBe(true);
+    expect(previewCapability(model, "secret/data/hr/x", "share").allowed).toBe(false);
+    expect(previewCapability(model, "secret/data/hr/x", "unsharable").allowed).toBe(true);
+    expect(previewCapability(model, "secret/data/team/x", "unsharable").allowed).toBe(false);
+    // The lock is not the winning rule: `read` still holds under it.
+    const read = previewCapability(model, "secret/data/hr/x", "read");
+    expect(read.allowed).toBe(true);
+    expect(read.matchedPath).toBe("secret/*");
+  });
+
+  it("previews share alone as no read", () => {
+    const { model } = parsePolicyHcl(`path "secret/data/team/*" { capabilities = ["share"] }`);
+    expect(previewCapability(model, "secret/data/team/x", "share").allowed).toBe(true);
+    expect(previewCapability(model, "secret/data/team/x", "read").allowed).toBe(false);
   });
 });
 

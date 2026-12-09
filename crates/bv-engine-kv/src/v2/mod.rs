@@ -27,7 +27,7 @@ use crate::{
 };
 use bv_kernel_api::{Module, VaultCtx};
 
-use self::metadata::{EngineConfig, SecretMetadata, VersionMetadata};
+use self::metadata::{normalize_tags, EngineConfig, SecretMetadata, VersionMetadata};
 use self::version::{merge_env, KvVersionBundle, VersionData};
 
 static KV_V2_BACKEND_HELP: &str = r#"
@@ -68,6 +68,7 @@ impl KvV2Backend {
         let h_metadata_list_prefix = self.inner.clone();
         let h_metadata_list_subprefix = self.inner.clone();
         let h_metadata_read = self.inner.clone();
+        let h_metadata_write = self.inner.clone();
         let h_metadata_delete = self.inner.clone();
         let h_destroy = self.inner.clone();
         let h_undelete = self.inner.clone();
@@ -166,9 +167,10 @@ impl KvV2Backend {
                     },
                     operations: [
                         {op: Operation::Read, handler: h_metadata_read.handle_metadata_read},
+                        {op: Operation::Write, handler: h_metadata_write.handle_metadata_write},
                         {op: Operation::Delete, handler: h_metadata_delete.handle_metadata_delete}
                     ],
-                    help: "Read or delete secret metadata."
+                    help: "Read, update the tags of, or delete secret metadata."
                 },
                 {
                     pattern: "destroy/(?P<name>.+)",
@@ -611,6 +613,7 @@ async fn apply_kv_import(view: &dyn Storage, plan: KvImportPlan) -> Result<KvImp
         created_time: given_or(settings.created_time, oldest_created),
         updated_time: given_or(settings.updated_time, now_rfc3339()),
         versions: index,
+        tags: Vec::new(),
     };
     view.put(&StorageEntry { key: format!("metadata/{path}"), value: serde_json::to_vec(&meta)? }).await?;
     Ok(KvImportSummary { path, versions: count })
@@ -884,6 +887,7 @@ impl KvV2BackendInner {
                 created_time: now.clone(),
                 updated_time: now,
                 versions: std::collections::HashMap::new(),
+                tags: Vec::new(),
             }
         });
 
@@ -1043,6 +1047,39 @@ impl KvV2BackendInner {
 
         let data = serde_json::to_value(&meta)?.as_object().cloned();
         Ok(Some(Response::data_response(data)))
+    }
+
+    /// Replace the secret's tags. Metadata only: no version is created, and
+    /// the secret must already exist. A token scoped to environments is
+    /// refused, as for any base write.
+    pub async fn handle_metadata_write(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let name = get_name_from_request(req)?;
+        enforce_env_scope(req, None)?;
+
+        let raw: Vec<String> = match req.body.as_ref().and_then(|b| b.get("tags")) {
+            Some(Value::Array(a)) => {
+                let mut v = Vec::with_capacity(a.len());
+                for item in a {
+                    v.push(item.as_str().ok_or(RvError::ErrRequestFieldInvalid)?.to_string());
+                }
+                v
+            }
+            Some(_) => return Err(RvError::ErrRequestFieldInvalid),
+            None => return Err(RvError::ErrRequestFieldNotFound),
+        };
+        let tags = normalize_tags(&raw).map_err(|_| RvError::ErrRequestFieldInvalid)?;
+
+        let mut meta = match self.read_metadata(req, &name).await? {
+            Some(m) => m,
+            None => return Ok(None),
+        };
+        meta.tags = tags;
+        self.write_metadata(req, &name, &meta).await?;
+        Ok(None)
     }
 
     pub async fn handle_metadata_delete(

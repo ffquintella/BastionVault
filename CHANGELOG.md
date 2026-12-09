@@ -63,6 +63,16 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### Secrets page
+
+- **Browse KV secrets as a collapsible folder tree, see at a glance who owns each secret and whether it is shared, tag secrets and search them by name or tag** (T585, S23)
+  -- Folders open and close in place and load on first open; each secret shows an owner icon (you / someone else / unowned) and a shared-or-private icon. Tags are added in the secret's detail panel (or when creating it) and stored on the KV v2 secret's metadata through `write` on `metadata/<name>` with a `tags` list — trimmed, lower-cased, deduplicated, at most 32 tags of 48 characters; they never create a version. The search box matches the secret's path (folder names included) and its tags, and opens the folders that lead to a match; clicking a tag in the tree searches for it. KV v1 mounts have no metadata record, so tags are offered on KV v2 only.
+
+#### Sharing: `share` and `unsharable` policy capabilities
+
+- **Grant `share` on a path to let a principal share the KV secrets, resources and files under it that it does not own, and `unsharable` to refuse every new share there, the owner's included** (T586, S33, S44, S124)
+  -- A `share` holder may list, read, revoke and grant shares on targets under the rule's path only, and grant only the capabilities it holds on the target itself (`read`, `list`, `update`, `delete`, `create`, `connect`, `sql_*`); `share` grants no read or write of its own, is never conveyed by a share (no re-sharing) and does not delegate asset-group shares. `unsharable` makes `identity/sharing/by-target/...` refuse a new or changed share with a 403 naming the policy path, for the owner, an `admin` token and a `share` holder alike, and wins over `share` and ownership wherever its rule matches; an `unsharable`-only rule hides no broader grant. Existing shares are kept and keep working, and owners and administrators can still list and revoke them; root is bound by neither, as by `deny`. The policy builder offers both as a "Sharing" chip group, and the Permission Validator reports a per-mount `sharing` verdict (`unrestricted`, `refused`, `delegated`, `owner_only`) and `unsharable_below`. Upgrade note: a node older than this release refuses a whole policy naming either capability, so write one only once every node is upgraded; no write gate enforces this. The desktop app's Sharing panels still open for owners only, so a `share` holder grants through the API or CLI.
+
 #### Hiqlite cluster TLS: post-quantum-only key exchange
 
 - **Set `tls_kx_policy = "pq_only"` in a hiqlite storage block to refuse classical key exchange on the Raft and API channels, and read in the startup log which groups each channel offers** (T576, S16)

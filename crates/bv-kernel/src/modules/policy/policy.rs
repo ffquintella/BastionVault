@@ -237,6 +237,14 @@ pub enum Capability {
     #[strum(to_string = "sql_script")]
     #[serde(rename = "sql_script")]
     SqlScript = 1 << 20,
+    // Sharing capabilities (T586, features/per-user-scoping.md §5). Probe-only
+    // like `connect`: no request operation requires one, no old-style
+    // `policy = ...` expands to one, and neither implies a read or a write.
+    // `unsharable` wins over `share` (`bv_policy_core::share_granted`).
+    #[strum(to_string = "share")]
+    Share = 1 << 21,
+    #[strum(to_string = "unsharable")]
+    Unsharable = 1 << 22,
 }
 
 impl Capability {
@@ -732,7 +740,13 @@ pub fn to_granting_capabilities(value: u32) -> Vec<String> {
         return ret;
     }
 
+    // `unsharable` wins over `share` (T586), so a bitmap carrying both lists
+    // only `unsharable`: the list never names a grant that does not hold.
+    let unsharable = value & Capability::Unsharable.to_bits() != 0;
     for cap in Capability::iter() {
+        if cap == Capability::Share && unsharable {
+            continue;
+        }
         if cap.to_bits() & value != 0 {
             ret.push(cap.to_string());
         }
@@ -990,6 +1004,91 @@ mod mod_policy_tests {
         }
         assert_eq!(Capability::iter().filter(Capability::is_sql).count(), SqlCapability::ALL.len());
         assert!(!Capability::Connect.is_sql() && !Capability::Read.is_sql() && !Capability::Sudo.is_sql());
+    }
+
+    // ── Sharing capabilities (T586) ─────────────────────────────────────
+
+    #[test]
+    fn sharing_capabilities_have_their_names_and_the_next_free_bits() {
+        assert_eq!(Capability::from_str("share").unwrap(), Capability::Share);
+        assert_eq!(Capability::from_str("unsharable").unwrap(), Capability::Unsharable);
+        assert_eq!(Capability::Share.to_string(), "share");
+        assert_eq!(Capability::Unsharable.to_string(), "unsharable");
+        assert_eq!(Capability::Share.to_bits(), bv_policy_core::CAP_SHARE);
+        assert_eq!(Capability::Unsharable.to_bits(), bv_policy_core::CAP_UNSHARABLE);
+        assert!(!Capability::Share.is_sql() && !Capability::Unsharable.is_sql());
+        // Every earlier capability keeps its bit (stored bitmaps are not
+        // persisted, but granting-policy maps and the core key on them).
+        let earlier = Capability::iter().filter(|c| !matches!(c, Capability::Share | Capability::Unsharable));
+        assert!(earlier.map(|c| c.to_bits()).all(|b| b < Capability::Share.to_bits()));
+        // The last two in canonical (declaration) order.
+        let names: Vec<String> = Capability::iter().map(|c| c.to_string()).collect();
+        assert_eq!(&names[names.len() - 2..], ["share", "unsharable"]);
+    }
+
+    #[test]
+    fn sharing_capabilities_parse_from_hcl_and_grant_nothing_else() {
+        let hcl = r#"path "secret/data/team/*" { capabilities = ["share"] }
+                 path "secret/data/hr/*" { capabilities = ["read", "unsharable"] }"#;
+        let policy = Policy::from_str(hcl).unwrap();
+        let team = policy.paths.iter().find(|p| p.path == "secret/data/team/").unwrap();
+        assert_eq!(team.permissions.capabilities_bitmap, Capability::Share.to_bits());
+        assert_eq!(team.capabilities, vec![Capability::Share]);
+        let hr = policy.paths.iter().find(|p| p.path == "secret/data/hr/").unwrap();
+        assert_eq!(hr.permissions.capabilities_bitmap, Capability::Read.to_bits() | Capability::Unsharable.to_bits());
+        // `share` alone carries no read, list, update, create, delete or sudo bit.
+        let plain = bv_policy_core::CAP_PROBE_ONLY | Capability::Deny.to_bits();
+        assert_eq!(team.permissions.capabilities_bitmap & !plain, 0);
+    }
+
+    /// Stored policies written before T586 keep parsing to the same bitmap,
+    /// and an old-style `policy = "..."` never expands to a sharing capability.
+    #[test]
+    fn existing_policies_parse_unchanged_and_old_style_implies_no_sharing() {
+        let legacy = r#"path "secret/*" { capabilities = ["create", "read", "update", "delete", "list", "sudo"] }
+                    path "resources/secrets/db/*" { capabilities = ["connect"] }
+                    path "old/*" { policy = "sudo" }
+                    path "gone/*" { policy = "deny" }"#;
+        let policy = Policy::from_str(legacy).unwrap();
+        for rule in &policy.paths {
+            assert_eq!(rule.permissions.capabilities_bitmap & bv_policy_core::CAP_SHARE_ALL, 0, "{}", rule.path);
+        }
+        let old = policy.paths.iter().find(|p| p.path == "old/").unwrap();
+        let sudo_expansion = [
+            Capability::Read,
+            Capability::List,
+            Capability::Create,
+            Capability::Update,
+            Capability::Delete,
+            Capability::Sudo,
+        ];
+        assert_eq!(old.permissions.capabilities_bitmap, sudo_expansion.iter().fold(0, |acc, c| acc | c.to_bits()));
+    }
+
+    /// `deny` beside a sharing capability leaves exactly `deny`, as beside any
+    /// other; `share` and `unsharable` on one rule keep both bits and list
+    /// only `unsharable`.
+    #[test]
+    fn deny_and_unsharable_win_in_the_bitmap_and_the_listing() {
+        let denied = Policy::from_str(r#"path "a/*" { capabilities = ["share", "unsharable", "deny"] }"#).unwrap();
+        assert_eq!(denied.paths[0].permissions.capabilities_bitmap, Capability::Deny.to_bits());
+        let both = Policy::from_str(r#"path "a/*" { capabilities = ["read", "share", "unsharable"] }"#).unwrap();
+        let bits = both.paths[0].permissions.capabilities_bitmap;
+        assert_eq!(bits & bv_policy_core::CAP_SHARE_ALL, bv_policy_core::CAP_SHARE_ALL);
+        assert_eq!(to_granting_capabilities(bits), vec!["read", "unsharable"]);
+        assert_eq!(to_granting_capabilities(Capability::Share.to_bits()), vec!["share"]);
+        assert_eq!(to_granting_capabilities(Capability::Unsharable.to_bits()), vec!["unsharable"]);
+        assert!(!bv_policy_core::share_granted(bits));
+    }
+
+    /// A misspelling refuses the whole policy and names itself, as for SQL.
+    #[test]
+    fn a_misspelled_sharing_capability_refuses_the_policy() {
+        for typo in ["shared", "unshareable", "Share", "un_sharable"] {
+            let hcl = format!(r#"path "secret/*" {{ capabilities = ["read", "{typo}"] }}"#);
+            let err = Policy::from_str(&hcl).expect_err(typo).to_string();
+            assert!(err.contains(typo), "{typo}: {err}");
+        }
     }
 
     /// Probes never read request parameters, so a constraint beside a SQL

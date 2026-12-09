@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 use super::Module;
 use crate::kernel_api::VaultCtx;
+use crate::modules::policy::share_authority::{check_delegated_grant, decide_share, ShareAction, ShareDecision};
 use crate::{
     bv_error_response_status, bv_error_string,
     context::Context,
@@ -1032,29 +1033,53 @@ impl IdentityBackendInner {
         Ok(scoped.id)
     }
 
-    /// Authorize the caller to manage shares on `(kind, target_path)`.
-    ///
-    /// A token is allowed when either:
-    ///   1. it carries the root or `admin` policy, or
-    ///   2. its resolved entity_id matches the owner_store record for
-    ///      the target (for `AssetGroup`, the `ResourceGroupStore`'s
-    ///      `owner_entity_id`).
-    ///
-    /// All other tokens are rejected with HTTP 403 -- including those
-    /// whose ACL granted them write access to the underlying resource
-    /// but who do not actually own it. Sharing is an authority transfer
-    /// and must originate from the data owner.
+    /// Authorize the caller to `action` the shares of `(kind, target_path)`
+    /// (T586, `policy::share_authority`). Root passes; a rule carrying
+    /// `unsharable` on the target refuses every grant, the owner's and an
+    /// `admin` token's included, but never listing or revoking; the owner and
+    /// an `admin` token pass; a caller whose policy grants `share` on the
+    /// target passes, bounded to the capabilities it holds there.
     async fn require_share_admin(
         &self,
         req: &Request,
         kind: ShareTargetKind,
         target_path: &str,
-    ) -> Result<(), RvError> {
+        action: ShareAction,
+    ) -> Result<ShareDecision, RvError> {
         let auth = req.auth.as_ref().ok_or_else(|| bv_error_response_status!(401, "no authenticated caller"))?;
 
-        if auth.policies.iter().any(|p| p == "root" || p == "admin") {
-            return Ok(());
+        // The root ACL carries no rule, so nothing binds it (as `deny`).
+        if auth.policies.iter().any(|p| p == "root") {
+            return Ok(ShareDecision::Unrestricted);
         }
+        let is_admin = auth.policies.iter().any(|p| p == "admin");
+        let is_owner = if is_admin { false } else { self.caller_owns_share_target(req, kind, target_path).await? };
+        // Listing, reading and revoking never widen access, so `unsharable`
+        // does not stop the owner or an administrator from cleaning up.
+        if action == ShareAction::Manage && (is_admin || is_owner) {
+            return Ok(ShareDecision::Unrestricted);
+        }
+
+        let policy_store = self
+            .core
+            .module_manager()
+            .get_module::<crate::modules::policy::PolicyModule>("policy")
+            .map(|m| m.policy_store.load_full())
+            .ok_or_else(|| bv_error_string!("policy module unavailable: sharing cannot be authorized"))?;
+        let authority = policy_store.share_authority(req, kind, target_path).await?;
+        decide_share(action, kind, is_admin, is_owner, &authority)
+    }
+
+    /// Whether the caller's entity owns `(kind, target_path)`: the owner store
+    /// record, or for an asset group the `ResourceGroupStore`'s
+    /// `owner_entity_id`. A caller without an entity owns nothing.
+    async fn caller_owns_share_target(
+        &self,
+        req: &Request,
+        kind: ShareTargetKind,
+        target_path: &str,
+    ) -> Result<bool, RvError> {
+        let auth = req.auth.as_ref().ok_or_else(|| bv_error_response_status!(401, "no authenticated caller"))?;
 
         // Resolve the caller's entity_id with the same alias-fallback
         // used by handle_share_for_me_list / handle_entity_self, so
@@ -1080,7 +1105,7 @@ impl IdentityBackendInner {
         }
 
         if entity_id.is_empty() {
-            return Err(bv_error_response_status!(403, "only the target's owner can manage its shares"));
+            return Ok(false);
         }
 
         let module = self
@@ -1115,10 +1140,7 @@ impl IdentityBackendInner {
             }
         };
 
-        match owner {
-            Some(rec) if rec.entity_id == entity_id => Ok(()),
-            _ => Err(bv_error_response_status!(403, "only the target's owner can manage its shares")),
-        }
+        Ok(matches!(owner, Some(rec) if rec.entity_id == entity_id))
     }
 
     /// `(home scope, bare name)` of a stored asset-group share key. The key's
@@ -1393,7 +1415,7 @@ impl IdentityBackendInner {
             .ok_or_else(|| bv_error_string!("invalid target segment (expected base64url)"))?;
         let target_path = scope_share_target(kind, target_path, req, self.kv_keys_split().await?);
 
-        self.require_share_admin(req, kind, &target_path).await?;
+        self.require_share_admin(req, kind, &target_path, ShareAction::Manage).await?;
 
         let shares = store.list_shares_for_target(kind, &target_path).await?;
 
@@ -1412,7 +1434,7 @@ impl IdentityBackendInner {
         let store = self.resolve_share_store()?;
         let (kind, target_path, grantee) = extract_share_identifiers(req, self.kv_keys_split().await?, false)?;
 
-        self.require_share_admin(req, kind, &target_path).await?;
+        self.require_share_admin(req, kind, &target_path, ShareAction::Manage).await?;
 
         match store.get_share(kind, &target_path, &grantee).await? {
             Some(share) => Ok(Some(Response::data_response(Some(
@@ -1477,7 +1499,13 @@ impl IdentityBackendInner {
         let grantee_kind =
             ShareGranteeKind::parse(&grantee_kind_str).ok_or_else(|| bv_error_string!("invalid grantee_kind"))?;
 
-        self.require_share_admin(req, kind, &target_path).await?;
+        // A `share` holder that does not own the target grants only what it
+        // holds there itself (T586); owners and administrators are unbounded.
+        let decision = self.require_share_admin(req, kind, &target_path, ShareAction::Grant).await?;
+        if let ShareDecision::Delegated { held, acl_path } = &decision {
+            let requested = share_store::normalize_capabilities(kind, capabilities.clone())?;
+            check_delegated_grant(&requested, held, acl_path)?;
+        }
 
         // `sql_*` entries wait for the rolling-upgrade gate, like `sql_*` in
         // policy HCL (features/sql-browser.md §13). Checked after the admin
@@ -1517,7 +1545,8 @@ impl IdentityBackendInner {
         let store = self.resolve_share_store()?;
         let (kind, target_path, grantee) = extract_share_identifiers(req, self.kv_keys_split().await?, true)?;
 
-        self.require_share_admin(req, kind, &target_path).await?;
+        // Revoking only narrows access, so `unsharable` does not stop it.
+        self.require_share_admin(req, kind, &target_path, ShareAction::Manage).await?;
 
         let actor = caller_audit_actor(req);
         // Optional `grantee_kind` body field tells us which by-grantee

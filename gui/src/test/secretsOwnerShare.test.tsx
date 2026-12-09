@@ -65,7 +65,7 @@ function sent(cmd: string, field: string): string[] {
 
 /** Click through `folders`, select the leaf `key` and open its Share panel. */
 async function share(folders: string[], key: string) {
-  for (const f of folders) await userEvent.click(await screen.findByText(f));
+  for (const f of folders) await userEvent.click(await screen.findByText(f.replace(/\/$/, "")));
   await userEvent.click(await screen.findByText(key));
   await userEvent.click(await screen.findByRole("button", { name: "Share" }));
 }
@@ -93,7 +93,7 @@ describe("Secrets page: owner and shares by the secret's own name", () => {
     renderPage();
     await share([], "x");
 
-    await waitFor(() => expect(sent("list_shares_for_target", "targetPath")).toEqual(["secret/x"]));
+    await waitFor(() => expect(new Set(sent("list_shares_for_target", "targetPath"))).toEqual(new Set(["secret/x"])));
     expect(new Set(sent("get_kv_owner", "path"))).toEqual(new Set(["secret/x"]));
   });
 

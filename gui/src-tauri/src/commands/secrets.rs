@@ -217,6 +217,50 @@ pub struct SecretVersionData {
 /// the per-version metadata -- `created_time`, the username of whoever
 /// wrote it, and the soft-delete/destroy state. KV-v1 does not support
 /// versioning; callers receive an empty list in that case.
+/// Tags attached to a KV v2 secret (metadata only, never part of a version).
+/// KV v1 has no metadata record, so it always answers an empty list.
+#[tauri::command]
+pub async fn read_secret_tags(
+    state: State<'_, AppState>,
+    path: String,
+    mount: Option<String>,
+    mount_type: Option<String>,
+) -> CmdResult<Vec<String>> {
+    let m = mount.as_deref().unwrap_or("");
+    let mt = mount_type.as_deref().unwrap_or("kv");
+    if mt != "kv-v2" {
+        return Ok(Vec::new());
+    }
+    let actual_path = adjust_kv_path(&path, m, mt, "metadata");
+    let resp = make_request(&state, Operation::Read, actual_path, None).await?;
+    Ok(resp
+        .and_then(|r| r.data)
+        .and_then(|d| d.get("tags").and_then(|t| t.as_array().cloned()))
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default())
+}
+
+/// Replace a KV v2 secret's tags. The server validates and canonicalises them.
+#[tauri::command]
+pub async fn write_secret_tags(
+    state: State<'_, AppState>,
+    path: String,
+    tags: Vec<String>,
+    mount: Option<String>,
+    mount_type: Option<String>,
+) -> CmdResult<()> {
+    let m = mount.as_deref().unwrap_or("");
+    let mt = mount_type.as_deref().unwrap_or("kv");
+    if mt != "kv-v2" {
+        return Err("Tags are only supported on KV v2 mounts".into());
+    }
+    let actual_path = adjust_kv_path(&path, m, mt, "metadata");
+    let mut body = Map::new();
+    body.insert("tags".to_string(), Value::Array(tags.into_iter().map(Value::String).collect()));
+    make_request(&state, Operation::Write, actual_path, Some(body)).await?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn list_secret_versions(
     state: State<'_, AppState>,

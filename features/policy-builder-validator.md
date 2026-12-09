@@ -111,6 +111,7 @@ The builder's capability toggles map 1:1 to the backend `Capability` bitmask:
 | `sudo` | Flagged with a warning affordance — root-equivalent on the matched path. |
 | `connect` | Bastion/proxy session capability (independent of `read`); shown with a one-line hint that it grants session access without exposing the credential. |
 | `root` | Surfaced read-only/disabled in the per-path editor; root is a policy-level concept, not a per-path grant in normal authoring. |
+| `share`, `unsharable` | "Sharing" chip group (T586). `share` lets holders manage the shares of objects under the path they do not own, bounded to what they hold there; it grants no read or write. `unsharable` refuses new or changed shares, owners included, wins over `share`, and never governs a path: it applies wherever its rule matches and hides no broader grant (the client preview mirrors this). Lint warns when one rule carries both. See `features/per-user-scoping.md` §5. |
 
 ### Path-matching precedence (drives the simulator's "matched rule" output)
 

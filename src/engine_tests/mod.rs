@@ -76,6 +76,8 @@ mod kernel_token_binding;
 mod transfer_import_acl;
 // A KV secret's owner and share key is derived once (T499).
 mod kv_secret_keys;
+// The `share` and `unsharable` policy capabilities on the share API (T586).
+mod share_capability;
 // KV v2 deny rules hold in either path form (T504).
 mod kv_v2_deny_forms;
 // A KV path that names no secret has no owner, shares or groups (T506).

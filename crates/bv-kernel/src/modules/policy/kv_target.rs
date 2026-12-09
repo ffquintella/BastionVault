@@ -212,6 +212,47 @@ pub(crate) fn names_no_secret(router: &Router, path: &str) -> bool {
     }
 }
 
+/// The ACL paths of the KV secret whose owner and share key is `key`
+/// (`<mount><name>`, T499), for the sharing capabilities (T586): `primary` is
+/// where its data is read and written (`<mount>data/<name>` on kv-v2), and
+/// `forms` every path that names it (kv-v2 also `<mount><name>` and
+/// `<mount>metadata/<name>`). `None` when no KV mount serves `key`.
+pub(crate) fn acl_paths_of_key(router: &Router, key: &str) -> Result<Option<(String, Vec<String>)>, RvError> {
+    let key = key.trim_start_matches('/');
+    let mount = router.matching_mount(key)?;
+    let Some(name) = key.strip_prefix(mount.as_str()).filter(|n| !mount.is_empty() && !n.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(entry) = router.matching_mount_entry(&mount)? else {
+        return Ok(None);
+    };
+    let logical_type = entry.read()?.logical_type.clone();
+    acl_paths_of_name(&mount, &logical_type, name)
+}
+
+/// [`acl_paths_of_key`] once the mount is known: `name` is the secret's name
+/// below `mount`, verbatim.
+fn acl_paths_of_name(mount: &str, logical_type: &str, name: &str) -> Result<Option<(String, Vec<String>)>, RvError> {
+    // The key names the secret verbatim, so a kv-v2 name goes through the
+    // explicit `data/` route: `data/x` stays the secret `data/x`.
+    let rel = match logical_type {
+        "kv" => name.to_string(),
+        "kv-v2" => format!("data/{name}"),
+        _ => return Ok(None),
+    };
+    let Some(item) = KvItem::from_route(mount, logical_type, &rel)? else {
+        return Ok(None);
+    };
+    let primary = item.data_path();
+    let mut forms: Vec<String> = item.deny_aliases(false).into_iter().map(|(path, _)| path).collect();
+    if item.engine == Engine::V2 {
+        forms.push(format!("{}metadata/{}", item.mount, item.name));
+    } else {
+        forms.push(primary.clone());
+    }
+    Ok(Some((primary, forms)))
+}
+
 /// Whether `item`'s owner and share key, as a request to `path` derives it,
 /// changes when the T499 switch happens (T511): a record written under the old
 /// key before then would be left behind. See `docs/api.md` for which names.
@@ -374,6 +415,26 @@ mod tests {
         assert_eq!(offsets, [7, 12]);
         assert_eq!(v2("data/prod/x").unwrap().name_at(), 12);
         assert_eq!(v2("prod/x").unwrap().name_at(), 7);
+    }
+
+    /// The sharing capabilities read a secret's own policy paths (T586): the
+    /// data path, and on kv-v2 every form that names the secret.
+    #[test]
+    fn a_share_key_maps_to_the_secrets_own_policy_paths() {
+        let paths = |mount: &str, engine: &str, name: &str| acl_paths_of_name(mount, engine, name).unwrap();
+        assert_eq!(
+            paths("secret/", "kv-v2", "team/db"),
+            Some((
+                "secret/data/team/db".to_string(),
+                vec!["secret/team/db".into(), "secret/data/team/db".into(), "secret/metadata/team/db".into()]
+            ))
+        );
+        // `data/x` is the secret `data/x`, never `x`.
+        assert_eq!(paths("secret/", "kv-v2", "data/x").unwrap().0, "secret/data/data/x");
+        assert_eq!(paths("dti/secret/", "kv-v2", "x").unwrap().0, "dti/secret/data/x");
+        assert_eq!(paths("kv/", "kv", "data/x"), Some(("kv/data/x".to_string(), vec!["kv/data/x".to_string()])));
+        assert_eq!(paths("transit/", "transit", "keys/x"), None);
+        assert!(acl_paths_of_name("secret/", "kv-v2", "a//b").is_err(), "an ambiguous name is refused");
     }
 
     #[test]

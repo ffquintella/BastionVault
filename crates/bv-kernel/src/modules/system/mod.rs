@@ -3934,6 +3934,19 @@ impl SystemBackend {
                         caps.retain(|c| c != "connect");
                     }
                 }
+
+                // `share` (T586) has no `Operation` either; a scope-gated grant
+                // is re-judged with the target's owner, groups and shares, and
+                // an applying `unsharable` or `deny` withholds it.
+                if caps.iter().any(|c| c == "share") {
+                    let mut probe_req = Request::new(&probe);
+                    probe_req.operation = Operation::Read;
+                    probe_req.auth = Some(auth.clone());
+                    probe_req.namespace_path = active_ns.as_deref().filter(|p| !p.is_empty()).map(String::from);
+                    if !policy_store.may_share_path(&probe_req, &probe).await {
+                        caps.retain(|c| c != "share");
+                    }
+                }
             }
 
             capabilities.insert(path.clone(), Value::Array(caps.into_iter().map(Value::String).collect()));

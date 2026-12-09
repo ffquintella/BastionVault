@@ -63,7 +63,7 @@ function renderPage() {
 
 /** The group chips shown under the key list entry `key`. */
 function chips(key: string): string[] {
-  const entry = screen.getByText(key, { selector: "span.truncate" }).closest("div.space-y-0\\.5 > div");
+  const entry = document.querySelector(`[data-secret-path="${key}"]`);
   if (!entry) return [];
   return within(entry as HTMLElement)
     .queryAllByTitle(/^Member of asset group/)
@@ -83,11 +83,11 @@ describe("Secrets page: asset-group chips by the secret's own name", () => {
       { "secret/x": ["gx"], "secret/data/x": ["gd"] },
     );
     renderPage();
-    await waitFor(() => expect(chips("x")).toEqual(["gx"]));
+    await waitFor(() => expect(chips("secret/x")).toEqual(["gx"]));
 
-    await userEvent.click(await screen.findByText("data/"));
-    await waitFor(() => expect(screen.getByText("x", { selector: "span.truncate" })).toBeTruthy());
-    await waitFor(() => expect(chips("x")).toEqual(["gd"]));
+    await userEvent.click(await screen.findByText("data"));
+    await waitFor(() => expect(document.querySelector('[data-secret-path="secret/data/x"]')).toBeTruthy());
+    await waitFor(() => expect(chips("secret/data/x")).toEqual(["gd"]));
   });
 
   it("keeps data/x in the list when filtering by its own group", async () => {
@@ -96,9 +96,9 @@ describe("Secrets page: asset-group chips by the secret's own name", () => {
       { "secret/data/x": ["gd"] },
     );
     renderPage();
-    await userEvent.click(await screen.findByText("data/"));
+    await userEvent.click(await screen.findByText("data"));
     await userEvent.click(await screen.findByRole("button", { name: /gd/ }));
-    await waitFor(() => expect(chips("x")).toEqual(["gd"]));
+    await waitFor(() => expect(chips("secret/data/x")).toEqual(["gd"]));
     expect(screen.queryByText("No secrets in this group")).toBeNull();
   });
 });

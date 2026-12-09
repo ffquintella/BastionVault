@@ -840,7 +840,7 @@ pub struct ShareByGranteePointer {
 /// `resource` and `asset-group` targets and refused, with an error naming the
 /// entry, on any other kind — never dropped silently, which would turn a
 /// mistaken grant into a share that quietly grants less than it says.
-fn normalize_capabilities(kind: ShareTargetKind, caps: Vec<String>) -> Result<Vec<String>, RvError> {
+pub(crate) fn normalize_capabilities(kind: ShareTargetKind, caps: Vec<String>) -> Result<Vec<String>, RvError> {
     const ALLOWED: &[&str] = &["read", "list", "update", "delete", "create", "connect"];
     let sql_target = matches!(kind, ShareTargetKind::Resource | ShareTargetKind::AssetGroup);
     let mut out: Vec<String> = Vec::new();

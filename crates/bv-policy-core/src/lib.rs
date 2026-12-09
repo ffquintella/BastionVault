@@ -22,8 +22,9 @@
 //! - [`segments_match`] — how a segment-wildcard rule (`+`) matches a path.
 //! - [`compare`] / [`MostSpecific`] — which non-exact rule is the most specific.
 //! - [`merge_caps`] — how two rules with an identical path combine.
-//! - [`CAP_PROBE_ONLY`] — `connect` and the eleven SQL capabilities, which no
-//!   operation requires and the decision treats as plain bits (theorem T9).
+//! - [`CAP_PROBE_ONLY`] — `connect`, the eleven SQL capabilities and the
+//!   sharing pair, which no operation requires and the decision treats as
+//!   plain bits (theorem T9); [`share_granted`] reads the sharing pair.
 //!
 //! The crate is `no_std`, `unsafe`-free and has no dependencies, so
 //! `cargo kani -p bv-policy-core` builds and verifies it in isolation. The
@@ -127,11 +128,31 @@ pub const CAP_SQL_ALL: u32 = CAP_SQL_SELECT
     | CAP_SQL_EXPORT
     | CAP_SQL_SCRIPT;
 
-/// The capabilities no [`Op`] requires: `connect` and the SQL family. They
-/// are only ever asked about in a capability probe, never granted as an
-/// operation. Theorem T9 (`docs/verification.md`) proves the decision core
-/// treats them as inert everywhere except in their own bit.
-pub const CAP_PROBE_ONLY: u32 = CAP_CONNECT | CAP_SQL_ALL;
+/// `share` — the caller may create and manage shares of the targets under
+/// the path without owning them (T586, features/per-user-scoping.md §5).
+/// Probe-only: no [`Op`] requires it, and nothing implies it.
+pub const CAP_SHARE: u32 = 1 << 21;
+/// `unsharable` — a caller holding it may not create or change a share on
+/// the targets under the path, their owner included (T586). Wins over
+/// [`CAP_SHARE`] ([`share_granted`]). Probe-only, like `share`.
+pub const CAP_UNSHARABLE: u32 = 1 << 22;
+
+/// The two sharing capabilities, `share` and `unsharable` (bits 21–22).
+pub const CAP_SHARE_ALL: u32 = CAP_SHARE | CAP_UNSHARABLE;
+
+/// The capabilities no [`Op`] requires: `connect`, the SQL family and the
+/// sharing pair. They are only ever asked about in a capability probe, never
+/// granted as an operation. Theorem T9 (`docs/verification.md`) proves the
+/// decision core treats them as inert everywhere except in their own bit.
+pub const CAP_PROBE_ONLY: u32 = CAP_CONNECT | CAP_SQL_ALL | CAP_SHARE_ALL;
+
+/// Does a probed bitmap grant `share`? Only with `share` and neither
+/// `unsharable` nor `deny`: `unsharable` wins over `share` as `deny` wins
+/// over every grant, for sharing only. A probe's deny is already exactly
+/// [`CAP_DENY`]; testing it here keeps a bitmap read off one rule right too.
+pub const fn share_granted(caps: u32) -> bool {
+    caps & CAP_SHARE != 0 && caps & (CAP_UNSHARABLE | CAP_DENY) == 0
+}
 
 /// Verification bound, not a production limit: the proofs consider every
 /// group-gated layer and every scope-filtered layer of up to this many rules.

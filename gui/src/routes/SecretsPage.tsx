@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import { Search, X } from "lucide-react";
 import { Layout } from "../components/Layout";
 import { useIsCallerEntity } from "../hooks/useIsCallerEntity";
 import { ObjectSharingCard } from "../components/ObjectSharingCard";
@@ -23,6 +24,7 @@ import {
   type SecretHistoryVersion,
   useToast,
 } from "../components/ui";
+import { SecretsTree, TagEditor, OwnerIcon, ShareIcon, type LeafMeta } from "../components/SecretsTree";
 import { DynamicSecretsSection } from "../components/DynamicSecretsSection";
 import { TransferToNamespaceModal } from "../components/TransferToNamespaceModal";
 import * as api from "../lib/api";
@@ -40,10 +42,21 @@ export function SecretsPage() {
   const [currentPath, setCurrentPath] = useState("");
   const [mountBase, setMountBase] = useState(""); // e.g. "secret/"
   const [mountType, setMountType] = useState(""); // "kv" or "kv-v2"
-  const [keys, setKeys] = useState<string[]>([]);
+  // Tree of the mount: `currentPath` is its root (the mount path); `nodes`
+  // holds each loaded folder's listing, `expanded` the folders that are open.
+  const [nodes, setNodes] = useState<Record<string, string[]>>({});
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [loadingFolders, setLoadingFolders] = useState<Set<string>>(new Set());
+  // Folder a new secret is created in: the last folder the user touched.
+  const [activeFolder, setActiveFolder] = useState("");
+  const [meta, setMeta] = useState<Record<string, LeafMeta>>({});
+  const [query, setQuery] = useState("");
+  const [searchLoading, setSearchLoading] = useState(false);
+  // Full path (mount included) of the selected secret.
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [savingTags, setSavingTags] = useState(false);
+  const [newTags, setNewTags] = useState<string[]>([]);
   const [secretData, setSecretData] = useState<Record<string, unknown>>({});
-  const [loading, setLoading] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [newKey, setNewKey] = useState("");
   const [createPairs, setCreatePairs] = useState<SecretPair[]>([
@@ -108,7 +121,7 @@ export function SecretsPage() {
     if (!selectedKey || selectedKey.endsWith("/")) return "";
     const mount = mountBase.replace(/\/+$/, "");
     if (!mount) return "";
-    const logical = (currentPath + selectedKey).replace(/^\/+/, "");
+    const logical = (selectedKey).replace(/^\/+/, "");
     const rel = logical.startsWith(mount + "/")
       ? logical.slice(mount.length + 1)
       : logical === mount
@@ -125,7 +138,7 @@ export function SecretsPage() {
   const transferName = (() => {
     if (!selectedKey || selectedKey.endsWith("/") || !mountBase) return null;
     const prefix = mountBase.endsWith("/") ? mountBase : `${mountBase}/`;
-    const full = currentPath + selectedKey;
+    const full = selectedKey;
     return full.startsWith(prefix) && full.length > prefix.length ? full.slice(prefix.length) : null;
   })();
   const transferBlockedReason =
@@ -144,9 +157,9 @@ export function SecretsPage() {
 
   // The asset groups a leaf key belongs to, looked up by the secret's own
   // `<mount>/<name>`, as the server keys group members (T507).
-  function groupsForKey(key: string): string[] {
-    if (key.endsWith("/")) return [];
-    return [...(assetGroups.map.bySecret[secretOwnPath(currentPath + key)] || [])].sort();
+  function groupsForKey(fullPath: string): string[] {
+    if (fullPath.endsWith("/")) return [];
+    return [...(assetGroups.map.bySecret[secretOwnPath(fullPath)] || [])].sort();
   }
 
   // Set of canonical secret paths under the current path prefix that
@@ -182,22 +195,32 @@ export function SecretsPage() {
     .map(([name, count]) => ({ name, count }))
     .sort((a, b) => a.name.localeCompare(b.name));
 
-  // True when the listing entry is or contains a secret in the working
-  // set. Folders match if any descendant is in the set.
-  function keyMatchesFilters(key: string): boolean {
-    if (groupFilters.length === 0) return true;
-    if (!key.endsWith("/")) {
-      const full = secretOwnPath(currentPath + key);
-      return matchingSecrets.has(full);
-    }
-    const folderPrefix = secretOwnPath(currentPath + key);
-    for (const p of matchingSecrets) {
-      if (p === folderPrefix || p.startsWith(folderPrefix + "/")) return true;
-    }
-    return false;
+  // Search: a secret matches when the query is part of its path (mount
+  // excluded, so folder names count too) or of any of its tags. Case-insensitive.
+  const needle = query.trim().toLowerCase();
+  const searching = needle !== "";
+  const filtering = searching || groupFilters.length > 0;
+
+  function leafVisible(fullPath: string): boolean {
+    if (groupFilters.length > 0 && !matchingSecrets.has(secretOwnPath(fullPath))) return false;
+    if (!searching) return true;
+    const rel = fullPath.startsWith(currentPath) ? fullPath.slice(currentPath.length) : fullPath;
+    if (rel.toLowerCase().includes(needle)) return true;
+    return (meta[fullPath]?.tags ?? []).some((t) => t.includes(needle));
   }
 
-  const visibleKeys = keys.filter(keyMatchesFilters);
+  // Every tag seen so far, offered as autocompletion in the tag editors.
+  const knownTags = useMemo(() => {
+    const all = new Set<string>();
+    for (const m of Object.values(meta)) for (const t of m.tags ?? []) all.add(t);
+    return [...all].sort();
+  }, [meta]);
+
+  const rootKeys = nodes[currentPath];
+  // Whether any loaded secret passes the filters (drives the "no match" note).
+  const treeHasVisible = Object.entries(nodes).some(([folder, keys]) =>
+    keys.some((k) => !k.endsWith("/") && leafVisible(folder + k)),
+  );
 
   // Load the list of KV mounts once. Used both for auto-selecting a single
   // mount (skipping the picker) and for rendering the picker when there is
@@ -226,70 +249,167 @@ export function SecretsPage() {
 
   const hasMultipleMounts = (kvMounts?.length ?? 0) > 1;
 
-  // Map from leaf key name -> owner entity_id ("" for unowned). Used
-  // to render an owner badge next to each secret in the listing.
-  // Folder entries are not present.
-  const [ownerByKey, setOwnerByKey] = useState<Record<string, string>>({});
   const isCaller = useIsCallerEntity();
 
-  const loadKeys = useCallback(async () => {
-    setLoading(true);
-    try {
-      const result = await api.listSecrets(currentPath, mountBase, mountType);
-      setKeys(result.keys);
-    } catch {
-      setKeys([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [currentPath, mountBase, mountType]);
+  // Bumped whenever the tree is rebuilt, so a lookup that answers after the
+  // user switched mount cannot write into the new tree.
+  const epoch = useRef(0);
+  const asked = useRef<Set<string>>(new Set());
+  const nodesRef = useRef(nodes);
+  nodesRef.current = nodes;
 
-  // After the key list refreshes, fetch ownership for every leaf in
-  // parallel. Best-effort: any individual failure leaves that key
-  // without a badge rather than blocking the whole listing.
+  /** Run `fn` over `items`, `limit` at a time: a large folder must not fire
+   *  hundreds of requests at once (the server rate-limits per client). */
+  async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<void>) {
+    let next = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) await fn(items[next++]);
+    });
+    await Promise.all(workers);
+  }
+
+  type MetaField = "owner" | "shared" | "tags";
+
+  /** Fetch owner / share count / tags for secrets, each at most once per
+   *  tree unless `force`. Best-effort: a failed lookup leaves that icon off
+   *  rather than blocking the listing. */
+  const fetchMeta = useCallback(
+    async (paths: string[], fields: MetaField[], force = false) => {
+      const ep = epoch.current;
+      const jobs: { path: string; fields: MetaField[] }[] = [];
+      for (const path of paths) {
+        const todo = fields.filter((f) => {
+          const k = `${f}:${path}`;
+          if (!force && asked.current.has(k)) return false;
+          asked.current.add(k);
+          return f !== "tags" || mountType === "kv-v2";
+        });
+        if (todo.length) jobs.push({ path, fields: todo });
+      }
+      await mapLimit(jobs, 6, async ({ path, fields: fs }) => {
+        // The secret's own `<mount>/<name>`, never stripped: `secret/data/x`
+        // is the secret `data/x` (T508).
+        const own = secretOwnPath(path);
+        const patch: LeafMeta = {};
+        await Promise.all(
+          fs.map(async (f) => {
+            try {
+              if (f === "owner") {
+                const o = await api.getKvOwner(own);
+                patch.owner = o?.owned ? o.entity_id : "";
+              } else if (f === "shared") {
+                const r = await api.listSharesForTarget("kv-secret", own);
+                if (Array.isArray(r)) patch.shared = r.length;
+              } else {
+                const t = await api.readSecretTags(path, mountBase, mountType);
+                patch.tags = Array.isArray(t) ? t : [];
+              }
+            } catch {
+              /* leave the field unknown */
+            }
+          }),
+        );
+        if (ep !== epoch.current) return;
+        setMeta((m) => ({ ...m, [path]: { ...m[path], ...patch } }));
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [mountBase, mountType],
+  );
+
+  /** List one folder into the tree and look up its secrets' indicators. */
+  const loadFolder = useCallback(
+    async (folder: string, fields: MetaField[] = ["owner", "shared", "tags"], force = false) => {
+      const ep = epoch.current;
+      setLoadingFolders((s) => new Set(s).add(folder));
+      let keys: string[] = [];
+      try {
+        keys = (await api.listSecrets(folder, mountBase, mountType)).keys;
+      } catch {
+        keys = [];
+      }
+      if (ep !== epoch.current) return keys;
+      nodesRef.current = { ...nodesRef.current, [folder]: keys };
+      setNodes((n) => ({ ...n, [folder]: keys }));
+      setLoadingFolders((s) => {
+        const next = new Set(s);
+        next.delete(folder);
+        return next;
+      });
+      void fetchMeta(
+        keys.filter((k) => !k.endsWith("/")).map((k) => folder + k),
+        fields,
+        force,
+      );
+      return keys;
+    },
+    [mountBase, mountType, fetchMeta],
+  );
+
+  // A new mount (or leaving one) rebuilds the tree from its root.
   useEffect(() => {
-    if (!keys || keys.length === 0) {
-      setOwnerByKey({});
+    epoch.current += 1;
+    asked.current = new Set();
+    nodesRef.current = {};
+    setNodes({});
+    setMeta({});
+    setExpanded(new Set());
+    setLoadingFolders(new Set());
+    setActiveFolder(currentPath);
+    setQuery("");
+    setSelectedKey(null);
+    setSecretData({});
+    setEditingSecret(false);
+    if (currentPath) void loadFolder(currentPath);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentPath, loadFolder]);
+
+  // Search needs every folder and every secret's tags, not just what is open.
+  // Walk the whole tree once (capped) when a query starts, debounced so typing
+  // does not restart it per keystroke.
+  useEffect(() => {
+    if (!query.trim() || !currentPath) {
+      setSearchLoading(false);
       return;
     }
+    const ep = epoch.current;
     let cancelled = false;
-    const leaves = keys.filter((k) => !k.endsWith("/"));
-    Promise.all(
-      leaves.map(async (k) => {
-        // `currentPath` already carries the mount prefix (it is seeded
-        // from the mount path and folder clicks append to it), so do NOT
-        // prepend `mountBase` again — that would double it
-        // (e.g. "secret/secret/tests/...") and the owner lookup would
-        // miss, mislabelling every owned secret as "unowned". Mirrors the
-        // path built for the owner/share detail panel. The secret's own
-        // name, never stripped: `secret/data/x` is the secret `data/x` (T508).
-        const full = secretOwnPath(currentPath + k);
-        try {
-          const o = await api.getKvOwner(full);
-          return [k, o?.owned ? o.entity_id : ""] as const;
-        } catch {
-          return [k, ""] as const;
+    setSearchLoading(true);
+    const timer = setTimeout(async () => {
+      const queue = [currentPath];
+      const leaves: string[] = [];
+      let seen = 0;
+      while (queue.length > 0 && seen < 500) {
+        if (cancelled || ep !== epoch.current) return;
+        const folder = queue.shift()!;
+        seen += 1;
+        const keys =
+          nodesRef.current[folder] ?? (await loadFolder(folder, ["tags"]));
+        for (const k of keys) {
+          if (k.endsWith("/")) queue.push(folder + k);
+          else leaves.push(folder + k);
         }
-      }),
-    ).then((rows) => {
-      if (cancelled) return;
-      const next: Record<string, string> = {};
-      for (const [k, v] of rows) next[k] = v;
-      setOwnerByKey(next);
-    });
+      }
+      await fetchMeta(leaves, ["tags"]);
+      if (!cancelled && ep === epoch.current) setSearchLoading(false);
+    }, 250);
     return () => {
       cancelled = true;
+      clearTimeout(timer);
     };
-  }, [keys, currentPath, mountBase]);
+  }, [query, currentPath, loadFolder, fetchMeta]);
 
+  // While searching, show owner/sharing icons for the secrets that matched
+  // (tags are already known for all of them).
   useEffect(() => {
-    if (currentPath) {
-      loadKeys();
-      setSelectedKey(null);
-      setSecretData({});
-      setEditingSecret(false);
+    if (!searching) return;
+    const hits: string[] = [];
+    for (const [folder, keys] of Object.entries(nodes)) {
+      for (const k of keys) if (!k.endsWith("/") && leafVisible(folder + k)) hits.push(folder + k);
     }
-  }, [currentPath, loadKeys]);
+    if (hits.length > 0) void fetchMeta(hits.slice(0, 200), ["owner", "shared"]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searching, nodes, meta, needle]);
 
   // Load the mount's advisory environment list (KV v2 only) so the env
   // selector can offer it as a dropdown. Failures are non-fatal — the
@@ -314,14 +434,23 @@ export function SecretsPage() {
     ];
   }, [engineEnvs, availableEnvs]);
 
+  function toggleFolder(folder: string) {
+    setActiveFolder(folder);
+    const opening = !expanded.has(folder);
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(folder)) next.delete(folder);
+      else next.add(folder);
+      return next;
+    });
+    if (opening && nodes[folder] === undefined) void loadFolder(folder);
+  }
+
   async function handleSelectKey(key: string) {
-    if (key.endsWith("/")) {
-      setCurrentPath(currentPath + key);
-      return;
-    }
     try {
-      const result = await api.readSecret(currentPath + key, mountBase, mountType);
+      const result = await api.readSecret(key, mountBase, mountType);
       setSelectedKey(key);
+      setActiveFolder(key.slice(0, key.lastIndexOf("/") + 1) || currentPath);
       setSecretData(result.data);
       setBaseData(result.data);
       setAvailableEnvs(result.available_envs ?? []);
@@ -333,13 +462,46 @@ export function SecretsPage() {
     }
   }
 
+  /** Persist the selected secret's tags and mirror them in the tree. */
+  async function saveTags(next: string[]) {
+    if (!selectedKey) return;
+    const target = selectedKey;
+    setSavingTags(true);
+    try {
+      await api.writeSecretTags(target, next, mountBase, mountType);
+      // Re-read, not assume: the server canonicalises (trim, lower-case, dedupe).
+      const saved = await api.readSecretTags(target, mountBase, mountType);
+      setMeta((m) => ({ ...m, [target]: { ...m[target], tags: Array.isArray(saved) ? saved : next } }));
+    } catch (e: unknown) {
+      toast("error", extractError(e));
+    } finally {
+      setSavingTags(false);
+    }
+  }
+
+  /** Re-list the folder holding `fullPath` (and every folder above it, opened)
+   *  so a secret just created, moved or deleted shows up right away. */
+  async function revealPath(fullPath: string) {
+    const rel = fullPath.startsWith(currentPath) ? fullPath.slice(currentPath.length) : fullPath;
+    const parts = rel.split("/").filter(Boolean);
+    let folder = currentPath;
+    const opened: string[] = [];
+    for (let i = 0; i < parts.length - 1; i++) {
+      await loadFolder(folder);
+      folder += parts[i] + "/";
+      opened.push(folder);
+    }
+    if (opened.length) setExpanded((prev) => new Set([...prev, ...opened]));
+    await loadFolder(folder, ["owner", "shared", "tags"], true);
+  }
+
   /** Switch the detail view to a different environment (or `null` for the
    *  shared base) by re-reading the secret with the env selector. */
   async function selectEnv(env: string | null) {
     if (!selectedKey) return;
     try {
       const result = await api.readSecret(
-        currentPath + selectedKey,
+        selectedKey,
         mountBase,
         mountType,
         env ?? undefined,
@@ -360,7 +522,7 @@ export function SecretsPage() {
     setLoadingVersions(true);
     try {
       const result = await api.listSecretVersions(
-        currentPath + selectedKey,
+        selectedKey,
         mountBase,
         mountType,
       );
@@ -376,7 +538,7 @@ export function SecretsPage() {
   async function loadSecretVersionData(version: number) {
     if (!selectedKey) throw new Error("No secret selected");
     const result = await api.readSecretVersion(
-      currentPath + selectedKey,
+      selectedKey,
       version,
       mountBase,
       mountType,
@@ -391,11 +553,11 @@ export function SecretsPage() {
     const stringData: Record<string, string> = {};
     for (const [k, v] of Object.entries(data)) stringData[k] = String(v ?? "");
     try {
-      await api.writeSecret(currentPath + selectedKey, stringData, mountBase, mountType);
+      await api.writeSecret(selectedKey, stringData, mountBase, mountType);
       toast("success", `Restored ${selectedKey} from version ${version}`);
       // Reload the current value and the history after restore.
       const refreshed = await api.readSecret(
-        currentPath + selectedKey,
+        selectedKey,
         mountBase,
         mountType,
       );
@@ -411,7 +573,7 @@ export function SecretsPage() {
   async function handleSoftDeleteVersion(version: number) {
     if (!selectedKey) return;
     await api.softDeleteSecretVersions(
-      currentPath + selectedKey,
+      selectedKey,
       [version],
       mountBase,
       mountType,
@@ -425,7 +587,7 @@ export function SecretsPage() {
   async function handleUndeleteVersion(version: number) {
     if (!selectedKey) return;
     await api.undeleteSecretVersions(
-      currentPath + selectedKey,
+      selectedKey,
       [version],
       mountBase,
       mountType,
@@ -440,7 +602,7 @@ export function SecretsPage() {
   async function handleDestroyVersion(version: number) {
     if (!selectedKey) return;
     await api.destroySecretVersions(
-      currentPath + selectedKey,
+      selectedKey,
       [version],
       mountBase,
       mountType,
@@ -451,12 +613,12 @@ export function SecretsPage() {
 
   async function handleDelete(key: string) {
     try {
-      await api.deleteSecret(currentPath + key, mountBase, mountType);
-      toast("success", `Deleted ${key}`);
+      await api.deleteSecret(key, mountBase, mountType);
+      toast("success", `Deleted ${key.slice(currentPath.length)}`);
       setSelectedKey(null);
       setSecretData({});
       setEditingSecret(false);
-      loadKeys();
+      void revealPath(key);
     } catch (e: unknown) {
       toast("error", extractError(e));
     }
@@ -466,9 +628,12 @@ export function SecretsPage() {
     if (!newKey) return;
     try {
       const env = newEnv.trim();
+      // Created inside the folder the user last touched in the tree; a name
+      // with slashes nests further.
+      const target = activeFolder + newKey.replace(/^\/+/, "");
       if (env && mountType === "kv-v2") {
         await api.writeSecretEnv(
-          currentPath + newKey,
+          target,
           env,
           dataFromPairs(createPairs),
           mountBase,
@@ -476,18 +641,26 @@ export function SecretsPage() {
         );
       } else {
         await api.writeSecret(
-          currentPath + newKey,
+          target,
           dataFromPairs(createPairs),
           mountBase,
           mountType,
         );
       }
+      if (newTags.length > 0 && mountType === "kv-v2") {
+        try {
+          await api.writeSecretTags(target, newTags, mountBase, mountType);
+        } catch (e: unknown) {
+          toast("error", `Secret created, but its tags were not saved: ${extractError(e)}`);
+        }
+      }
       toast("success", `Created ${newKey}${env ? ` (${env})` : ""}`);
       setShowCreate(false);
       setNewKey("");
       setNewEnv("");
+      setNewTags([]);
       setCreatePairs([{ key: "", value: "" }]);
-      loadKeys();
+      void revealPath(target);
     } catch (e: unknown) {
       toast("error", extractError(e));
     }
@@ -509,13 +682,13 @@ export function SecretsPage() {
     try {
       if (selectedEnv) {
         // Env view: persist the edited pairs as this environment's overrides.
-        await api.writeSecretEnv(currentPath + selectedKey, selectedEnv, data, mountBase, mountType);
+        await api.writeSecretEnv(selectedKey, selectedEnv, data, mountBase, mountType);
       } else {
-        await api.writeSecret(currentPath + selectedKey, data, mountBase, mountType);
+        await api.writeSecret(selectedKey, data, mountBase, mountType);
       }
       toast("success", `Updated ${selectedKey}${selectedEnv ? ` (${selectedEnv})` : ""}`);
       const refreshed = await api.readSecret(
-        currentPath + selectedKey,
+        selectedKey,
         mountBase,
         mountType,
         selectedEnv ?? undefined,
@@ -550,9 +723,15 @@ export function SecretsPage() {
       : []),
     ...pathParts.map((part, i) => ({
       label: part,
+      // The tree is rooted at the mount, so a segment above it can only mean
+      // "leave this mount".
       onClick:
         i < pathParts.length - 1
-          ? () => setCurrentPath(pathParts.slice(0, i + 1).join("/") + "/")
+          ? () => {
+              setCurrentPath("");
+              setMountBase("");
+              setMountType("");
+            }
           : undefined,
     })),
   ];
@@ -631,6 +810,31 @@ export function SecretsPage() {
                 ))}
               </div>
             )}
+            <div className="relative">
+              <Search
+                size={16}
+                className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--color-text-muted)] pointer-events-none"
+              />
+              <input
+                type="search"
+                aria-label="Search secrets"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search secrets by name or tag…"
+                className="w-full pl-9 pr-9 py-2 text-sm rounded-lg bg-[var(--color-surface)] border border-[var(--color-border)]
+                  placeholder:text-[var(--color-text-muted)] focus:outline-none focus:border-[var(--color-primary)]"
+              />
+              {query && (
+                <button
+                  type="button"
+                  aria-label="Clear search"
+                  onClick={() => setQuery("")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[var(--color-text-muted)] hover:text-[var(--color-text)]"
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
             <GroupsSection
               groups={groupOptions}
               selected={null}
@@ -641,87 +845,48 @@ export function SecretsPage() {
             />
 
             <div className="flex gap-4">
-            {/* Key list */}
-            <Card className="w-72 shrink-0" title="Keys">
-              {loading ? (
+            {/* Secret tree */}
+            <Card className="w-96 shrink-0" title="Secrets">
+              {rootKeys === undefined ? (
                 <p className="text-sm text-[var(--color-text-muted)]">Loading...</p>
-              ) : visibleKeys.length === 0 ? (
-                <EmptyState
-                  title={groupFilters.length > 0 ? "No secrets in this group" : "No secrets"}
-                  description={
-                    groupFilters.length > 0
-                      ? "Clear the group filter to see all secrets"
-                      : "Create your first secret"
-                  }
-                />
+              ) : rootKeys.length === 0 ? (
+                <EmptyState title="No secrets" description="Create your first secret" />
               ) : (
-                <div className="space-y-0.5 -mx-1">
-                  {visibleKeys.map((key) => {
-                    const groups = groupsForKey(key);
-                    const isFolder = key.endsWith("/");
-                    const ownerId = isFolder ? undefined : ownerByKey[key];
-                    const ownerKnown = ownerId !== undefined;
-                    const ownerSelf = ownerKnown && isCaller(ownerId);
-                    return (
-                      <div key={key}>
-                        <button
-                          onClick={() => handleSelectKey(key)}
-                          className={`w-full text-left px-3 py-1.5 rounded text-sm transition-colors ${
-                            selectedKey === key
-                              ? "bg-[var(--color-primary)] text-white"
-                              : "text-[var(--color-text-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-text)]"
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2 min-w-0">
-                            <span className="truncate">{key}</span>
-                            {!isFolder && ownerKnown && (
-                              <span
-                                className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] ${
-                                  ownerId === ""
-                                    ? "bg-[var(--color-warning)] text-black"
-                                    : ownerSelf
-                                      ? "bg-[var(--color-success)] text-white"
-                                      : "bg-[var(--color-surface-hover)] text-[var(--color-text-muted)]"
-                                }`}
-                                title={
-                                  ownerId === ""
-                                    ? "Unowned — next write captures ownership"
-                                    : ownerSelf
-                                      ? "Owned by you"
-                                      : `Owned by ${ownerId}`
-                                }
-                              >
-                                {ownerId === ""
-                                  ? "unowned"
-                                  : ownerSelf
-                                    ? "you"
-                                    : "owned"}
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                        {groups.length > 0 && (
-                          <div className="flex flex-wrap gap-1 px-3 pb-1">
-                            {groups.map((g) => (
-                              <span
-                                key={g}
-                                className="px-1.5 py-0.5 bg-[var(--color-primary)] text-white rounded text-[10px]"
-                                title={`Member of asset group "${g}"`}
-                              >
-                                {g}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                <>
+                  <SecretsTree
+                    root={currentPath}
+                    nodes={nodes}
+                    expanded={expanded}
+                    loadingFolders={loadingFolders}
+                    meta={meta}
+                    selected={selectedKey}
+                    activeFolder={activeFolder}
+                    searching={searching}
+                    filtering={filtering}
+                    leafVisible={leafVisible}
+                    isCaller={isCaller}
+                    groupsFor={groupsForKey}
+                    onToggleFolder={toggleFolder}
+                    onSelect={handleSelectKey}
+                    onTagClick={setQuery}
+                  />
+                  {searchLoading && (
+                    <p className="mt-2 text-xs text-[var(--color-text-muted)]">Searching all folders…</p>
+                  )}
+                  {filtering && !searchLoading && !treeHasVisible && (
+                    <EmptyState
+                      title={searching ? "No matching secrets" : "No secrets in this group"}
+                      description={
+                        searching ? "Try a different name or tag" : "Clear the group filter to see all secrets"
+                      }
+                    />
+                  )}
+                </>
               )}
             </Card>
 
             {/* Secret detail */}
-            <Card className="flex-1" title={selectedKey || "Select a secret"}>
+            <Card className="flex-1 min-w-0" title={selectedKey ? selectedKey.slice(selectedKey.lastIndexOf("/") + 1) : "Select a secret"}>
               {selectedKey ? (
                 showHistory ? (
                   <SecretHistoryPanel
@@ -776,6 +941,45 @@ export function SecretsPage() {
                   </div>
                 ) : (
                   <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-[var(--color-text-muted)]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <OwnerIcon
+                          owner={meta[selectedKey]?.owner}
+                          isSelf={isCaller(meta[selectedKey]?.owner)}
+                          size={16}
+                        />
+                        {meta[selectedKey]?.owner === undefined
+                          ? "Owner unknown"
+                          : meta[selectedKey]?.owner === ""
+                            ? "Unowned"
+                            : isCaller(meta[selectedKey]?.owner)
+                              ? "Owned by you"
+                              : "Owned by another user"}
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <ShareIcon shared={meta[selectedKey]?.shared} size={16} />
+                        {meta[selectedKey]?.shared === undefined
+                          ? "Sharing unknown"
+                          : meta[selectedKey]?.shared
+                            ? `Shared with ${meta[selectedKey]?.shared}`
+                            : "Not shared"}
+                      </span>
+                    </div>
+                    {mountType === "kv-v2" ? (
+                      <div>
+                        <div className="text-xs font-medium text-[var(--color-text-muted)] mb-1">Tags</div>
+                        <TagEditor
+                          tags={meta[selectedKey]?.tags ?? []}
+                          onChange={saveTags}
+                          disabled={savingTags}
+                          suggestions={knownTags}
+                        />
+                      </div>
+                    ) : (
+                      <p className="text-xs text-[var(--color-text-muted)]">
+                        Tags need a KV v2 mount; this mount is KV v1.
+                      </p>
+                    )}
                     {mountType === "kv-v2" && envOptions.length > 1 && (
                       <div className="flex items-end gap-2">
                         <Select
@@ -909,6 +1113,10 @@ export function SecretsPage() {
           }
         >
           <div className="space-y-4">
+            <p className="text-xs text-[var(--color-text-muted)]">
+              Location: <span className="font-mono">{activeFolder || currentPath}</span>
+              {" "}— pick another folder in the tree first to create it elsewhere.
+            </p>
             <Input
               label="Key Name"
               value={newKey}
@@ -922,6 +1130,12 @@ export function SecretsPage() {
                 onChange={(e) => setNewEnv(e.target.value)}
                 placeholder="leave blank for base / shared"
               />
+            )}
+            {mountType === "kv-v2" && (
+              <div>
+                <div className="text-xs font-medium text-[var(--color-text-muted)] mb-1">Tags (optional)</div>
+                <TagEditor tags={newTags} onChange={setNewTags} suggestions={knownTags} />
+              </div>
             )}
             <SecretPairsEditor pairs={createPairs} onChange={setCreatePairs} />
           </div>
@@ -950,7 +1164,7 @@ export function SecretsPage() {
             }}
             onTransferred={(_result, op) => {
               transferMoved.current = op === "move";
-              void loadKeys();
+              if (selectedKey) void revealPath(selectedKey);
             }}
           />
         )}
@@ -973,13 +1187,13 @@ export function SecretsPage() {
         >
           {shareTarget && (
             <SecretSharingPanel
-              fullPath={secretOwnPath(currentPath + shareTarget)}
+              fullPath={secretOwnPath(shareTarget)}
               displayPath={(() => {
                 // Display-only: prepend the active namespace so it's clear
                 // which tenant this owner/share record lives under. The API
                 // still receives the mount-relative `fullPath`; the server
                 // keys the record on `<ns>/<mount>/<name>` (T499).
-                const rel = currentPath + shareTarget;
+                const rel = shareTarget;
                 const ns = activeNamespace.replace(/^\/+|\/+$/g, "");
                 return ns ? `${ns}/${rel}` : rel;
               })()}

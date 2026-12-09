@@ -484,7 +484,8 @@ impl SystemBackend {
                 let mut results = Map::new();
                 for (i, p) in profiles.iter().enumerate() {
                     let acl = if m.global { global[i].as_ref() } else { evals[i].acl.as_ref() };
-                    results.insert(p.name.into(), mount_result(acl, &m.qualified));
+                    let admin = p.auth.policies.iter().any(|name| name == "admin");
+                    results.insert(p.name.into(), mount_result(acl, &m.qualified, admin));
                 }
                 mount_rows.push(json!({
                     "path": m.path,
@@ -1146,9 +1147,34 @@ fn machine_session_profile(name: &'static str, session: &Value, spiffe_id: &str,
     Profile { name, auth, binding_ns, child_visible, refused: refused.or(namespace_refusal).or(root_refusal) }
 }
 
+/// How a session may share the objects at a mount path (T586), from its
+/// ungated verdict there: `unrestricted` (the root ACL, or `admin` with no
+/// `unsharable`), `refused` (`unsharable` applies: no new share, the owner's
+/// included), `delegated` (`share`: objects it does not own too, bounded to
+/// what it holds) or `owner_only` (its own objects, as before T586).
+fn sharing_verdict(acl: &ACL, admin: bool, verdict: &[String]) -> &'static str {
+    if acl.root {
+        "unrestricted"
+    } else if verdict.iter().any(|c| c == "unsharable") {
+        "refused"
+    } else if admin {
+        "unrestricted"
+    } else if verdict.iter().any(|c| c == "share") {
+        "delegated"
+    } else {
+        "owner_only"
+    }
+}
+
+/// Capabilities that grant something: not `deny`, not `unsharable` (T586).
+fn is_grant(cap: &str) -> bool {
+    cap != "deny" && cap != "unsharable"
+}
+
 /// One profile's answer for one mount. `acl` is `None` when the profile cannot
 /// reach the mount (namespace not operable, or no login would mint it).
-fn mount_result(acl: Option<&ACL>, qualified: &str) -> Value {
+/// `admin`: the session carries the `admin` policy, which shares any object.
+fn mount_result(acl: Option<&ACL>, qualified: &str, admin: bool) -> Value {
     let Some(acl) = acl else {
         return json!({
             "reachable": false,
@@ -1157,6 +1183,8 @@ fn mount_result(acl: Option<&ACL>, qualified: &str) -> Value {
             "visible": false,
             "granted_below": [],
             "conditional": false,
+            "sharing": "none",
+            "unsharable_below": false,
             "rules": [],
         });
     };
@@ -1167,8 +1195,10 @@ fn mount_result(acl: Option<&ACL>, qualified: &str) -> Value {
         rules
             .iter()
             .filter(|r| r.qualifier.is_none() && !r.capabilities.iter().any(|c| c == "deny"))
-            .flat_map(|r| r.capabilities.iter().cloned()),
+            .flat_map(|r| r.capabilities.iter().filter(|c| is_grant(c)).cloned()),
     );
+    let unsharable_below =
+        rules.iter().any(|r| r.qualifier.is_none() && r.capabilities.iter().any(|c| c == "unsharable"));
     let conditional = rules.iter().any(|r| r.qualifier.is_some());
     // The verdict at the mount path counts only ungated rules. A capability
     // probe is a LIST, which skips a layered rule's gate, so the plain probe
@@ -1176,8 +1206,9 @@ fn mount_result(acl: Option<&ACL>, qualified: &str) -> Value {
     // `scopes = ["shared"]`) as held; those are listed apart instead.
     let verdict = acl.capabilities_ungated(qualified);
     let conditional_capabilities: Vec<String> =
-        canonical_caps(acl.capabilities(qualified).into_iter().filter(|c| c != "deny" && !verdict.contains(c)));
-    let held = verdict.iter().any(|c| c != "deny");
+        canonical_caps(acl.capabilities(qualified).into_iter().filter(|c| is_grant(c) && !verdict.contains(c)));
+    let held = verdict.iter().any(|c| is_grant(c));
+    let sharing = sharing_verdict(acl, admin, &verdict);
     let visible =
         acl.has_mount_access(qualified) && (held || !granted_below.is_empty() || conditional_capabilities.is_empty());
     let rule_rows: Vec<Value> = rules
@@ -1199,6 +1230,8 @@ fn mount_result(acl: Option<&ACL>, qualified: &str) -> Value {
         "visible": visible,
         "granted_below": granted_below,
         "conditional": conditional,
+        "sharing": sharing,
+        "unsharable_below": unsharable_below,
         "rules": rule_rows,
     })
 }
@@ -1396,6 +1429,38 @@ mod tests {
         let res = &mount(&r, "", "secret/")["results"]["user"];
         assert!(names(&res["capabilities"]).contains(&"read".to_string()));
         assert!(!names(&res["conditional_capabilities"]).contains(&"read".to_string()));
+    }
+
+    /// `share` and `unsharable` (T586) are listed in canonical order and
+    /// decide the mount's `sharing` verdict, `unsharable` winning over
+    /// `share`; neither counts as a grant below the mount.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn sharing_capabilities_decide_the_sharing_verdict() {
+        let (_bv, core, root) = vault("permission_report_sharing").await;
+        policy(&core, &root, None, "p-share", r#"path "grp/*" { capabilities = ["share", "read"] }"#).await;
+        let lock = "path \"mkv/*\" {\n  capabilities = [\"share\", \"unsharable\"]\n}\n\
+                    path \"secret/locked/*\" {\n  capabilities = [\"unsharable\"]\n}";
+        policy(&core, &root, None, "p-lock", lock).await;
+        user(&core, &root, "sam", "p-share,p-lock,p-user").await;
+        let r = report(&core, &root, json!({ "username": "sam" })).await.unwrap();
+
+        let grp = &mount(&r, "", "grp/")["results"]["user"];
+        assert_eq!(names(&grp["capabilities"]), ["read", "share"]);
+        assert_eq!(grp["sharing"], "delegated");
+        assert_eq!(names(&grp["granted_below"]), ["read", "share"]);
+
+        let mkv = &mount(&r, "", "mkv/")["results"]["user"];
+        assert_eq!(names(&mkv["capabilities"]), ["unsharable"], "unsharable masks share");
+        assert_eq!(mkv["sharing"], "refused");
+        // `granted_below` summarises the rules as written; the verdict above is what holds.
+        assert_eq!(names(&mkv["granted_below"]), ["share"]);
+        assert_eq!(mkv["unsharable_below"], true);
+
+        let secret = &mount(&r, "", "secret/")["results"]["user"];
+        assert_eq!(secret["sharing"], "owner_only");
+        assert_eq!(secret["unsharable_below"], true);
+        assert!(!names(&secret["granted_below"]).contains(&"unsharable".to_string()));
+        assert_eq!(grp["unsharable_below"], false);
     }
 
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]

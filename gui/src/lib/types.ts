@@ -2709,6 +2709,15 @@ export interface PermissionMountResult {
   granted_below: string[];
   /** A `groups`/`scopes`-qualified rule applies under the mount. */
   conditional: boolean;
+  /**
+   * How the session may share objects at the mount path (T586): `unrestricted`
+   * (root, or `admin` with no `unsharable`), `refused` (`unsharable` applies,
+   * owner included), `delegated` (`share`: objects it does not own too),
+   * `owner_only` (its own objects) or `none` (mount unreachable).
+   */
+  sharing?: "unrestricted" | "refused" | "delegated" | "owner_only" | "none";
+  /** Some ungated rule under the mount carries `unsharable`. */
+  unsharable_below?: boolean;
   rules: PermissionRule[];
 }
 
