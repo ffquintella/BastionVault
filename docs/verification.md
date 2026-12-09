@@ -160,7 +160,7 @@ rules out of ten (T124), and generated shares and share overrides include
 sharing its raw path with a SQL rule, because `Policy::init` refuses that
 combination. `capability_bit_layout_matches_core` pins every `Capability` to
 its `bv-policy-core` constant, including `CAP_SQL_ALL`, `CAP_SHARE_ALL` and `CAP_PROBE_ONLY`.
-The generators do not draw `share` or `unsharable` (T586); `share_granted`, which
+The generators do not draw `share` or `unsharable` (T588); `share_granted`, which
 reads them, is unit-tested in `bv-policy-core` and has no harness of its own.
 `ACL::new` files `unsharable` apart from the rules `decide` sees
 (`ACL::unsharable_rules`), so in production the core only ever meets `share`;

@@ -304,7 +304,7 @@ describe("PermissionValidatorPage", () => {
     expect(screen.getByText("From identity groups: p-group")).toBeInTheDocument();
   });
 
-  it("shows the sharing verdict: delegated, refused and refused below (T586)", async () => {
+  it("shows the sharing verdict: delegated, refused and refused below (T588)", async () => {
     const profiles = { user: { operable: true, via: "binding", evaluated_policies: ["p-user"], missing_policies: [] } };
     const mount = (path: string, user: unknown) => ({
       path,

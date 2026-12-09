@@ -242,7 +242,7 @@ hint when the policy meta tag is missing.
 Decisions:
 - A sharee cannot re-share — share creation is gated on the target's
   owner, an `admin` token, or a policy that grants `share` on the target's
-  path (T586, below); a share never conveys `share`.
+  path (T588, below); a share never conveys `share`.
 - `delete` propagates: `cascade_delete_target` clears every share on a
   target when the target itself is deleted, including group shares.
 - GUI flow: per-target Sharing tab on Resources / KV / Files pages,
@@ -257,7 +257,7 @@ Decisions:
   `identity/sharing/for-me` when `list_files` is denied, which is what
   makes a shared file reachable for a grantee who owns nothing.
 
-#### Delegated and refused sharing: `share` and `unsharable` (T586)
+#### Delegated and refused sharing: `share` and `unsharable` (T588)
 
 Two policy capabilities decide who may create and manage shares, read off the
 caller's own ACL on the target's policy path (`<ns>/` prefixed in a namespace):
@@ -389,7 +389,7 @@ owner/share stores the same way.
 | 12 | File-resource sharing GUI: Sharing tab + Share action on the Files page, `file` kind on `/sharing`, share-pointer fallback for grantees | Done |
 | 13 | One GUI sharing surface (`ObjectSharingCard`) behind all four kinds; group grantees revocable everywhere | Done |
 | 14 | GUI grant form offers identity-group grantees (user group / app group) on every kind, not only asset groups | Done |
-| 15 | `share` / `unsharable` policy capabilities: delegated and refused sharing (T586) | Done (API, policy builder, permission validator; the per-object Sharing panels still open only for owners) |
+| 15 | `share` / `unsharable` policy capabilities: delegated and refused sharing (T588) | Done (API, policy builder, permission validator; the per-object Sharing panels still open only for owners) |
 
 Phases 1–6 deliver the two baseline roles the operator asked for
 (`standard-user-readonly` and `secret-author`).
@@ -443,7 +443,7 @@ kind — present in the store, the evaluator and the cascade-delete path
 since the file-resource work — is now surfaced in the GUI too (Phase
 12), so all four kinds are shareable from the desktop app.
 
-Phase 15 (T586) adds the `share` and `unsharable` policy capabilities
+Phase 15 (T588) adds the `share` and `unsharable` policy capabilities
 (§5, "Delegated and refused sharing"): `PolicyStore::share_authority` and
 `policy::share_authority::decide_share` replace the owner-only check of
 `identity/sharing/by-target/...`. Tests: `bv-policy-core` `decide` tests,

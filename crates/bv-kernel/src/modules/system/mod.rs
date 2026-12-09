@@ -3935,7 +3935,7 @@ impl SystemBackend {
                     }
                 }
 
-                // `share` (T586) has no `Operation` either; a scope-gated grant
+                // `share` (T588) has no `Operation` either; a scope-gated grant
                 // is re-judged with the target's owner, groups and shares, and
                 // an applying `unsharable` or `deny` withholds it.
                 if caps.iter().any(|c| c == "share") {

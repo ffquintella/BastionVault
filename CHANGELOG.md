@@ -65,12 +65,12 @@ EXAMPLE ENTRY:
 
 #### Secrets page
 
-- **Browse KV secrets as a collapsible folder tree, see at a glance who owns each secret and whether it is shared, tag secrets and search them by name or tag** (T585, S23)
+- **Browse KV secrets as a collapsible folder tree, see at a glance who owns each secret and whether it is shared, tag secrets and search them by name or tag** (T587, S23)
   -- Folders open and close in place and load on first open; each secret shows an owner icon (you / someone else / unowned) and a shared-or-private icon. Tags are added in the secret's detail panel (or when creating it) and stored on the KV v2 secret's metadata through `write` on `metadata/<name>` with a `tags` list — trimmed, lower-cased, deduplicated, at most 32 tags of 48 characters; they never create a version. The search box matches the secret's path (folder names included) and its tags, and opens the folders that lead to a match; clicking a tag in the tree searches for it. KV v1 mounts have no metadata record, so tags are offered on KV v2 only.
 
 #### Sharing: `share` and `unsharable` policy capabilities
 
-- **Grant `share` on a path to let a principal share the KV secrets, resources and files under it that it does not own, and `unsharable` to refuse every new share there, the owner's included** (T586, S33, S44, S124)
+- **Grant `share` on a path to let a principal share the KV secrets, resources and files under it that it does not own, and `unsharable` to refuse every new share there, the owner's included** (T588, S33, S44, S124)
   -- A `share` holder may list, read, revoke and grant shares on targets under the rule's path only, and grant only the capabilities it holds on the target itself (`read`, `list`, `update`, `delete`, `create`, `connect`, `sql_*`); `share` grants no read or write of its own, is never conveyed by a share (no re-sharing) and does not delegate asset-group shares. `unsharable` makes `identity/sharing/by-target/...` refuse a new or changed share with a 403 naming the policy path, for the owner, an `admin` token and a `share` holder alike, and wins over `share` and ownership wherever its rule matches; an `unsharable`-only rule hides no broader grant. Existing shares are kept and keep working, and owners and administrators can still list and revoke them; root is bound by neither, as by `deny`. The policy builder offers both as a "Sharing" chip group, and the Permission Validator reports a per-mount `sharing` verdict (`unrestricted`, `refused`, `delegated`, `owner_only`) and `unsharable_below`. Upgrade note: a node older than this release refuses a whole policy naming either capability, so write one only once every node is upgraded; no write gate enforces this. The desktop app's Sharing panels still open for owners only, so a `share` holder grants through the API or CLI.
 
 #### Hiqlite cluster TLS: post-quantum-only key exchange
@@ -554,6 +554,16 @@ EXAMPLE ENTRY:
 - Store lease records as format version 1, which adds the lease's max_ttl and its revoke state: records written by earlier versions load unchanged and are rewritten on their next update, and an older server reading a new record ignores the new fields. (T62, S13)
 
 ### Fixed
+
+#### GUI packaging: pin the Tauri npm packages to the published crate minors
+
+- **`make package` / `make gui-windows-msi` no longer abort with "Found version mismatched Tauri packages"** (T586, S30)
+  -- `gui/package.json` asked for `@tauri-apps/api` and `@tauri-apps/plugin-dialog` as `^2`, so npm resolved 2.13.0 and 2.9.0 while the workspace stays on `tauri` 2.12.7 and `tauri-plugin-dialog` 2.8.4; Tauri's bundler requires major/minor parity between each npm package and its Rust crate and refuses to build otherwise. Both npm packages are now `~`-pinned to the minor the crate side resolves to (`~2.12.5`, `~2.8.4`); `@tauri-apps/plugin-shell` was already in step and is unchanged. The Rust side cannot simply be raised one crate at a time — `tauri` 2.13.0 needs `tauri-utils ~2.11.0` while `tauri-plugin-dialog` 2.8.4 pins it to `~2.10.4` through `tauri-plugin` — so moving up means bumping the whole Tauri family together and rebuilding the GUI bundle to verify it. Until then, a bare `^2` on the npm side lets it run ahead again.
+
+#### Windows CLI packaging: find the WiX 3.x toolset without a separate install
+
+- **`make package` on Windows now reuses the WiX 3.14 toolset Tauri's bundler downloads for the GUI `.msi` instead of failing with "WiX 'candle' not found"** (T585, S30)
+  -- `candle`/`light` are rarely on PATH: WiX 3.x has no winget or dotnet-tool package, and the WiX 4+ `wix` CLI that does cannot read the v3 schema `installers/cli/msi/bvault.wxs` keeps for the off-Windows `wixl` path. `CANDLE`/`LIGHT` now resolve in order — explicit override, PATH, `%LOCALAPPDATA%\tauri\WixTools314`, bare name — so a box that has built the GUI installer once needs no second WiX, and the preflight error names that route. Paths are quoted, so a `%LOCALAPPDATA%` containing spaces works. The `.wxs` and the `wixl` path are unchanged.
 
 #### Permission Validator: a share-only grant is no longer shown as access
 

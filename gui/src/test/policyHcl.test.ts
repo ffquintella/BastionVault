@@ -279,7 +279,7 @@ describe("policyHcl — capability set", () => {
   });
 });
 
-describe("policyHcl — sharing capabilities (T586)", () => {
+describe("policyHcl — sharing capabilities (T588)", () => {
   const lint = (hcl: string) => lintPolicyModel(parsePolicyHcl(hcl).model);
 
   it("accepts share and unsharable, last in the server's canonical order", () => {

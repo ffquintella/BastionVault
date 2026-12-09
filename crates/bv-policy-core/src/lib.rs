@@ -129,11 +129,11 @@ pub const CAP_SQL_ALL: u32 = CAP_SQL_SELECT
     | CAP_SQL_SCRIPT;
 
 /// `share` — the caller may create and manage shares of the targets under
-/// the path without owning them (T586, features/per-user-scoping.md §5).
+/// the path without owning them (T588, features/per-user-scoping.md §5).
 /// Probe-only: no [`Op`] requires it, and nothing implies it.
 pub const CAP_SHARE: u32 = 1 << 21;
 /// `unsharable` — a caller holding it may not create or change a share on
-/// the targets under the path, their owner included (T586). Wins over
+/// the targets under the path, their owner included (T588). Wins over
 /// [`CAP_SHARE`] ([`share_granted`]). Probe-only, like `share`.
 pub const CAP_UNSHARABLE: u32 = 1 << 22;
 

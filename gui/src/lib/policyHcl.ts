@@ -41,7 +41,7 @@ export const CAPABILITIES = [
 export type Capability = (typeof CAPABILITIES)[number];
 
 /**
- * The sharing capabilities (T586, features/per-user-scoping.md §5): `share`
+ * The sharing capabilities (T588, features/per-user-scoping.md §5): `share`
  * lets a caller manage the shares of objects it does not own under the rule's
  * path; `unsharable` refuses every new or changed share there, the owner's
  * included, and wins over `share`. Neither grants a read or a write.
@@ -896,7 +896,7 @@ function selectWinner(rules: ClassifiedRule[], target: string): ClassifiedRule |
 }
 
 /**
- * Mirrors `ACL::new` (T586): `unsharable` is kept apart from the rules that
+ * Mirrors `ACL::new` (T588): `unsharable` is kept apart from the rules that
  * govern a path, so a rule carrying only `unsharable` never wins precedence
  * (it would hide a broader rule's grants), and it applies on every path it
  * matches, however specific the winning rule is.

@@ -876,7 +876,7 @@ Response (abridged):
   listed for the session. `rules` are the ACL's rules that can govern a path
   under the mount; `granted_below` summarises their ungated grants and is not a
   verdict. `conditional` marks a `groups`/`scopes` rule, which applies per
-  object. `sharing` (T586) is the mount path's sharing verdict:
+  object. `sharing` (T588) is the mount path's sharing verdict:
   `unrestricted`, `refused` (`unsharable`), `delegated` (`share`),
   `owner_only`, or `none` when unreachable; `unsharable_below` flags an
   ungated `unsharable` rule under the mount.
@@ -1151,7 +1151,7 @@ Put body:
 - `target_kind`: `kv-secret` | `resource` | `asset-group` | `file`.
 
 Who may call these (`by-target` routes), besides the route's own ACL check
-(T586, `features/per-user-scoping.md` §5):
+(T588, `features/per-user-scoping.md` §5):
 
 - **Root** — always.
 - **The target's owner, or a token carrying the `admin` policy** — list, read,

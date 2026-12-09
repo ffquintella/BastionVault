@@ -1034,7 +1034,7 @@ impl IdentityBackendInner {
     }
 
     /// Authorize the caller to `action` the shares of `(kind, target_path)`
-    /// (T586, `policy::share_authority`). Root passes; a rule carrying
+    /// (T588, `policy::share_authority`). Root passes; a rule carrying
     /// `unsharable` on the target refuses every grant, the owner's and an
     /// `admin` token's included, but never listing or revoking; the owner and
     /// an `admin` token pass; a caller whose policy grants `share` on the
@@ -1500,7 +1500,7 @@ impl IdentityBackendInner {
             ShareGranteeKind::parse(&grantee_kind_str).ok_or_else(|| bv_error_string!("invalid grantee_kind"))?;
 
         // A `share` holder that does not own the target grants only what it
-        // holds there itself (T586); owners and administrators are unbounded.
+        // holds there itself (T588); owners and administrators are unbounded.
         let decision = self.require_share_admin(req, kind, &target_path, ShareAction::Grant).await?;
         if let ShareDecision::Delegated { held, acl_path } = &decision {
             let requested = share_store::normalize_capabilities(kind, capabilities.clone())?;

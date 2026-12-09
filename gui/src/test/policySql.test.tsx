@@ -34,7 +34,7 @@ beforeEach(() => {
 describe("capability sets", () => {
   it("keeps the ten generic capabilities and adds the eleven SQL ones to the accepted set", () => {
     expect(CAPABILITIES).toHaveLength(10);
-    // + `share` / `unsharable` (T586).
+    // + `share` / `unsharable` (T588).
     expect(ALL_CAPABILITIES).toHaveLength(23);
     for (const c of SQL_CAPABILITIES) expect(ALL_CAPABILITIES).toContain(c);
   });

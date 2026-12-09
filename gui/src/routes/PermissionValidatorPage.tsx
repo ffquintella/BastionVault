@@ -75,7 +75,7 @@ function capVariant(cap: string): "success" | "warning" | "error" | "info" | "ne
   }
 }
 
-/** The `sharing` verdict (T586), as a badge; nothing for the plain owner-only case. */
+/** The `sharing` verdict (T588), as a badge; nothing for the plain owner-only case. */
 const SHARING_BADGES: Record<string, { variant: "success" | "warning" | "error" | "info" | "neutral"; label: string; title: string }> = {
   unrestricted: { variant: "info", label: "shares any object", title: "Root, or an administrator: may share any object here" },
   delegated: {

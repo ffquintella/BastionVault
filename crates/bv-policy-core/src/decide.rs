@@ -475,7 +475,7 @@ mod tests {
         assert_eq!(ALL_SQL.count_ones(), 11);
         assert_eq!(ALL_SQL & ((CAP_CONNECT << 1) - 1), 0);
         // The public masks T9 is stated over are exactly these bits, plus the
-        // sharing pair above them (T586).
+        // sharing pair above them (T588).
         assert_eq!(crate::CAP_SQL_ALL, ALL_SQL);
         assert_eq!(crate::CAP_PROBE_ONLY, ALL_SQL | CAP_CONNECT | crate::CAP_SHARE_ALL);
         for op in PLAIN_OPS {
@@ -599,7 +599,7 @@ mod tests {
         }
     }
 
-    // ── Sharing capabilities (T586, features/per-user-scoping.md §5) ────
+    // ── Sharing capabilities (T588, features/per-user-scoping.md §5) ────
 
     /// `share`, `unsharable` and both together.
     const SHARE_SETS: [u32; 3] = [crate::CAP_SHARE, crate::CAP_UNSHARABLE, crate::CAP_SHARE_ALL];

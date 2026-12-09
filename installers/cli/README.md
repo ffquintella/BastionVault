@@ -75,7 +75,10 @@ Two build paths, auto-selected by host OS:
 
 - **On Windows** — the classic path: WiX 3.x `candle`/`light` build the
   `.msi` (with the `WixUI_Minimal` license dialog) and `choco pack`
-  builds the `.nupkg`. Needs the WiX 3.x toolset on PATH and Chocolatey.
+  builds the `.nupkg`. Needs Chocolatey, plus a WiX 3.x toolset — found on
+  PATH, or reused from `%LOCALAPPDATA%\tauri\WixTools314`, the copy Tauri's
+  bundler downloads the first time the GUI `.msi` is built. `CANDLE=` and
+  `LIGHT=` override both.
 - **On macOS / Linux (Docker)** — `cross` compiles `bvault.exe` for
   `x86_64-pc-windows-gnu` in a container, then [`wixl`
   (msitools)](https://gitlab.gnome.org/GNOME/msitools) links the `.msi`

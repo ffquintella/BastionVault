@@ -213,7 +213,7 @@ pub(crate) fn names_no_secret(router: &Router, path: &str) -> bool {
 }
 
 /// The ACL paths of the KV secret whose owner and share key is `key`
-/// (`<mount><name>`, T499), for the sharing capabilities (T586): `primary` is
+/// (`<mount><name>`, T499), for the sharing capabilities (T588): `primary` is
 /// where its data is read and written (`<mount>data/<name>` on kv-v2), and
 /// `forms` every path that names it (kv-v2 also `<mount><name>` and
 /// `<mount>metadata/<name>`). `None` when no KV mount serves `key`.
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(v2("prod/x").unwrap().name_at(), 7);
     }
 
-    /// The sharing capabilities read a secret's own policy paths (T586): the
+    /// The sharing capabilities read a secret's own policy paths (T588): the
     /// data path, and on kv-v2 every form that names the secret.
     #[test]
     fn a_share_key_maps_to_the_secrets_own_policy_paths() {

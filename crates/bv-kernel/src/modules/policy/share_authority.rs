@@ -1,4 +1,4 @@
-//! Who may create and manage the shares of a target (T586,
+//! Who may create and manage the shares of a target (T588,
 //! features/per-user-scoping.md §5, "Delegated and refused sharing").
 //!
 //! `share` lets a caller manage the shares of targets it does not own, under

@@ -86,7 +86,7 @@ refused can be traced to the user, to the machine, or to the intersection.
   mount verdict (`capabilities`) counts ungated rules only (`ACL::capabilities_ungated`):
   a probe is a LIST, which skips a scoped rule's gate, so what only a share or
   group grants is reported as `conditional_capabilities` (T582).
-- **Sharing (T586).** `share` and `unsharable` are listed with the other
+- **Sharing (T588).** `share` and `unsharable` are listed with the other
   capabilities, `unsharable` hiding `share` where both apply. `sharing` is the
   mount path's verdict: `unrestricted` (root, or `admin` with no
   `unsharable`), `refused` (`unsharable`: no new share, owner included),
@@ -199,7 +199,7 @@ response shapes.
 | 2 | GUI page, Tauri commands `permission_report_options` / `permission_report` | Complete |
 | 3 | AppRole subject (T580): `subject_type: "approle"`, `approle_mounts`, optional `machine_id`, GUI subject selector | Complete |
 | 4 | SSO subject (T584): `subject_type: "sso"`, `sso_mounts`, directory picker in the GUI | Complete |
-| 5 | Sharing verdict (T586): `sharing`, `unsharable_below`, the `share` / `unsharable` capabilities | Complete |
+| 5 | Sharing verdict (T588): `sharing`, `unsharable_below`, the `share` / `unsharable` capabilities | Complete |
 
 - Rust tests: `bv-kernel` `modules::system::permission_report::tests` (user,
   group policies, deny precedence, user+machine intersection, pending and
@@ -211,7 +211,7 @@ response shapes.
   machine and effective sessions with bound, unbound and pending machines (T580);
   SSO role plus assigned policies, no group expansion, a principal without a
   directory record, explicit errors and the directory and role `read` gates (T584);
-  the sharing verdict and `unsharable` winning over `share` (T586))
+  the sharing verdict and `unsharable` winning over `share` (T588))
   and `policy::acl::rules_under_mount_tests`;
   `bv-auth-userpass` `login_token_policies_tests`.
 - GUI test: `gui/src/routes/PermissionValidatorPage.test.tsx`.

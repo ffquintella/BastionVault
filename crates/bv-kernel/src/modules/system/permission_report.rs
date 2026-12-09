@@ -1147,11 +1147,11 @@ fn machine_session_profile(name: &'static str, session: &Value, spiffe_id: &str,
     Profile { name, auth, binding_ns, child_visible, refused: refused.or(namespace_refusal).or(root_refusal) }
 }
 
-/// How a session may share the objects at a mount path (T586), from its
+/// How a session may share the objects at a mount path (T588), from its
 /// ungated verdict there: `unrestricted` (the root ACL, or `admin` with no
 /// `unsharable`), `refused` (`unsharable` applies: no new share, the owner's
 /// included), `delegated` (`share`: objects it does not own too, bounded to
-/// what it holds) or `owner_only` (its own objects, as before T586).
+/// what it holds) or `owner_only` (its own objects, as before T588).
 fn sharing_verdict(acl: &ACL, admin: bool, verdict: &[String]) -> &'static str {
     if acl.root {
         "unrestricted"
@@ -1166,7 +1166,7 @@ fn sharing_verdict(acl: &ACL, admin: bool, verdict: &[String]) -> &'static str {
     }
 }
 
-/// Capabilities that grant something: not `deny`, not `unsharable` (T586).
+/// Capabilities that grant something: not `deny`, not `unsharable` (T588).
 fn is_grant(cap: &str) -> bool {
     cap != "deny" && cap != "unsharable"
 }
@@ -1431,7 +1431,7 @@ mod tests {
         assert!(!names(&res["conditional_capabilities"]).contains(&"read".to_string()));
     }
 
-    /// `share` and `unsharable` (T586) are listed in canonical order and
+    /// `share` and `unsharable` (T588) are listed in canonical order and
     /// decide the mount's `sharing` verdict, `unsharable` winning over
     /// `share`; neither counts as a grant below the mount.
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]

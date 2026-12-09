@@ -1,4 +1,4 @@
-//! The `share` and `unsharable` policy capabilities (T586): who may create and
+//! The `share` and `unsharable` policy capabilities (T588): who may create and
 //! manage the shares of a KV secret, through real tokens and the share API.
 
 use std::sync::Arc;

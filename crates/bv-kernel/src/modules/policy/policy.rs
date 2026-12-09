@@ -237,7 +237,7 @@ pub enum Capability {
     #[strum(to_string = "sql_script")]
     #[serde(rename = "sql_script")]
     SqlScript = 1 << 20,
-    // Sharing capabilities (T586, features/per-user-scoping.md §5). Probe-only
+    // Sharing capabilities (T588, features/per-user-scoping.md §5). Probe-only
     // like `connect`: no request operation requires one, no old-style
     // `policy = ...` expands to one, and neither implies a read or a write.
     // `unsharable` wins over `share` (`bv_policy_core::share_granted`).
@@ -740,7 +740,7 @@ pub fn to_granting_capabilities(value: u32) -> Vec<String> {
         return ret;
     }
 
-    // `unsharable` wins over `share` (T586), so a bitmap carrying both lists
+    // `unsharable` wins over `share` (T588), so a bitmap carrying both lists
     // only `unsharable`: the list never names a grant that does not hold.
     let unsharable = value & Capability::Unsharable.to_bits() != 0;
     for cap in Capability::iter() {
@@ -1006,7 +1006,7 @@ mod mod_policy_tests {
         assert!(!Capability::Connect.is_sql() && !Capability::Read.is_sql() && !Capability::Sudo.is_sql());
     }
 
-    // ── Sharing capabilities (T586) ─────────────────────────────────────
+    // ── Sharing capabilities (T588) ─────────────────────────────────────
 
     #[test]
     fn sharing_capabilities_have_their_names_and_the_next_free_bits() {
@@ -1041,7 +1041,7 @@ mod mod_policy_tests {
         assert_eq!(team.permissions.capabilities_bitmap & !plain, 0);
     }
 
-    /// Stored policies written before T586 keep parsing to the same bitmap,
+    /// Stored policies written before T588 keep parsing to the same bitmap,
     /// and an old-style `policy = "..."` never expands to a sharing capability.
     #[test]
     fn existing_policies_parse_unchanged_and_old_style_implies_no_sharing() {

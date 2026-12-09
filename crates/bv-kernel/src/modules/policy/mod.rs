@@ -32,7 +32,7 @@ mod core_bridge;
 mod sql_privileges;
 // The rolling-upgrade write gate for `sql_*` (features/sql-browser.md §13).
 pub mod sql_write_gate;
-// Who may create and manage the shares of a target: `share` / `unsharable` (T586).
+// Who may create and manage the shares of a target: `share` / `unsharable` (T588).
 pub mod share_authority;
 pub use share_authority::{ShareAction, ShareAuthority, ShareDecision};
 // Transfer import routes authorized as the item they write (T494).

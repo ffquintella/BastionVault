@@ -96,7 +96,7 @@ pub struct ACL {
     /// reason as `grouped_rules`: merging would break the per-rule
     /// filter.
     pub scoped_rules: Vec<ScopedRule>,
-    /// Rules carrying `unsharable` (T586), kept out of the tries and the
+    /// Rules carrying `unsharable` (T588), kept out of the tries and the
     /// layers: it restricts sharing only, so it must never govern a path (an
     /// `unsharable`-only rule would hide a broader rule's grants), and it
     /// applies on every path its rule matches, however specific another is.
@@ -129,7 +129,7 @@ pub struct ScopedRule {
     pub permissions: Permissions,
 }
 
-/// One rule carrying `unsharable` (T586): its shape, its gate (`groups`
+/// One rule carrying `unsharable` (T588): its shape, its gate (`groups`
 /// first, then `scopes`, as `ACL::new` files a rule carrying both) and the
 /// policy that wrote it.
 #[derive(Debug, Clone, Default)]
@@ -782,7 +782,7 @@ impl ACL {
     }
 
     /// [`Capability::Unsharable`]'s bit when an `unsharable` rule applies to
-    /// `req` (T586), else 0: its shape matches `req.path` and its gate passes,
+    /// `req` (T588), else 0: its shape matches `req.path` and its gate passes,
     /// a LIST waiving the gate as `decide` does. Never on the root ACL.
     pub fn unsharable_bit(&self, req: &Request) -> u32 {
         if self.root {
@@ -1322,7 +1322,7 @@ fn granting_policy_names(perm: &Permissions) -> Vec<String> {
 
 /// Does a probed `bitmap` grant `capability`? Its own bit, except `share`,
 /// which `unsharable` (and `deny`) withhold: `bv_policy_core::share_granted`
-/// (T586). The callers test `deny` themselves for every other capability.
+/// (T588). The callers test `deny` themselves for every other capability.
 pub(crate) fn bitmap_grants(bitmap: u32, capability: Capability) -> bool {
     match capability {
         Capability::Share => bv_policy_core::share_granted(bitmap),
@@ -2984,7 +2984,7 @@ path "secret/data/docker/hub/*" { capabilities = ["read"] }
         assert!(!acl.explain_capability("resources/secrets/segdc1vhm0004/", Capability::Read).allowed,);
     }
 
-    // ── `share` / `unsharable` (T586) ──────────────────────────────────
+    // ── `share` / `unsharable` (T588) ──────────────────────────────────
 
     fn acl_from(policies: &[(&str, &str)]) -> ACL {
         let parsed: Vec<Arc<Policy>> =
