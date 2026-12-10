@@ -316,7 +316,7 @@ cron = "0.17"
 # `features/plugin-system.md`. We disable the cranelift parallel feature
 # to keep the dep tree small; cache + pooling-allocator are off until the
 # plugin system actually needs them.
-wasmtime = { version = "46", default-features = false, features = ["cranelift", "runtime", "wat", "async"] }
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "wat", "async"] }
 # PKI Secret Engine (Phase 1): pure-Rust X.509 + CRL stack. `rcgen`
 # handles DER encoding for certs / CSRs / CRLs and provides a `SigningKey`
 # trait we plug post-quantum signers into in Phase 2. We use the default

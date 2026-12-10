@@ -253,7 +253,7 @@ cms = { version = "0.2", default-features = false, features = ["alloc", "pem", "
 # (`plugin_apps.rs`): the `bvx.api_request` / `bvx.net_http` host imports
 # await backend dispatch / HTTPS, so the store is driven with
 # `call_async` / `func_wrap_async` (same pattern as the server runtime).
-wasmtime = { version = "46", default-features = false, features = ["cranelift", "runtime", "async"] }
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "async"] }
 # Used by `plugin_hooks::HookError` for `#[derive(Error)]`. Other GUI
 # error types historically `impl Display` by hand; the hook runner
 # has enough variants that the macro saves a meaningful chunk of
