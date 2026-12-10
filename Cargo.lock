@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-plugin-testkit"
-version = "0.41.6"
+version = "0.41.7"
 dependencies = [
  "base64 0.23.1",
  "serde_json",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "bv-auth-audit"
-version = "0.41.5"
+version = "0.41.6"
 dependencies = [
  "async-trait",
  "bv-errors",
@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "bv-auth-oidc"
-version = "0.41.8"
+version = "0.41.9"
 dependencies = [
  "async-trait",
  "bv-auth-audit",
@@ -1723,7 +1723,7 @@ dependencies = [
 
 [[package]]
 name = "bv-auth-saml"
-version = "0.41.8"
+version = "0.41.9"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1797,7 +1797,7 @@ dependencies = [
 
 [[package]]
 name = "bv-client"
-version = "0.42.7"
+version = "0.42.8"
 dependencies = [
  "async-trait",
  "bv_plugin_surface",
@@ -1827,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "bv-core"
-version = "0.42.9"
+version = "0.42.10"
 dependencies = [
  "aes-gcm 0.11.1",
  "arc-swap",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "bv-engine-kv"
-version = "0.41.4"
+version = "0.41.5"
 dependencies = [
  "async-trait",
  "bv-context",
@@ -2104,7 +2104,7 @@ dependencies = [
 
 [[package]]
 name = "bv-engine-resource"
-version = "0.43.9"
+version = "0.43.10"
 dependencies = [
  "async-trait",
  "base32",
@@ -2323,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "bv-kernel"
-version = "0.42.13"
+version = "0.42.14"
 dependencies = [
  "actix-rt",
  "arc-swap",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "bv-kernel-api"
-version = "0.42.6"
+version = "0.42.7"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "bv-logical"
-version = "0.42.6"
+version = "0.42.7"
 dependencies = [
  "actix-rt",
  "async-trait",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "bv-mcp"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "bv-policy-core"
-version = "0.42.2"
+version = "0.42.3"
 
 [[package]]
 name = "bv-server"
