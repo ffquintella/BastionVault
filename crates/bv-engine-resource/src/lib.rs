@@ -16,6 +16,7 @@
 pub mod agent_access;
 pub mod agent_limits;
 mod agent_session;
+pub mod agent_sql;
 pub mod agent_ssh;
 pub mod agent_web;
 pub mod connect_clipboard;
@@ -431,6 +432,8 @@ impl ResourceBackend {
         let h_cfg_effective = self.inner.clone();
         let h_agent_ssh_exec = self.inner.clone();
         let h_agent_web_fetch = self.inner.clone();
+        let h_agent_sql_query = self.inner.clone();
+        let h_agent_sql_delegate = self.inner.clone();
         let h_sql_privileges = self.inner.clone();
 
         let backend = new_logical_backend!({
@@ -1057,6 +1060,79 @@ impl ResourceBackend {
                     help: "Fetch one page of a web resource with GET or HEAD over a vault-brokered HTTPS session \
                            (MCP bv_resource_web_fetch only). Returns status, content type and capped, \
                            credential-scrubbed, sanitized page text; never a cookie, header or session URL."
+                },
+                {
+                    // MCP SQL (features/mcp-sql.md §4, §10): answers only the MCP
+                    // dispatcher, not in the `default` policy. See agent_sql/.
+                    pattern: r"v2/connect/agent/sql/query$",
+                    fields: {
+                        "resource": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Database resource name."
+                        },
+                        "profile_id": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Connection-profile id of an sql profile with agent_access = allow."
+                        },
+                        "sql": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "The operator-confirmed SQL text."
+                        },
+                        "timeout_secs": {
+                            field_type: FieldType::Int,
+                            required: false,
+                            description: "Call budget in seconds, at most mcp.brokered_sessions.call_timeout_secs."
+                        },
+                        "connect_ticket": {
+                            field_type: FieldType::SecretStr,
+                            required: false,
+                            description: "The operator's connect MFA ticket for this one call. Required for an \
+                                          MFA-gated profile."
+                        },
+                        "operator_delegation": {
+                            field_type: FieldType::SecretStr,
+                            required: false,
+                            description: "The operator's delegation for this one call, relayed by the gatekeeper. \
+                                          Required."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_agent_sql_query.handle_agent_sql_query}
+                    ],
+                    help: "Run one confirmed SQL text on a database resource through the SQL browser plugin, as the \
+                           operator who confirmed it (MCP bv_resource_sql_query only). Returns capped, \
+                           credential-scrubbed, sanitized rows."
+                },
+                {
+                    // The operator's delegation for one SQL call
+                    // (features/mcp-sql.md §5), minted with the operator's own
+                    // session by the local gatekeeper. Not in `default`.
+                    pattern: r"v2/connect/agent/sql/delegate$",
+                    fields: {
+                        "resource": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Database resource name."
+                        },
+                        "profile_id": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Connection-profile id the call uses."
+                        },
+                        "mcp_call": {
+                            field_type: FieldType::Map,
+                            required: true,
+                            description: "{pairing_id, tool, args_hash} of the one call this delegation is for."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_agent_sql_delegate.handle_agent_sql_delegate}
+                    ],
+                    help: "Lend the calling operator's identity to one confirmed MCP SQL call. Returns a single-use, \
+                           60-second ticket bound to that call."
                 },
                 {
                     // The SQL browser's privilege chips (features/sql-browser.md
@@ -1808,6 +1884,10 @@ impl ResourceBackendInner {
         let mut op = if previous.is_some() { "update" } else { "create" };
         let mut changed_fields = diff_field_names(previous.as_ref(), &body);
 
+        // The resource tier of the MCP opt-ins (`features/mcp-sql.md` §3): a
+        // strict boolean, refused rather than stored when malformed.
+        agent_access::validate_resource_on_write(&body).map_err(agent_refusal_error)?;
+
         // MCP brokered sessions (`features/mcp-brokered-sessions.md` §12): a
         // profile that turns `agent_access` on needs the type's consent and
         // its protocol's static requirements. Only new or changed profiles
@@ -2177,6 +2257,7 @@ impl ResourceBackendInner {
         let meta = &plan.bundle.meta;
         let type_id = meta.get("type").and_then(Value::as_str).unwrap_or_default();
 
+        agent_access::validate_resource_on_write(meta).map_err(agent_refusal_error)?;
         // `previous = None`: every profile is new to this namespace.
         if agent_access::write_needs_type_check(None, meta) {
             let types = type_config::effective_type_config(self.core.as_ref(), req).await.map_err(|e| match e {

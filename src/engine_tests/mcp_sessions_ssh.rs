@@ -252,6 +252,7 @@ mod mod_test {
             let resource = json!({
                 "type": "server",
                 "ip_address": "127.0.0.1",
+                "mcp_enabled": true,
                 "connection_profiles": [profile(&server.host_key_fingerprint(), server.addr().port())],
             });
             ns_write(&core, &root, ns, "resources/resources/web-01", resource).await;
@@ -343,7 +344,13 @@ mod mod_test {
         /// Replace web-01's only profile; `ok` is whether the write must
         /// succeed.
         async fn write_profile(&self, profile: Value, ok: bool) -> Result<Option<crate::logical::Response>, RvError> {
-            let resource = json!({ "type": "server", "ip_address": "127.0.0.1", "connection_profiles": [profile] });
+            let resource = json!({
+                "type": "server", "ip_address": "127.0.0.1", "mcp_enabled": true, "connection_profiles": [profile],
+            });
+            self.write_resource(resource, ok).await
+        }
+
+        async fn write_resource(&self, resource: Value, ok: bool) -> Result<Option<crate::logical::Response>, RvError> {
             if self.ns.is_empty() {
                 return test_write_api(self.core.as_ref(), &self.root, "resources/resources/web-01", ok, obj(resource))
                     .await;
@@ -629,6 +636,24 @@ mod mod_test {
         let allow = obj(json!({ "server": { "connect": { "agent_sessions_max": "allow" } } }));
         let _ = test_write_api(rig.core.as_ref(), &rig.root, "resources/config/types", true, allow).await;
 
+        // The resource tier (features/mcp-sql.md §3): absent or false denies
+        // every protocol, and a value that is not a boolean is never stored.
+        for flag in [Value::Null, json!(false)] {
+            let resource = json!({
+                "type": "server", "ip_address": "127.0.0.1", "mcp_enabled": flag,
+                "connection_profiles": [rig.default_profile()],
+            });
+            rig.write_resource(resource, true).await.unwrap();
+            assert_eq!(code(&rig.call("uptime").await), "mcp_resource_not_enabled", "{flag}");
+        }
+        let malformed = json!({
+            "type": "server", "ip_address": "127.0.0.1", "mcp_enabled": "true",
+            "connection_profiles": [rig.default_profile()],
+        });
+        let err = rig.write_resource(malformed, false).await.unwrap_err();
+        assert!(err.to_string().contains("agent_policy_invalid"), "{err}");
+        rig.write_profile(rig.default_profile(), true).await.unwrap();
+
         // An unpinned profile cannot even be saved with agent access.
         let mut p = rig.default_profile();
         p.as_object_mut().unwrap().remove("host_key_pin");
@@ -668,8 +693,9 @@ mod mod_test {
         rig.install_env(enabled_settings(), true);
 
         // No connect grant on the resource: the vault's own permission denial.
-        let other =
-            json!({ "type": "server", "ip_address": "127.0.0.1", "connection_profiles": [rig.default_profile()] });
+        let other = json!({
+            "type": "server", "ip_address": "127.0.0.1", "mcp_enabled": true, "connection_profiles": [rig.default_profile()],
+        });
         let _ = test_write_api(rig.core.as_ref(), &rig.root, "resources/resources/web-02", true, obj(other)).await;
         let wide = rig.pair("agent-2", json!(["resources/secrets/*"])).await;
         let a = json!({ "resource": "web-02", "profile": "p_agent", "command": "uptime" });

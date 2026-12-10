@@ -98,6 +98,21 @@ const WEB_PROMPT = {
   },
 };
 
+const SQL_PROMPT = {
+  ...SESSION_PROMPT,
+  id: "mcp-prompt-11",
+  tool: "bv_resource_sql_query",
+  tool_description: "Run one SQL text on a database resource",
+  session: {
+    resource: "orders-db",
+    profile: "agent-rw",
+    protocol: "sql",
+    command: "DELETE FROM orders\nWHERE id = 42",
+    command_bytes: 32,
+    timeout_secs: null,
+  },
+};
+
 function calls(cmd: string) {
   return mockInvoke.mock.calls.filter((c) => c[0] === cmd);
 }
@@ -321,6 +336,23 @@ describe("McpPromptHost", () => {
     await user.click(screen.getByRole("button", { name: /run once/i }));
     await waitFor(() => expect(calls("mcp_prompt_answer")).toHaveLength(1));
     expect(calls("mcp_prompt_answer")[0][1]).toEqual({ id: "mcp-prompt-7", answer: { kind: "confirm", allow: true } });
+  });
+
+  it("shows a SQL call's whole text, says it runs as the operator, and never offers 10 minutes", async () => {
+    const user = userEvent.setup();
+    await mount();
+    send(SQL_PROMPT);
+    expect(await screen.findByText("Run SQL on orders-db, as you?")).toBeInTheDocument();
+    const box = screen.getByTestId("mcp-session-command");
+    expect(box).toHaveTextContent("DELETE FROM orders");
+    expect(box).toHaveTextContent("WHERE id = 42");
+    expect(screen.getByText("SQL — 32 bytes, 2 lines")).toBeInTheDocument();
+    expect(screen.getByText(/lends your identity to this one statement/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /allow this server for 10 min/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^deny$/i })).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: /run once/i }));
+    await waitFor(() => expect(calls("mcp_prompt_answer")).toHaveLength(1));
+    expect(calls("mcp_prompt_answer")[0][1]).toEqual({ id: "mcp-prompt-11", answer: { kind: "confirm", allow: true } });
   });
 
   it("shows a web fetch as one: the method, the whole path and the resource, deny first", async () => {

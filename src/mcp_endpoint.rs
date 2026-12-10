@@ -126,6 +126,10 @@ async fn handle_tools_call(
     // this call's arguments hash, and no other tool is handed it.
     let connect_ticket =
         is_open_world_mcp_tool(&tool).then(|| bv_mcp::jsonrpc::connect_ticket(params.get("_meta"))).flatten();
+    // The operator's delegation for a SQL call (`features/mcp-sql.md` §5),
+    // read the same way; the dispatcher routes it for that tool only.
+    let operator_delegation =
+        is_open_world_mcp_tool(&tool).then(|| bv_mcp::jsonrpc::operator_delegation(params.get("_meta"))).flatten();
 
     // The dispatcher consumes the arguments; a session tool's refusal event
     // names the resource and profile they gave.
@@ -169,6 +173,7 @@ async fn handle_tools_call(
         request_state_key: ep.request_state_key,
         single_use_guard: ep.single_use_guard,
         connect_ticket,
+        operator_delegation,
     };
 
     let timeout = if session_args.is_some() { session_call_timeout(ep.core) } else { ep.tool_timeout };
@@ -287,6 +292,7 @@ async fn audit_session_refusal(
         "bv_resource_ssh_exec" => "ssh",
         "bv_resource_web_fetch" => "web",
         "bv_resource_rdp_act" => "rdp",
+        "bv_resource_sql_query" => "sql",
         _ => "unknown",
     };
     let arg = |key: &str| args.get(key).and_then(Value::as_str).map(mcp_events::bounded_arg);

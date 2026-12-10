@@ -22,6 +22,18 @@ pub const SSH_EXEC_PATH: &str = "resources/v2/connect/agent/ssh/exec";
 /// requests this dispatcher routes, like [`SSH_EXEC_PATH`].
 pub const WEB_FETCH_PATH: &str = "resources/v2/connect/agent/web/fetch";
 
+/// The route `bv_resource_sql_query` dispatches to (`features/mcp-sql.md`
+/// §10), answering only requests this dispatcher routes.
+pub const SQL_QUERY_PATH: &str = "resources/v2/connect/agent/sql/query";
+
+/// Where the gatekeeper mints the operator's delegation ticket for one SQL
+/// call, with the operator's own session (`features/mcp-sql.md` §5).
+pub const SQL_DELEGATE_PATH: &str = "resources/v2/connect/agent/sql/delegate";
+
+/// Longest SQL text one call may carry, in bytes (`features/mcp-sql.md` §4):
+/// the operator reads all of it before it runs.
+pub const MAX_SQL_STATEMENT_BYTES: usize = 16_384;
+
 /// Longest session command, in bytes (§11 "Limits": default and ceiling).
 pub const MAX_SESSION_COMMAND_BYTES: usize = 4096;
 
@@ -54,6 +66,11 @@ pub const SSH_EXEC_RESULT_CEILING_BYTES: usize = 4 * 262_144 + 65_536;
 /// marker, carried twice and at most doubled by escaping, and the small
 /// fixed fields.
 pub const WEB_FETCH_RESULT_CEILING_BYTES: usize = 4 * 262_144 + 65_536;
+
+/// The final cap on a shaped `bv_resource_sql_query` result, by the same
+/// reckoning: rows capped at `max_output_bytes` (ceiling 256 KiB), carried in
+/// `structuredContent` and rendered once more in the text.
+pub const SQL_QUERY_RESULT_CEILING_BYTES: usize = 4 * 262_144 + 65_536;
 
 /// The route `bv_audit_read` reads: the unified audit trail.
 pub const AUDIT_EVENTS_PATH: &str = "sys/audit/events";
@@ -101,6 +118,11 @@ pub struct DispatchContext<'a> {
     /// handler redeems it against this exact call; ignored for every other
     /// tool. Never taken from `arguments`.
     pub connect_ticket: Option<&'a str>,
+    /// The operator's delegation ticket for a `bv_resource_sql_query` call
+    /// (`features/mcp-sql.md` §5), relayed in `_meta` like the MFA ticket.
+    /// Put in the routed body for that tool only; never taken from
+    /// `arguments`.
+    pub operator_delegation: Option<&'a str>,
 }
 
 /// A session tool call as the operator confirms it
@@ -116,7 +138,8 @@ pub struct SessionCall {
     /// The resource as it will be routed (one normalized segment).
     pub resource: String,
     pub profile: String,
-    /// SSH: the command, byte for byte what runs. Empty for other protocols.
+    /// SSH: the command, byte for byte what runs. SQL: the SQL text, byte for
+    /// byte what runs. Empty for other protocols.
     pub command: String,
     /// Web: the HTTP method, `GET` or `HEAD` (the default `GET` filled in).
     /// Empty for other protocols.
@@ -148,6 +171,18 @@ pub fn session_call(tool: &str, args: &Map<String, Value>) -> Result<SessionCall
             resource: text("resource"),
             profile: text("profile_id"),
             command: text("command"),
+            method: String::new(),
+            path: String::new(),
+            timeout_secs: body.get("timeout_secs").and_then(Value::as_u64),
+            args_hash: args_hash(args),
+            scope_subject,
+        }),
+        "bv_resource_sql_query" => Ok(SessionCall {
+            tool: meta.name,
+            protocol: "sql",
+            resource: text("resource"),
+            profile: text("profile_id"),
+            command: text("sql"),
             method: String::new(),
             path: String::new(),
             timeout_secs: body.get("timeout_secs").and_then(Value::as_u64),
@@ -261,6 +296,9 @@ pub(crate) async fn dispatch(
     if meta.open_world {
         if let Some(ticket) = ctx.connect_ticket {
             body.get_or_insert_with(Map::new).insert("connect_ticket".into(), Value::String(ticket.to_string()));
+        }
+        if let Some(ticket) = ctx.operator_delegation.filter(|_| tool == "bv_resource_sql_query") {
+            body.get_or_insert_with(Map::new).insert("operator_delegation".into(), Value::String(ticket.to_string()));
         }
     }
     let response =
@@ -390,6 +428,7 @@ fn shape_session_result(
     let (protocol, ceiling, body) = match meta.name {
         "bv_resource_ssh_exec" => (SessionProtocol::Ssh, SSH_EXEC_RESULT_CEILING_BYTES, render_ssh_text(&data)),
         "bv_resource_web_fetch" => (SessionProtocol::Web, WEB_FETCH_RESULT_CEILING_BYTES, render_web_text(&data)),
+        "bv_resource_sql_query" => (SessionProtocol::Sql, SQL_QUERY_RESULT_CEILING_BYTES, render_sql_text(&data)),
         other => return Err(McpError::UnknownTool(other.to_string())),
     };
     let source = UntrustedSource {
@@ -457,6 +496,53 @@ fn render_web_text(data: &Map<String, Value>) -> String {
         out.push_str(&format!("\n\nbody: (empty, {bytes} bytes)"));
     } else {
         out.push_str(&format!("\n\n--- body ({bytes} bytes{cut}) ---\n{text}"));
+    }
+    out
+}
+
+/// The text a client without `structuredContent` support shows for a SQL
+/// call: each statement's outcome, then the rows as tab-separated lines.
+/// Follows the constant preamble; the envelope sanitizes it again.
+fn render_sql_text(data: &Map<String, Value>) -> String {
+    let state = data.get("state").and_then(Value::as_str).unwrap_or("unknown");
+    let mut out = format!("SQL session {state}");
+    for st in data.get("statements").and_then(Value::as_array).into_iter().flatten() {
+        let index = st.get("index").and_then(Value::as_u64).unwrap_or(0);
+        let kind = st.get("kind").and_then(Value::as_str).unwrap_or("?");
+        let outcome = st.get("outcome").and_then(Value::as_str).unwrap_or("?");
+        out.push_str(&format!("\nstatement {index} ({kind}): {outcome}"));
+        if let Some(n) = st.get("rows_affected").and_then(Value::as_u64) {
+            out.push_str(&format!(", {n} rows affected"));
+        }
+        if let Some(message) = st.get("error").and_then(|e| e.get("message")).and_then(Value::as_str) {
+            out.push_str(&format!(" -- {message}"));
+        }
+    }
+    let rows = data.get("rows").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let columns: Vec<String> = data
+        .get("columns")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| c.get("name").and_then(Value::as_str).unwrap_or("?").to_string())
+        .collect();
+    if !columns.is_empty() {
+        let cut = if data.get("truncated").and_then(Value::as_bool).unwrap_or(false) { ", truncated" } else { "" };
+        out.push_str(&format!("\n\n--- {} rows{cut} ---\n{}", rows.len(), columns.join("\t")));
+        for row in rows {
+            let cells: Vec<String> = row
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|cell| match cell {
+                    Value::String(s) => s.clone(),
+                    Value::Null => "NULL".to_string(),
+                    other => other.to_string(),
+                })
+                .collect();
+            out.push('\n');
+            out.push_str(&cells.join("\t"));
+        }
     }
     out
 }
@@ -675,6 +761,24 @@ fn session_command(args: &Map<String, Value>) -> Result<&str, McpError> {
         )));
     }
     Ok(command)
+}
+
+/// `bv_resource_sql_query`'s `sql` (`features/mcp-sql.md` §4): 1-16384
+/// bytes and no character [`forbidden_command_char`] names; refused, never
+/// cleaned, as for a command. Public so the handler re-checks with this
+/// very rule.
+pub fn check_sql_text(sql: &str) -> Result<(), String> {
+    if sql.trim().is_empty() || sql.len() > MAX_SQL_STATEMENT_BYTES {
+        return Err(format!("`sql` is {} bytes; it must be 1-{MAX_SQL_STATEMENT_BYTES} and not blank", sql.len()));
+    }
+    if let Some(c) = forbidden_command_char(sql) {
+        return Err(format!(
+            "`sql` contains U+{:04X}, a control, bidi, zero-width, tag or other invisible character; it is refused \
+             rather than cleaned, so the operator confirms exactly what runs",
+            c as u32
+        ));
+    }
+    Ok(())
 }
 
 /// `bv_resource_web_fetch`'s `method`: exactly `GET` or `HEAD` (§6.3).
@@ -1184,6 +1288,27 @@ fn build_tool_request(tool: &str, args: &Map<String, Value>) -> Result<ToolReque
             Ok(ToolRequest {
                 operation: Operation::Write,
                 path: WEB_FETCH_PATH.to_string(),
+                body: Some(body),
+                scope_subject: Some(format!("resources/secrets/{resource}/")),
+            })
+        }
+        "bv_resource_sql_query" => {
+            check_known_args(args, &["resource", "profile", "sql", "timeout_secs"])?;
+            let resource = normalize_component(session_name(args, "resource")?)?;
+            let profile = session_name(args, "profile")?;
+            let sql = arg_str(args, "sql")?;
+            check_sql_text(sql).map_err(McpError::InvalidArgument)?;
+            let mut body = Map::new();
+            body.insert("resource".into(), Value::String(resource.clone()));
+            body.insert("profile_id".into(), Value::String(profile.to_string()));
+            body.insert("sql".into(), Value::String(sql.to_string()));
+            if let Some(timeout) = session_timeout(args)? {
+                body.insert("timeout_secs".into(), Value::from(timeout));
+            }
+            // As for SSH: the connect path is the scope subject.
+            Ok(ToolRequest {
+                operation: Operation::Write,
+                path: SQL_QUERY_PATH.to_string(),
                 body: Some(body),
                 scope_subject: Some(format!("resources/secrets/{resource}/")),
             })

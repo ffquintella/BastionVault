@@ -1,8 +1,10 @@
 //! The resource-side opt-ins for MCP brokered sessions
 //! (`features/mcp-brokered-sessions.md` §11-12): `agent_sessions_max` on a
-//! resource type and `agent_access` on a connection profile.
+//! resource type and `agent_access` on a connection profile; and the
+//! resource record's own `mcp_enabled` (`features/mcp-sql.md` §3), a third
+//! tier read the same way: a JSON boolean, absent = deny.
 //!
-//! **Deny unless opted in, at both levels.** An agent session reaches a
+//! **Deny unless opted in, at every level.** An agent session reaches a
 //! profile only when the resource's type says `connect.agent_sessions_max =
 //! "allow"` in the saved type configuration *and* the profile says
 //! `agent_access = "allow"`. Absent means deny at both levels, so every type
@@ -20,9 +22,9 @@
 //! * **writes** — [`validate_profiles_on_write`] runs on `resources/<name>`
 //!   and refuses a profile that turns `agent_access` on without the type's
 //!   consent or without the protocol's static requirements (a host-key pin
-//!   for SSH, https for web, a server-resolvable credential source).
-//!   [`validate_type_config`] refuses a malformed `agent_sessions_max` on
-//!   `config/types`;
+//!   for SSH, https for web, a server-resolvable credential source, a strict
+//!   `sql` profile). [`validate_resource_on_write`] refuses a malformed
+//!   `mcp_enabled`; [`validate_type_config`] a malformed `agent_sessions_max`;
 //! * **calls** — [`check_agent_enabled`] is the session handler's §3 step 5.5
 //!   check, which re-reads both tiers and the static requirements at every
 //!   call. A profile edited before the type was turned back to `deny` is
@@ -37,6 +39,8 @@ use serde_json::{Map, Value};
 pub const AGENT_SESSIONS_MAX_KEY: &str = "agent_sessions_max";
 /// Key on a connection profile.
 pub const AGENT_ACCESS_KEY: &str = "agent_access";
+/// Key on a resource record (`features/mcp-sql.md` §3): a JSON boolean.
+pub const MCP_ENABLED_KEY: &str = "mcp_enabled";
 
 /// One tier's opinion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +53,7 @@ pub enum AgentGate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentTier {
     Type,
+    Resource,
     Profile,
 }
 
@@ -56,7 +61,16 @@ impl AgentTier {
     fn as_str(self) -> &'static str {
         match self {
             Self::Type => "resource type's `connect.agent_sessions_max`",
+            Self::Resource => "resource's `mcp_enabled`",
             Self::Profile => "connection profile's `agent_access`",
+        }
+    }
+
+    /// The values this tier accepts, for the refusal message.
+    fn vocabulary(self) -> &'static str {
+        match self {
+            Self::Type | Self::Profile => "\"allow\" or \"deny\"",
+            Self::Resource => "the JSON boolean true or false",
         }
     }
 }
@@ -69,8 +83,13 @@ pub enum AgentAccessRefusal {
     /// The type has not opted in. `type_saved` says whether the resource's
     /// type is in the saved type configuration at all.
     TypeNotOptedIn { type_saved: bool },
+    /// The resource record does not set `mcp_enabled = true`.
+    ResourceNotOptedIn,
     /// The profile has not opted in.
     ProfileNotOptedIn,
+    /// SQL: the `sql` profile does not parse strictly against its resource
+    /// record (`sql_resource::validate_sql_profile`); `reason` is its code.
+    SqlProfileUnusable { reason: &'static str, message: String },
     /// The profile's protocol has no brokered agent session.
     UnsupportedProtocol { protocol: String },
     /// SSH: a credential source the vault cannot use on an agent's behalf
@@ -93,9 +112,11 @@ impl AgentAccessRefusal {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidPolicy { .. } => "agent_policy_invalid",
-            Self::TypeNotOptedIn { .. } | Self::ProfileNotOptedIn | Self::UnsupportedProtocol { .. } => {
-                "mcp_session_profile_not_agent_enabled"
-            }
+            Self::ResourceNotOptedIn => "mcp_resource_not_enabled",
+            Self::TypeNotOptedIn { .. }
+            | Self::ProfileNotOptedIn
+            | Self::UnsupportedProtocol { .. }
+            | Self::SqlProfileUnusable { .. } => "mcp_session_profile_not_agent_enabled",
             Self::CredentialSourceUnsupported { .. } => "mcp_session_login_class_unsupported",
             Self::HostKeyUnpinned | Self::HostKeyPinMalformed => "mcp_session_host_key_unpinned",
             Self::WebLoginModeUnsupported { .. } => "mcp_web_login_mode_unsupported",
@@ -114,8 +135,19 @@ impl AgentAccessRefusal {
 impl fmt::Display for AgentAccessRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidPolicy { tier } => {
-                write!(f, "the {} must be \"allow\" or \"deny\"; fix it rather than relying on a default", tier.as_str())
+            Self::InvalidPolicy { tier } => write!(
+                f,
+                "the {} must be {}; fix it rather than relying on a default",
+                tier.as_str(),
+                tier.vocabulary()
+            ),
+            Self::ResourceNotOptedIn => write!(
+                f,
+                "MCP use is off by default on every resource: this resource does not set `mcp_enabled = true`. \
+                 Its owner can allow AI assistants (MCP) on the resource form"
+            ),
+            Self::SqlProfileUnusable { reason, message } => {
+                write!(f, "this SQL profile cannot be used for agent sessions ({reason}: {message})")
             }
             Self::TypeNotOptedIn { type_saved: false } => write!(
                 f,
@@ -137,7 +169,7 @@ impl fmt::Display for AgentAccessRefusal {
                 f,
                 "a {protocol} agent session cannot use a {kind:?} credential source: the vault must resolve and use the \
                  credential itself, so only an SSH-engine certificate (CA mode) or a stored `secret` qualifies for SSH, \
-                 and a stored `secret` for RDP"
+                 and a stored `secret` for RDP and SQL"
             ),
             Self::HostKeyUnpinned => write!(
                 f,
@@ -197,6 +229,24 @@ pub fn profile_gate(profile: &Value) -> Result<AgentGate, AgentAccessRefusal> {
     parse_gate(profile.get(AGENT_ACCESS_KEY), AgentTier::Profile)
 }
 
+/// The resource tier, strictly: `mcp_enabled` is a JSON boolean. Absent and
+/// `null` deny; a string, a number or anything else refuses rather than
+/// reading as either.
+pub fn resource_gate(meta: &Map<String, Value>) -> Result<AgentGate, AgentAccessRefusal> {
+    match meta.get(MCP_ENABLED_KEY) {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(AgentGate::Deny),
+        Some(Value::Bool(true)) => Ok(AgentGate::Allow),
+        Some(_) => Err(AgentAccessRefusal::InvalidPolicy { tier: AgentTier::Resource }),
+    }
+}
+
+/// Vet a resource write: an `mcp_enabled` that is present must be a boolean
+/// (or `null`). Only the shape: turning it on needs nothing else, and the
+/// other tiers are independent of it.
+pub fn validate_resource_on_write(body: &Map<String, Value>) -> Result<(), AgentAccessRefusal> {
+    resource_gate(body).map(|_| ())
+}
+
 fn str_at<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     let mut cur = v;
     for key in path {
@@ -214,9 +264,14 @@ fn valid_ssh_fingerprint(pin: &str) -> bool {
 }
 
 /// The protocol's static requirements (§12 "Connection profile"): what can
-/// be decided from the profile alone, before anything is dialed.
-pub fn check_profile_static_requirements(profile: &Value) -> Result<(), AgentAccessRefusal> {
+/// be decided from the profile and its resource record, before anything is
+/// dialed. `meta` is the record the profile belongs to (an `sql` profile is
+/// parsed against its resource's engine and endpoint fields).
+pub fn check_profile_static_requirements(meta: &Map<String, Value>, profile: &Value) -> Result<(), AgentAccessRefusal> {
     let protocol = str_at(profile, &["protocol"]).unwrap_or_default();
+    if protocol == crate::sql_profile::SQL_PROTOCOL {
+        return check_sql_profile(meta, profile);
+    }
     let credential_kind = str_at(profile, &["credential_source", "kind"]).unwrap_or_default();
     match protocol {
         "ssh" => {
@@ -275,15 +330,37 @@ pub fn check_profile_static_requirements(profile: &Value) -> Result<(), AgentAcc
     }
 }
 
+/// SQL (`features/mcp-sql.md` §3 step 7): the profile parses strictly against
+/// its `database` record, and its login is a stored secret the host can
+/// release. A `dynamic` source is parsed but never released (T130).
+fn check_sql_profile(meta: &Map<String, Value>, profile: &Value) -> Result<(), AgentAccessRefusal> {
+    let parsed = crate::sql_resource::validate_sql_profile(meta, profile)
+        .map_err(|r| AgentAccessRefusal::SqlProfileUnusable { reason: r.code, message: r.message })?;
+    match parsed.credential_source {
+        crate::sql_profile::SqlCredentialSource::Secret { .. } => Ok(()),
+        crate::sql_profile::SqlCredentialSource::Dynamic { .. } => {
+            Err(AgentAccessRefusal::CredentialSourceUnsupported { protocol: "sql", kind: "dynamic".to_string() })
+        }
+    }
+}
+
 /// The session handler's opt-in check (§3 step 5.5): the type allows, the
-/// profile allows, and the profile still meets its protocol's static
-/// requirements.
-pub fn check_agent_enabled(type_def: Option<&Value>, profile: &Value) -> Result<(), AgentAccessRefusal> {
+/// resource record allows (`mcp_enabled`), the profile allows, and the
+/// profile still meets its protocol's static requirements. `meta` is the
+/// stored resource record the profile was read from.
+pub fn check_agent_enabled(
+    type_def: Option<&Value>,
+    meta: &Map<String, Value>,
+    profile: &Value,
+) -> Result<(), AgentAccessRefusal> {
     require_type_allows(type_def)?;
+    if resource_gate(meta)? != AgentGate::Allow {
+        return Err(AgentAccessRefusal::ResourceNotOptedIn);
+    }
     if profile_gate(profile)? != AgentGate::Allow {
         return Err(AgentAccessRefusal::ProfileNotOptedIn);
     }
-    check_profile_static_requirements(profile)
+    check_profile_static_requirements(meta, profile)
 }
 
 fn profiles(record: &Map<String, Value>) -> &[Value] {
@@ -330,7 +407,7 @@ pub fn validate_profiles_on_write(
     for profile in changed_agent_profiles(previous, body) {
         if profile_gate(profile)? == AgentGate::Allow {
             require_type_allows(type_def)?;
-            check_profile_static_requirements(profile)?;
+            check_profile_static_requirements(body, profile)?;
         }
     }
     Ok(())
@@ -362,6 +439,127 @@ mod tests {
         json!({ "id": "server", "connect": { "agent_sessions_max": "allow" } })
     }
 
+    /// A resource record that opted in to MCP use.
+    fn enabled() -> Map<String, Value> {
+        obj(json!({ "type": "server", "mcp_enabled": true }))
+    }
+
+    fn database(mcp_enabled: Value) -> Map<String, Value> {
+        obj(json!({
+            "type": "database", "engine": "postgresql", "hostname": "db.internal", "mcp_enabled": mcp_enabled,
+        }))
+    }
+
+    fn sql_profile() -> Value {
+        json!({
+            "id": "agent-ro", "protocol": "sql", "agent_access": "allow",
+            "sql": { "catalog": "orders", "ceiling": ["sql_select"] },
+            "credential_source": { "kind": "secret", "secret_id": "ro-login" },
+        })
+    }
+
+    #[test]
+    fn the_resource_tier_denies_unless_mcp_enabled_is_true() {
+        let p = ssh_cert_profile();
+        // Absent (every record written before the key), null and false deny.
+        for meta in [obj(json!({ "type": "server" })), obj(json!({ "mcp_enabled": null })), database(json!(false))] {
+            assert_eq!(resource_gate(&meta), Ok(AgentGate::Deny));
+            let err = check_agent_enabled(Some(&allow_type()), &meta, &p).unwrap_err();
+            assert_eq!(err, AgentAccessRefusal::ResourceNotOptedIn);
+            assert_eq!((err.code(), err.status()), ("mcp_resource_not_enabled", 403));
+        }
+        assert_eq!(resource_gate(&enabled()), Ok(AgentGate::Allow));
+        // The resource tier is independent: it does not stand in for the
+        // type or the profile.
+        assert_eq!(
+            check_agent_enabled(None, &enabled(), &p),
+            Err(AgentAccessRefusal::TypeNotOptedIn { type_saved: false })
+        );
+        let mut off = p.clone();
+        off.as_object_mut().unwrap().remove(AGENT_ACCESS_KEY);
+        assert_eq!(
+            check_agent_enabled(Some(&allow_type()), &enabled(), &off),
+            Err(AgentAccessRefusal::ProfileNotOptedIn)
+        );
+    }
+
+    #[test]
+    fn mcp_enabled_is_a_strict_boolean_at_write_and_at_call() {
+        for bad in [json!("true"), json!("yes"), json!(1), json!(0), json!("allow"), json!({}), json!([true])] {
+            let meta = database(bad.clone());
+            let err = validate_resource_on_write(&meta).unwrap_err();
+            assert_eq!(err, AgentAccessRefusal::InvalidPolicy { tier: AgentTier::Resource }, "{bad}");
+            assert_eq!((err.code(), err.status()), ("agent_policy_invalid", 422));
+            assert!(err.to_string().contains("boolean"), "{err}");
+            // A record that somehow carries one refuses every call too.
+            assert_eq!(
+                check_agent_enabled(Some(&allow_type()), &meta, &sql_profile()),
+                Err(AgentAccessRefusal::InvalidPolicy { tier: AgentTier::Resource })
+            );
+        }
+        for ok in [json!(true), json!(false), Value::Null] {
+            assert_eq!(validate_resource_on_write(&database(ok)), Ok(()));
+        }
+        assert_eq!(validate_resource_on_write(&obj(json!({ "type": "server" }))), Ok(()));
+    }
+
+    #[test]
+    fn an_sql_profile_needs_every_tier_and_must_parse_strictly() {
+        let db_type = json!({ "id": "database", "connect": { "agent_sessions_max": "allow" } });
+        assert_eq!(check_agent_enabled(Some(&db_type), &database(json!(true)), &sql_profile()), Ok(()));
+        // Deny by default at each tier.
+        assert_eq!(
+            check_agent_enabled(None, &database(json!(true)), &sql_profile()),
+            Err(AgentAccessRefusal::TypeNotOptedIn { type_saved: false })
+        );
+        assert_eq!(
+            check_agent_enabled(Some(&db_type), &database(Value::Null), &sql_profile()),
+            Err(AgentAccessRefusal::ResourceNotOptedIn)
+        );
+        let mut no_profile_opt_in = sql_profile();
+        no_profile_opt_in.as_object_mut().unwrap().remove(AGENT_ACCESS_KEY);
+        assert_eq!(
+            check_agent_enabled(Some(&db_type), &database(json!(true)), &no_profile_opt_in),
+            Err(AgentAccessRefusal::ProfileNotOptedIn)
+        );
+        // A profile the strict parser refuses is not usable, never repaired.
+        let mut unknown_key = sql_profile();
+        unknown_key["sql"]["ceilling"] = json!(["sql_select"]);
+        let err = check_profile_static_requirements(&database(json!(true)), &unknown_key).unwrap_err();
+        assert!(matches!(err, AgentAccessRefusal::SqlProfileUnusable { reason: "invalid_profile", .. }), "{err:?}");
+        assert_eq!(err.code(), "mcp_session_profile_not_agent_enabled");
+        // Not a database, or an engine the protocol does not offer.
+        let mut server = database(json!(true));
+        server.insert("type".into(), json!("server"));
+        assert!(matches!(
+            check_profile_static_requirements(&server, &sql_profile()),
+            Err(AgentAccessRefusal::SqlProfileUnusable { reason: "not_a_database", .. })
+        ));
+        // A dynamic credential is never released.
+        let mut dynamic = sql_profile();
+        dynamic["credential_source"] = json!({ "kind": "dynamic", "mount": "database", "role": "ro" });
+        assert_eq!(
+            check_profile_static_requirements(&database(json!(true)), &dynamic),
+            Err(AgentAccessRefusal::CredentialSourceUnsupported { protocol: "sql", kind: "dynamic".into() })
+        );
+    }
+
+    #[test]
+    fn a_write_turning_an_sql_profile_on_is_vetted_against_its_own_record() {
+        let db_type = json!({ "id": "database", "connect": { "agent_sessions_max": "allow" } });
+        let mut body = database(Value::Null);
+        body.insert("connection_profiles".into(), json!([sql_profile()]));
+        // `mcp_enabled` need not be set in the same write: the tiers are
+        // independent and re-read at every call.
+        assert_eq!(validate_profiles_on_write(None, &body, Some(&db_type)), Ok(()));
+        // ... but the profile must parse against the record it is saved on.
+        body.insert("engine".into(), json!("sqlite"));
+        assert!(matches!(
+            validate_profiles_on_write(None, &body, Some(&db_type)),
+            Err(AgentAccessRefusal::SqlProfileUnusable { reason: "engine_unsupported", .. })
+        ));
+    }
+
     fn ssh_cert_profile() -> Value {
         json!({
             "id": "p1", "name": "agent", "protocol": "ssh", "agent_access": "allow",
@@ -379,7 +577,10 @@ mod tests {
         assert_eq!(profile_gate(&json!({ "id": "p", "protocol": "ssh" })), Ok(AgentGate::Deny));
         let mut old_profile = ssh_cert_profile();
         old_profile.as_object_mut().unwrap().remove(AGENT_ACCESS_KEY);
-        assert_eq!(check_agent_enabled(Some(&allow_type()), &old_profile), Err(AgentAccessRefusal::ProfileNotOptedIn));
+        assert_eq!(
+            check_agent_enabled(Some(&allow_type()), &enabled(), &old_profile),
+            Err(AgentAccessRefusal::ProfileNotOptedIn)
+        );
     }
 
     #[test]
@@ -404,22 +605,28 @@ mod tests {
     #[test]
     fn call_time_check_needs_both_tiers() {
         let p = ssh_cert_profile();
-        assert_eq!(check_agent_enabled(Some(&allow_type()), &p), Ok(()));
-        assert_eq!(check_agent_enabled(None, &p), Err(AgentAccessRefusal::TypeNotOptedIn { type_saved: false }));
+        assert_eq!(check_agent_enabled(Some(&allow_type()), &enabled(), &p), Ok(()));
+        assert_eq!(
+            check_agent_enabled(None, &enabled(), &p),
+            Err(AgentAccessRefusal::TypeNotOptedIn { type_saved: false })
+        );
         let deny = json!({ "connect": { "agent_sessions_max": "deny" } });
-        let err = check_agent_enabled(Some(&deny), &p).unwrap_err();
+        let err = check_agent_enabled(Some(&deny), &enabled(), &p).unwrap_err();
         assert_eq!(err, AgentAccessRefusal::TypeNotOptedIn { type_saved: true });
         assert_eq!(err.code(), "mcp_session_profile_not_agent_enabled");
         let mut off = p.clone();
         off["agent_access"] = json!("deny");
-        assert_eq!(check_agent_enabled(Some(&allow_type()), &off), Err(AgentAccessRefusal::ProfileNotOptedIn));
+        assert_eq!(
+            check_agent_enabled(Some(&allow_type()), &enabled(), &off),
+            Err(AgentAccessRefusal::ProfileNotOptedIn)
+        );
     }
 
     #[test]
     fn ssh_needs_a_supported_credential_source_and_a_pin() {
         let mut secret = ssh_cert_profile();
         secret["credential_source"] = json!({ "kind": "secret", "secret_id": "root-pw" });
-        assert_eq!(check_profile_static_requirements(&secret), Ok(()));
+        assert_eq!(check_profile_static_requirements(&Map::new(), &secret), Ok(()));
 
         for (source, kind) in [
             (json!({ "kind": "ssh-engine", "mode": "otp" }), "ssh-engine (mode \"otp\")"),
@@ -432,20 +639,20 @@ mod tests {
         ] {
             let mut p = ssh_cert_profile();
             p["credential_source"] = source;
-            let err = check_profile_static_requirements(&p).unwrap_err();
+            let err = check_profile_static_requirements(&Map::new(), &p).unwrap_err();
             assert_eq!(err, AgentAccessRefusal::CredentialSourceUnsupported { protocol: "ssh", kind: kind.into() });
             assert_eq!(err.code(), "mcp_session_login_class_unsupported");
         }
 
         let mut unpinned = ssh_cert_profile();
         unpinned.as_object_mut().unwrap().remove("host_key_pin");
-        assert_eq!(check_profile_static_requirements(&unpinned), Err(AgentAccessRefusal::HostKeyUnpinned));
+        assert_eq!(check_profile_static_requirements(&Map::new(), &unpinned), Err(AgentAccessRefusal::HostKeyUnpinned));
         unpinned["host_key_pin"] = json!("  ");
-        assert_eq!(check_profile_static_requirements(&unpinned), Err(AgentAccessRefusal::HostKeyUnpinned));
+        assert_eq!(check_profile_static_requirements(&Map::new(), &unpinned), Err(AgentAccessRefusal::HostKeyUnpinned));
         for bad in ["MD5:aa:bb", "SHA256:not base64!", "SHA256:AAAA", "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"] {
             unpinned["host_key_pin"] = json!(bad);
             assert_eq!(
-                check_profile_static_requirements(&unpinned),
+                check_profile_static_requirements(&Map::new(), &unpinned),
                 Err(AgentAccessRefusal::HostKeyPinMalformed),
                 "{bad}"
             );
@@ -459,23 +666,29 @@ mod tests {
                     "credential_source": { "kind": kind },
                     "web": { "login_mode": mode, "start_url": url } })
         };
-        assert_eq!(check_profile_static_requirements(&web("open", "https://grafana.internal/", "none")), Ok(()));
-        assert_eq!(check_profile_static_requirements(&web("http-auth", "HTTPS://idrac/", "secret")), Ok(()));
+        assert_eq!(
+            check_profile_static_requirements(&Map::new(), &web("open", "https://grafana.internal/", "none")),
+            Ok(())
+        );
+        assert_eq!(
+            check_profile_static_requirements(&Map::new(), &web("http-auth", "HTTPS://idrac/", "secret")),
+            Ok(())
+        );
         for mode in ["form", "sso", ""] {
             assert_eq!(
-                check_profile_static_requirements(&web(mode, "https://x/", "secret")),
+                check_profile_static_requirements(&Map::new(), &web(mode, "https://x/", "secret")),
                 Err(AgentAccessRefusal::WebLoginModeUnsupported { mode: mode.into() })
             );
         }
         assert_eq!(
-            check_profile_static_requirements(&web("open", "http://grafana.internal/", "none")),
+            check_profile_static_requirements(&Map::new(), &web("open", "http://grafana.internal/", "none")),
             Err(AgentAccessRefusal::WebNotHttps)
         );
         let mut insecure = web("open", "https://grafana.internal/", "none");
         insecure["web"]["allow_insecure_http"] = json!(true);
-        assert_eq!(check_profile_static_requirements(&insecure), Err(AgentAccessRefusal::WebNotHttps));
+        assert_eq!(check_profile_static_requirements(&Map::new(), &insecure), Err(AgentAccessRefusal::WebNotHttps));
         assert_eq!(
-            check_profile_static_requirements(&web("http-auth", "https://x/", "ldap")),
+            check_profile_static_requirements(&Map::new(), &web("http-auth", "https://x/", "ldap")),
             Err(AgentAccessRefusal::CredentialSourceUnsupported { protocol: "web", kind: "ldap".into() })
         );
     }
@@ -483,10 +696,10 @@ mod tests {
     #[test]
     fn rdp_needs_a_stored_secret_and_other_protocols_are_refused() {
         let rdp = |kind: &str| json!({ "protocol": "rdp", "credential_source": { "kind": kind } });
-        assert_eq!(check_profile_static_requirements(&rdp("secret")), Ok(()));
-        assert!(check_profile_static_requirements(&rdp("provider")).is_err());
+        assert_eq!(check_profile_static_requirements(&Map::new(), &rdp("secret")), Ok(()));
+        assert!(check_profile_static_requirements(&Map::new(), &rdp("provider")).is_err());
         assert_eq!(
-            check_profile_static_requirements(&json!({ "protocol": "vnc" })),
+            check_profile_static_requirements(&Map::new(), &json!({ "protocol": "vnc" })),
             Err(AgentAccessRefusal::UnsupportedProtocol { protocol: "vnc".into() })
         );
     }

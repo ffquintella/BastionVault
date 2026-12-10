@@ -3,6 +3,8 @@ import { Link } from "react-router";
 import { Layout } from "../components/Layout";
 import { ObjectSharingCard } from "../components/ObjectSharingCard";
 import { SqlProfilesCard } from "../components/SqlProfilesCard";
+import { McpAccessSummary, McpAccessToggle } from "../components/McpAccessToggle";
+import { withMcpEnabled } from "../lib/mcpAccess";
 import { isSqlProfileEntry, sqlOfferedByType } from "../lib/sqlProfile";
 import { defaultSqlProfile, launchableSqlProfiles, openSqlBrowser, type SqlLaunchProfile } from "../lib/sqlLaunch";
 import {
@@ -1530,6 +1532,7 @@ function ResourceInfoCard({ resource, typeDef, onUpdate, onDelete, onRenamed, on
               <p className="whitespace-pre-wrap text-sm">{String(resource.notes)}</p>
             </div>
           )}
+          <McpAccessSummary meta={resource} />
           <div>
             <span className="text-[var(--color-text-muted)] text-xs">Created</span>
             <p className="text-xs">{resource.created_at ? new Date(String(resource.created_at)).toLocaleString() : "-"}</p>
@@ -1555,6 +1558,7 @@ function ResourceInfoCard({ resource, typeDef, onUpdate, onDelete, onRenamed, on
         <Input label="Tags" value={String(form.tags ?? "")} onChange={(e) => updateField("tags", e.target.value)}
           placeholder="production, web" hint="Comma-separated" />
         <Textarea label="Notes" value={String(form.notes ?? "")} onChange={(e) => updateField("notes", e.target.value)} />
+        <McpAccessToggle meta={form} onChange={(on) => setForm((prev) => withMcpEnabled(prev, on))} />
       </div>
     </Card>
   );

@@ -556,6 +556,22 @@ async fn ticket_redeem(
     let gate = policy_gate(core.as_ref())?;
     require_any_sql_privilege(gate.as_ref(), req, &manifest.name, &resource, "connect_ticket_redeem").await?;
     let ns = caller_namespace(core.as_ref(), req).await?;
+    // An MCP SQL call (features/mcp-sql.md §6 step 3): the vault redeemed
+    // the operator's ticket, bound to this exact call, before invoking the
+    // plugin. The plugin's gate accepts only the invocation's own nonce, once;
+    // never a human ticket and never a step-up action.
+    if caller.is_agent_call() {
+        // Taken first, so any presentation spends it, an action's included.
+        let matched = caller.take_agent_mfa_nonce(&ns, &resource, &p.profile, p.ticket.as_str());
+        if action.is_some() || !matched {
+            return Err(err(
+                codes::REFUSED,
+                "an MCP SQL call redeems only the operator's ticket the vault redeemed for it",
+            ));
+        }
+        caller.record_mfa_redemption(&ns, &resource, &p.profile);
+        return Ok(json!({ "redeemed": true, "method": "operator-mcp-ticket" }));
+    }
     if let Some(action) = action {
         // Always burns a ticket bound to this exact action. It records no
         // MFA redemption, so it can never unlock a `require_mfa` release.

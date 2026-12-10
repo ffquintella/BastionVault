@@ -26,13 +26,14 @@ use std::{
 
 use bv_mcp::{
     catalogue,
+    dispatcher::SQL_DELEGATE_PATH,
     local::{
         exchange_request_body, mfa_begin_body, mfa_begin_error, mfa_preflight_from_begin, mfa_verify_body,
-        minted_token_from_exchange, normalize_grant, operator_namespace_from_lookup, ticket_from_verify,
-        vault_id_from_answer, vault_identity_request_body, ConfirmRequest, ConnInfo, ConnectionSlot, ForwardError,
-        LocalServer, McpCallRef, MfaBeginError, MfaFactor, MfaPreflight, MintedToken, PairingDecision, PairingGrant,
-        PairingRequest, Prompter, VaultLink, CONNECT_MFA_BEGIN_PATH, CONNECT_MFA_VERIFY_PATH, MAX_MESSAGE_BYTES,
-        NAMESPACE_HEADER, TOKEN_LOOKUP_SELF_PATH,
+        minted_token_from_exchange, normalize_grant, operator_namespace_from_lookup, sql_delegate_body,
+        ticket_from_delegate, ticket_from_verify, vault_id_from_answer, vault_identity_request_body, ConfirmRequest,
+        ConnInfo, ConnectionSlot, ForwardError, LocalServer, McpCallRef, MfaBeginError, MfaFactor, MfaPreflight,
+        MintedToken, PairingDecision, PairingGrant, PairingRequest, Prompter, VaultLink, CONNECT_MFA_BEGIN_PATH,
+        CONNECT_MFA_VERIFY_PATH, MAX_MESSAGE_BYTES, NAMESPACE_HEADER, TOKEN_LOOKUP_SELF_PATH,
     },
     pairing::{
         self, find_by_token_hash, hash_token, now_secs, PairingRecord, Transport, DEFAULT_TOKEN_TTL_SECS,
@@ -204,6 +205,26 @@ impl VaultLink for HttpVaultLink {
             return Err(vault_error_text(&resp.response_data, resp.response_status));
         }
         ticket_from_verify(&resp.response_data.unwrap_or(Value::Null))
+    }
+
+    /// `features/mcp-sql.md` §5: minted with the operator's own login, once
+    /// the operator approved the SQL call at the terminal.
+    fn agent_sql_delegate(
+        &self,
+        namespace: Option<&str>,
+        resource: &str,
+        profile_id: &str,
+        call: &McpCallRef,
+    ) -> Result<Zeroizing<String>, String> {
+        let client = self.operator_client(namespace)?;
+        let resp = client
+            .logical()
+            .write(SQL_DELEGATE_PATH, Some(sql_delegate_body(resource, profile_id, call)))
+            .map_err(|e| format!("could not reach the vault: {e}"))?;
+        if resp.response_status != 200 {
+            return Err(vault_error_text(&resp.response_data, resp.response_status));
+        }
+        ticket_from_delegate(&resp.response_data.unwrap_or(Value::Null))
     }
 
     fn operator_namespace(&self) -> Option<String> {
@@ -479,8 +500,12 @@ impl<R: BufRead, W: Write> Tty<R, W> {
         self.say("");
         if let (true, Some(detail)) = (request.open_world, request.detail) {
             let resource = request.session.map(|c| sanitize_for_model(&c.resource)).unwrap_or_default();
-            let web = request.session.is_some_and(|c| c.protocol == "web");
-            let what = if web { "fetch a page from" } else { "run a command on" };
+            let protocol = request.session.map(|c| c.protocol).unwrap_or_default();
+            let what = match protocol {
+                "web" => "fetch a page from",
+                "sql" => "run SQL, as you, on",
+                _ => "run a command on",
+            };
             self.say(&format!("MCP client `{client}` wants to {what} `{resource}` ({}):", request.tool));
             if let Some(ns) = request.namespace {
                 self.say(&format!("    Namespace: {}", namespace_label(ns)));
@@ -500,7 +525,11 @@ impl<R: BufRead, W: Write> Tty<R, W> {
                     return Some(false);
                 }
             }
-            let question = if web { "Fetch this page once?" } else { "Run this command once?" };
+            let question = match protocol {
+                "web" => "Fetch this page once?",
+                "sql" => "Run this SQL once, with your privileges?",
+                _ => "Run this command once?",
+            };
             if !self.yes_no(question, false)? {
                 return Some(false);
             }

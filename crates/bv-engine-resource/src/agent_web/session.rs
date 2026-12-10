@@ -130,7 +130,7 @@ pub(crate) async fn prepare_and_run(
             format!("the {} resource type configuration is not a JSON object", source.as_str()),
         ),
     })?;
-    agent_access::check_agent_enabled(types.type_def(resource_type(&meta)), &profile)
+    agent_access::check_agent_enabled(types.type_def(resource_type(&meta)), &meta, &profile)
         .map_err(|r| refused(r.code(), r.status(), r.to_string()))?;
     let web = AgentWebProfile::parse(&profile)?;
 

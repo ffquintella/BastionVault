@@ -396,7 +396,7 @@ mod mod_test {
         }
 
         async fn write_profile(&self, profile: Value, ok: bool) -> Result<Option<crate::logical::Response>, RvError> {
-            let resource = json!({ "type": "webapp", "hostname": "app.test", "connection_profiles": [profile] });
+            let resource = json!({ "type": "webapp", "hostname": "app.test", "mcp_enabled": true, "connection_profiles": [profile] });
             test_write_api(self.core.as_ref(), &self.root, "resources/resources/web-app", ok, obj(resource)).await
         }
 

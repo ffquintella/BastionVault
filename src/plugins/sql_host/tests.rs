@@ -467,3 +467,47 @@ async fn ticket_redeem_parses_the_action_strictly() {
     assert_eq!(code(&e), codes::REFUSED, "{e}");
     assert!(!c.take_mfa_redemption("", "netrisk-db", "ro"), "a refused action records nothing");
 }
+
+/// features/mcp-sql.md §6 step 3: an MCP SQL call's invocation redeems only
+/// its own nonce, once, for its own profile; never a human ticket, never a
+/// step-up action. What it records is what `resource_sql_credential` reads.
+#[tokio::test]
+async fn an_agent_invocation_redeems_only_its_own_nonce_once() {
+    let (_bv, core, root) = new_unseal_test_bastion_vault("sql_host_agent_nonce").await;
+    reader_policy(&core, &root).await;
+    let vault: Arc<dyn VaultCtx> = core;
+    let m = sql_manifest();
+    grant_all(&vault, &m).await;
+    let agent = || {
+        let nonce = Some(("".to_string(), "netrisk-db".to_string(), "ro".to_string(), Zeroizing::new("n-1".into())));
+        InvocationCaller::for_agent_call(&caller_req(&["sql-reader"], "ent-ana"), nonce).unwrap()
+    };
+
+    let c = agent();
+    let p = json!({"resource": "netrisk-db", "profile": "ro", "ticket": "n-1"});
+    let ok = handle(&m, Some(&vault), "connect_ticket_redeem", &p, Some(&c)).await.unwrap();
+    assert_eq!(ok["redeemed"], json!(true));
+    assert!(c.take_mfa_redemption("", "netrisk-db", "ro"), "the release rule sees the redemption");
+    let e = handle(&m, Some(&vault), "connect_ticket_redeem", &p, Some(&c)).await.unwrap_err();
+    assert_eq!(code(&e), codes::REFUSED, "spent: {e}");
+
+    // Another value, another profile, or a step-up action: refused, and the
+    // nonce is burnt by the try.
+    for bad in [
+        json!({"resource": "netrisk-db", "profile": "ro", "ticket": "a-human-ticket"}),
+        json!({"resource": "netrisk-db", "profile": "rw", "ticket": "n-1"}),
+        json!({"resource": "netrisk-db", "profile": "ro", "ticket": "n-1", "action": "sql_drop"}),
+    ] {
+        let c = agent();
+        let e = handle(&m, Some(&vault), "connect_ticket_redeem", &bad, Some(&c)).await.unwrap_err();
+        assert_eq!(code(&e), codes::REFUSED, "{bad}: {e}");
+        assert!(!c.take_mfa_redemption("", "netrisk-db", "ro"));
+        let e = handle(&m, Some(&vault), "connect_ticket_redeem", &p, Some(&c)).await.unwrap_err();
+        assert_eq!(code(&e), codes::REFUSED, "burnt by the wrong try: {e}");
+    }
+
+    // An ungated agent call holds no nonce and redeems nothing.
+    let ungated = InvocationCaller::for_agent_call(&caller_req(&["sql-reader"], "ent-ana"), None).unwrap();
+    let e = handle(&m, Some(&vault), "connect_ticket_redeem", &p, Some(&ungated)).await.unwrap_err();
+    assert_eq!(code(&e), codes::REFUSED, "{e}");
+}

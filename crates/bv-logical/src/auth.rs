@@ -413,7 +413,8 @@ pub struct McpOperatorRef {
 ///   the app exchange refuses to mint from a record that carries one;
 /// * `bv-mcp`'s catalogue test asserts that every entry flagged
 ///   `open_world` is listed here, so the two cannot drift.
-pub const MCP_OPEN_WORLD_TOOLS: &[&str] = &["bv_resource_ssh_exec", "bv_resource_web_fetch", "bv_resource_rdp_act"];
+pub const MCP_OPEN_WORLD_TOOLS: &[&str] =
+    &["bv_resource_ssh_exec", "bv_resource_web_fetch", "bv_resource_rdp_act", "bv_resource_sql_query"];
 
 /// Is `tool` one of [`MCP_OPEN_WORLD_TOOLS`]? Exact match.
 pub fn is_open_world_mcp_tool(tool: &str) -> bool {
@@ -546,7 +547,7 @@ mod mcp_binding_tests {
 
     #[test]
     fn the_reserved_session_tool_names_are_exact() {
-        for tool in ["bv_resource_ssh_exec", "bv_resource_web_fetch", "bv_resource_rdp_act"] {
+        for tool in ["bv_resource_ssh_exec", "bv_resource_web_fetch", "bv_resource_rdp_act", "bv_resource_sql_query"] {
             assert!(is_open_world_mcp_tool(tool), "{tool}");
         }
         for tool in ["bv_resource_describe", "bv_resource_list", "bv_resource_ssh_exec ", "BV_RESOURCE_SSH_EXEC", ""] {

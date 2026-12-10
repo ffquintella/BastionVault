@@ -93,6 +93,16 @@ pub const SESSION_ERROR_CODES: &[&str] = &[
     // admits it.
     "mcp_web_tls_unpinned",
     "mcp_web_tls_pin_mismatch",
+    // The resource tier of the agent opt-ins (`features/mcp-sql.md` §3),
+    // read for every protocol.
+    "mcp_resource_not_enabled",
+    // SQL (`features/mcp-sql.md` §4): the operator's delegation ticket, the
+    // plugin bridge, and the plugin's own refusals.
+    "mcp_sql_delegation_required",
+    "mcp_sql_delegation_refused",
+    "mcp_sql_unavailable",
+    "mcp_sql_refused",
+    "mcp_sql_step_up_unsupported",
 ];
 
 /// A session handler's error, as it reaches the dispatcher through the

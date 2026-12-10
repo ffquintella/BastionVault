@@ -694,6 +694,20 @@ function SqlProfileEditor({
           </span>
         </label>
 
+        <label className="flex items-start gap-2 text-sm" data-testid="sql-agent-access">
+          <input type="checkbox" checked={f.agentAccess} onChange={(e) => set("agentAccess", e.target.checked)} />
+          <span className="min-w-0">
+            Allow MCP agent sessions{" "}
+            <span className="text-xs text-[var(--color-text-muted)]">(<code>agent_access</code>)</span>
+            <span className="block text-xs text-[var(--color-text-muted)]">
+              Lets a paired AI assistant run SQL with this profile, as you, after you confirm each statement.
+              Also needs the <em>database</em> type&rsquo;s MCP agent sessions set to Allow and this
+              resource&rsquo;s <em>Allow AI assistants (MCP)</em> switch on. A statement that needs a step-up
+              is refused for an assistant.
+            </span>
+          </span>
+        </label>
+
         <div>
           <label className="block text-sm font-medium text-[var(--color-text-muted)] mb-1">Step-up (optional)</label>
           <CapabilityChips label="Step-up" value={f.stepUp} onChange={(v) => set("stepUp", v)} />

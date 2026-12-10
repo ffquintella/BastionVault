@@ -18,7 +18,7 @@ import {
 import { profilesForWrite, readProfiles, readUnknownProfiles } from "../lib/connectionProfiles";
 
 /** The keys `crates/bv-engine-resource/src/sql_profile.rs` accepts, level by level. */
-const TOP = ["id", "name", "label", "is_default", "protocol", "target", "sql", "credential_source"];
+const TOP = ["id", "name", "label", "is_default", "protocol", "target", "sql", "credential_source", "agent_access"];
 const SQL = ["catalog", "instance", "tls", "ceiling", "require_mfa", "step_up"];
 const TLS = ["mode", "server_name", "ca_pem"];
 const SECRET = ["kind", "secret_id"];

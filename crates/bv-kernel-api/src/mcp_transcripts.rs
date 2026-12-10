@@ -87,6 +87,10 @@ pub const MAX_TRANSCRIPT_HOP_PATH_BYTES: usize = 8192;
 /// challenge answer on each), and so most hops a transcript lists.
 pub const MAX_TRANSCRIPT_WEB_HOPS: usize = 12;
 
+/// Longest SQL text a transcript keeps: the tool's own limit
+/// (`features/mcp-sql.md` §4), so the whole confirmed text is kept.
+pub const MAX_TRANSCRIPT_SQL_BYTES: usize = 16_384;
+
 /// Longest session id. Ids are `[a-z0-9_-]` (the spec's ids look like
 /// `as_6f0c…`), so a transcript id is a single, dot-free storage key segment
 /// and a chunk key cannot be named as an id.
@@ -311,6 +315,46 @@ pub struct WebTranscript {
     pub stopped: Option<String>,
 }
 
+/// A SQL call through the SQL browser plugin (`features/mcp-sql.md` §8).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlTranscript {
+    /// The SQL text, verbatim, as the operator confirmed it
+    /// (credential-scrubbed by the writer).
+    pub sql: String,
+    /// `postgresql`, `mysql`, `mariadb`, `mssql` or `oracle`.
+    #[serde(default)]
+    pub engine: String,
+    /// The plugin that ran it, and its own session id for correlation with
+    /// the plugin's `dbms.*` events.
+    #[serde(default)]
+    pub plugin: String,
+    #[serde(default)]
+    pub plugin_session: Option<String>,
+    /// `done`, `failed` or `cancelled`; `None` when nothing ran.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// One line per statement: index, kind, outcome, counts, the database's
+    /// message (credential-scrubbed, not sanitized).
+    #[serde(default)]
+    pub statements: TranscriptStream,
+    /// The rows read, as tab-separated text with a header line
+    /// (credential-scrubbed, not sanitized), with where the model's copy
+    /// stopped.
+    #[serde(default)]
+    pub rows: TranscriptStream,
+    #[serde(default)]
+    pub rows_returned: u64,
+    #[serde(default)]
+    pub timed_out: bool,
+    /// Why the session was cut short, when it was.
+    #[serde(default)]
+    pub aborted: Option<String>,
+    /// The refusal code that stopped the call after the plugin was asked
+    /// (`mcp_sql_refused`, `mcp_sql_step_up_unsupported`, ...), when one did.
+    #[serde(default)]
+    pub stopped: Option<String>,
+}
+
 /// The protocol-specific half of a transcript. RDP (Phase 3) adds a
 /// variant; a reader refuses a variant it does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +362,7 @@ pub struct WebTranscript {
 pub enum TranscriptBody {
     Ssh(SshTranscript),
     Web(WebTranscript),
+    Sql(SqlTranscript),
 }
 
 impl TranscriptBody {
@@ -325,6 +370,7 @@ impl TranscriptBody {
         match self {
             Self::Ssh(_) => "ssh",
             Self::Web(_) => "web",
+            Self::Sql(_) => "sql",
         }
     }
 }
@@ -469,6 +515,25 @@ fn prepare(
                 scrub(&mut hop.path);
             }
             scrub(&mut web.text.text);
+        }
+        TranscriptBody::Sql(sql) => {
+            if sql.sql.len() > MAX_TRANSCRIPT_SQL_BYTES {
+                return Err(TranscriptError::Invalid(format!(
+                    "the SQL text is {} bytes; at most {MAX_TRANSCRIPT_SQL_BYTES}",
+                    sql.sql.len()
+                )));
+            }
+            for (name, stream) in [("statements", &sql.statements), ("rows", &sql.rows)] {
+                if stream.text.len() > MAX_TRANSCRIPT_STREAM_BYTES {
+                    return Err(TranscriptError::Invalid(format!(
+                        "{name} holds {} bytes; a transcript keeps at most {MAX_TRANSCRIPT_STREAM_BYTES}",
+                        stream.text.len()
+                    )));
+                }
+            }
+            scrub(&mut sql.sql);
+            scrub(&mut sql.statements.text);
+            scrub(&mut sql.rows.text);
         }
     }
     transcript.summary.credential_echo_redacted |= redacted;
@@ -875,6 +940,41 @@ mod tests {
             w.hops = vec![WebTranscriptHop::default(); MAX_TRANSCRIPT_WEB_HOPS + 1];
         }
         assert!(matches!(encode(many, 1, &NoCredential), Err(TranscriptError::Invalid(_))));
+    }
+
+    /// A SQL record (`features/mcp-sql.md` §8) scrubs its text, statement
+    /// messages and rows, reads back, and refuses an oversized text.
+    #[test]
+    fn a_sql_record_is_scrubbed_bounded_and_reads_back() {
+        let sql_record = |text: &str, rows: &str| {
+            let mut t = ssh("unused", "");
+            t.summary.tool = "bv_resource_sql_query".into();
+            t.body = TranscriptBody::Sql(SqlTranscript {
+                sql: text.into(),
+                engine: "postgresql".into(),
+                plugin: "dbms-management".into(),
+                state: Some("done".into()),
+                statements: TranscriptStream { text: "0 select ok: 1 rows".into(), ..Default::default() },
+                rows: TranscriptStream { text: rows.into(), seen_bytes: rows.len() as u64, ..Default::default() },
+                rows_returned: 1,
+                ..Default::default()
+            });
+            t
+        };
+        let (id, entries) =
+            encode(sql_record("SELECT 'hunter2'", "?column?\nhunter2\n"), 12, &Replace("hunter2")).unwrap();
+        assert!(entries.iter().all(|e| !String::from_utf8_lossy(&e.value).contains("hunter2")));
+        let back = round_trip(&entries, &id).unwrap();
+        assert!(back.summary.credential_echo_redacted);
+        assert_eq!(back.body.protocol(), "sql");
+        let TranscriptBody::Sql(body) = &back.body else { panic!("a sql transcript") };
+        assert_eq!(body.sql, "SELECT '<redacted:credential>'");
+        assert_eq!(body.rows.text, "?column?\n<redacted:credential>\n");
+
+        let long = "x".repeat(MAX_TRANSCRIPT_SQL_BYTES + 1);
+        assert!(matches!(encode(sql_record(&long, ""), 1, &NoCredential), Err(TranscriptError::Invalid(_))));
+        let rows = "x".repeat(MAX_TRANSCRIPT_STREAM_BYTES + 1);
+        assert!(matches!(encode(sql_record("SELECT 1", &rows), 1, &NoCredential), Err(TranscriptError::Invalid(_))));
     }
 
     /// `features/mcp-namespace-selection.md` "Persisted formats": a summary

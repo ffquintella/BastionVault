@@ -53,6 +53,7 @@ pub enum SessionProtocol {
     Ssh,
     Web,
     Rdp,
+    Sql,
 }
 
 impl SessionProtocol {
@@ -61,6 +62,7 @@ impl SessionProtocol {
             Self::Ssh => "ssh",
             Self::Web => "web",
             Self::Rdp => "rdp",
+            Self::Sql => "sql",
         }
     }
 }

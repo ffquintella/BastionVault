@@ -464,8 +464,11 @@ impl Prompter for GuiPrompter {
     }
 
     fn confirm(&self, request: &ConfirmRequest<'_>) -> Option<bool> {
-        // An MFA-gated profile always asks: a factor is never remembered.
-        let allow_key = request.session.filter(|_| request.mfa.is_none()).map(|call| AllowKey {
+        // An MFA-gated profile always asks: a factor is never remembered. A
+        // SQL call always asks too: it runs as the operator, and the vault
+        // gets the operator's delegation only from a yes given for it
+        // (`features/mcp-sql.md`, invariants).
+        let allow_key = request.session.filter(|c| request.mfa.is_none() && c.protocol != "sql").map(|call| AllowKey {
             client: request.client_name.to_string(),
             namespace: request.namespace.map(str::to_string),
             resource: call.resource.clone(),
@@ -1055,6 +1058,27 @@ mod tests {
         assert_eq!(p.confirm(&session_request(&call, &detail, None)), Some(false));
         answering.join().unwrap();
         assert_eq!(lock(&sink.shown).len(), 4, "an expired allowance asks again");
+    }
+
+    /// A SQL call runs as the operator (`features/mcp-sql.md`): "allow for 10
+    /// minutes" is neither recorded nor honoured for it.
+    #[test]
+    fn a_sql_call_is_never_remembered() {
+        let sink = Arc::new(FakeSink::default());
+        let (broker, p) = prompter(&sink);
+        let args = serde_json::json!({ "resource": "orders-db", "profile": "agent", "sql": "SELECT 1" });
+        let call = bv_mcp::dispatcher::session_call("bv_resource_sql_query", args.as_object().unwrap()).unwrap();
+        let detail = bv_mcp::local::render_session_detail(&call);
+        let mut request = session_request(&call, &detail, None);
+        request.tool = "bv_resource_sql_query";
+        for _ in 0..2 {
+            let answering =
+                answer_when_shown(broker.clone(), McpPromptAnswer::Confirm { allow: true, mfa: None, remember: true });
+            assert_eq!(p.confirm(&request), Some(true));
+            answering.join().unwrap();
+        }
+        assert_eq!(lock(&sink.shown).len(), 2, "every SQL call is shown");
+        assert!(lock(&broker.allowances).is_empty());
     }
 
     /// Stopping the server forgets every allowance.

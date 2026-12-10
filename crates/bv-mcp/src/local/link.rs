@@ -136,6 +136,22 @@ pub trait VaultLink: Send + Sync {
         Err("this host cannot verify the operator's MFA".to_string())
     }
 
+    /// [`crate::dispatcher::SQL_DELEGATE_PATH`] as the operator, in
+    /// `namespace` as for MFA: mints the delegation ticket a confirmed
+    /// `bv_resource_sql_query` call needs (`features/mcp-sql.md` §5), bound
+    /// to `call` ([`sql_delegate_body`]). Held only by the gatekeeper. The
+    /// default cannot ask, so every SQL call is refused after its prompt.
+    fn agent_sql_delegate(
+        &self,
+        namespace: Option<&str>,
+        resource: &str,
+        profile_id: &str,
+        call: &McpCallRef,
+    ) -> Result<Zeroizing<String>, String> {
+        let _ = (namespace, resource, profile_id, call);
+        Err("this host cannot ask the vault for the operator's SQL delegation".to_string())
+    }
+
     /// The namespace the operator's own session is bound to (`""` = root),
     /// which is where every pairing token minted from it is bound too and
     /// where its MFA step-up runs. Shown in the pairing and confirmation
@@ -234,6 +250,27 @@ pub fn mfa_verify_body(resource: &str, profile_id: &str, factor: &MfaFactor, cal
         json!({ "pairing_id": call.pairing_id, "tool": call.tool, "args_hash": call.args_hash }),
     );
     body
+}
+
+/// The body of [`crate::dispatcher::SQL_DELEGATE_PATH`]: the call the
+/// delegation is bound to. No factor: the operator's session is the proof.
+pub fn sql_delegate_body(resource: &str, profile_id: &str, call: &McpCallRef) -> Map<String, Value> {
+    let mut body = mfa_begin_body(resource, profile_id);
+    body.insert(
+        "mcp_call".into(),
+        json!({ "pairing_id": call.pairing_id, "tool": call.tool, "args_hash": call.args_hash }),
+    );
+    body
+}
+
+/// The ticket out of a delegate answer; an answer without one refuses.
+pub fn ticket_from_delegate(answer: &Value) -> Result<Zeroizing<String>, String> {
+    response_data(answer)
+        .get("ticket")
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| Zeroizing::new(t.to_string()))
+        .ok_or_else(|| "the vault returned no SQL delegation ticket; refusing the call".to_string())
 }
 
 /// A logical response's data, whether it arrives bare (in process) or under

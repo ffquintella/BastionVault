@@ -202,7 +202,7 @@ pub struct McpConfig {
 }
 
 /// Protocols `mcp.brokered_sessions.protocols` may list.
-pub const BROKERED_SESSION_PROTOCOLS: &[&str] = &["ssh", "web", "rdp"];
+pub const BROKERED_SESSION_PROTOCOLS: &[&str] = &["ssh", "web", "rdp", "sql"];
 
 /// Ceilings of `mcp.brokered_sessions` (§11 "Limits"). A configured value
 /// above one, or zero, refuses to load: a limit is a security bound, so it is
@@ -221,7 +221,7 @@ pub struct BrokeredSessionsConfig {
     /// The static server switch. Off unless set.
     #[serde(default, deserialize_with = "parse_bool_string")]
     pub enabled: bool,
-    /// Subset of `["ssh", "web", "rdp"]`. Unlisted protocols are refused.
+    /// Subset of `["ssh", "web", "rdp", "sql"]`. Unlisted protocols are refused.
     #[serde(default)]
     pub protocols: Vec<String>,
     /// The destination allow-list. `None` (the key absent) means the built-in

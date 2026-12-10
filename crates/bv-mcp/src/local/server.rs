@@ -25,7 +25,10 @@ use super::{
 use crate::{
     catalogue::{self, ToolMeta},
     dispatcher,
-    jsonrpc::{JsonRpcError, JsonRpcResponse, CONNECT_TICKET_META_KEY, OPERATOR_CONFIRMATION_META_KEY},
+    jsonrpc::{
+        JsonRpcError, JsonRpcResponse, CONNECT_TICKET_META_KEY, OPERATOR_CONFIRMATION_META_KEY,
+        OPERATOR_DELEGATION_META_KEY,
+    },
     pairing::{
         find_matching, hash_token, now_secs, valid_vault_id, PairingRecord, PairingStore, Transport, MAX_TOKEN_TTL_SECS,
     },
@@ -224,6 +227,9 @@ struct Assertion {
     /// The connect MFA ticket bound to this call. Held only here, and in the
     /// relayed message for as long as the relay takes.
     ticket: Option<Zeroizing<String>>,
+    /// The operator's delegation ticket for a SQL call (`features/mcp-sql.md`
+    /// §5), held the same way.
+    delegation: Option<Zeroizing<String>>,
 }
 
 /// The `_meta` the vault reads: `io.bastionvault/confirmation`
@@ -249,14 +255,18 @@ fn assert_gatekeeper_meta(message: &mut Value, assertion: &Assertion) {
     if let Some(ticket) = &assertion.ticket {
         meta.insert(CONNECT_TICKET_META_KEY.to_string(), Value::String(ticket.to_string()));
     }
+    if let Some(delegation) = &assertion.delegation {
+        meta.insert(OPERATOR_DELEGATION_META_KEY.to_string(), Value::String(delegation.to_string()));
+    }
 }
 
-/// Wipes the relayed copy of a ticket once the relay is done with it.
+/// Wipes the relayed copies of the tickets once the relay is done with them.
 fn wipe_relayed_ticket(message: &mut Value) {
-    let ticket =
-        message.get_mut("params").and_then(|p| p.get_mut("_meta")).and_then(|m| m.get_mut(CONNECT_TICKET_META_KEY));
-    if let Some(Value::String(ticket)) = ticket {
-        ticket.zeroize();
+    let Some(meta) = message.get_mut("params").and_then(|p| p.get_mut("_meta")) else { return };
+    for key in [CONNECT_TICKET_META_KEY, OPERATOR_DELEGATION_META_KEY] {
+        if let Some(Value::String(ticket)) = meta.get_mut(key) {
+            ticket.zeroize();
+        }
     }
 }
 
@@ -665,7 +675,7 @@ impl LocalServer {
         };
         let answer = self.prompter.confirm(&request);
         self.judge_answer(answer)?;
-        Ok(Some(Assertion { at: (self.clock)(), mfa: false, ticket: None }))
+        Ok(Some(Assertion { at: (self.clock)(), mfa: false, ticket: None, delegation: None }))
     }
 
     /// The operator's answer, or the refusal it amounts to.
@@ -780,7 +790,27 @@ impl LocalServer {
                 "this profile requires the operator's MFA, which was not completed; the call was not run",
             ));
         }
-        Ok(Some(Assertion { at: (self.clock)(), mfa: ticket.is_some(), ticket }))
+        // SQL runs as the operator (`features/mcp-sql.md` §5): only now, with
+        // the operator's yes, is the operator's delegation for this exact
+        // call minted, with the operator's own session.
+        let delegation = if call.protocol == "sql" {
+            let minted = self.link.agent_sql_delegate(namespace, &call.resource, &call.profile, &bound_to).map_err(
+                |reason| {
+                    Refusal::new(
+                        -32603,
+                        "mcp_sql_delegation_refused",
+                        format!(
+                            "the vault did not issue your delegation for this SQL call: {}",
+                            sanitize_for_model(&reason)
+                        ),
+                    )
+                },
+            )?;
+            Some(minted)
+        } else {
+            None
+        };
+        Ok(Some(Assertion { at: (self.clock)(), mfa: ticket.is_some(), ticket, delegation }))
     }
 
     /// The narrowing an exchange for `record` asks for: the pairing's own
@@ -990,7 +1020,13 @@ pub(super) mod tests {
         /// What `vault_id` answers; `None` is [`TEST_VAULT`].
         pub(crate) vault_answer: Mutex<Option<Result<String, String>>>,
         pub(crate) vault_asks: AtomicUsize,
+        /// What the SQL delegate answers; `None` mints [`DELEGATION`].
+        pub(crate) delegate: Mutex<Option<Result<String, String>>>,
+        /// `(resource, profile, call)` per delegate.
+        pub(crate) delegates: Mutex<Vec<(String, String, McpCallRef)>>,
     }
+
+    pub(crate) const DELEGATION: &str = "SECRET-SQL-DELEGATION-0123";
 
     /// The identity of the vault a [`FakeLink`] stands for, unless told
     /// otherwise.
@@ -1054,6 +1090,18 @@ pub(super) mod tests {
                 call.clone(),
             ));
             lock(&self.verify).clone().unwrap_or(Ok(TICKET.to_string())).map(Zeroizing::new)
+        }
+
+        fn agent_sql_delegate(
+            &self,
+            namespace: Option<&str>,
+            resource: &str,
+            profile_id: &str,
+            call: &McpCallRef,
+        ) -> Result<Zeroizing<String>, String> {
+            lock(&self.mfa_namespaces).push(namespace.map(str::to_string));
+            lock(&self.delegates).push((resource.to_string(), profile_id.to_string(), call.clone()));
+            lock(&self.delegate).clone().unwrap_or(Ok(DELEGATION.to_string())).map(Zeroizing::new)
         }
 
         fn operator_namespace(&self) -> Option<String> {
@@ -1983,6 +2031,77 @@ pub(super) mod tests {
         let relayed = lock(&rig.link.forwards).last().unwrap().1.clone();
         assert_eq!(relayed["params"]["arguments"], ssh_args(command), "arguments are relayed untouched");
         assert_eq!(*lock(&rig.link.begins), vec![("web-01".to_string(), "p_agent".to_string()); 2]);
+    }
+
+    // ── SQL (features/mcp-sql.md §5, §9) ────────────────────────────
+
+    const SQL: &str = "bv_resource_sql_query";
+
+    fn sql_rig(name: &str) -> Rig {
+        let rig = rig(name);
+        let mut g = grant();
+        g.tool_allowlist.push(SQL.into());
+        g.path_scope = vec!["resources/secrets/orders-db/".into()];
+        g.connect_allowed = true;
+        g.confirm_connect = true;
+        *lock(&rig.prompt.approve) = Some(Some(PairingDecision::Approved(g)));
+        rig.server.handle_message(&stdio(), &request(1, "tools/list", json!({}))).unwrap();
+        rig
+    }
+
+    fn sql_call(id: u64, sql: &str) -> (Vec<u8>, Value) {
+        let args = json!({ "resource": "orders-db", "profile": "agent-rw", "sql": sql });
+        (request(id, "tools/call", json!({ "name": SQL, "arguments": args })), args)
+    }
+
+    /// A SQL call is shown with its exact text, and only the operator's yes
+    /// mints the delegation, bound to this call, relayed and never shown.
+    #[test]
+    fn a_sql_call_mints_the_operators_delegation_only_after_the_yes() {
+        let rig = sql_rig("sql-delegation");
+        *lock(&rig.prompt.confirm) = Some(Some(true));
+        let text = "UPDATE orders SET status = 'held'\nWHERE id = 42";
+        let (raw, args) = sql_call(2, text);
+        let resp = rig.server.handle_message(&stdio(), &raw).unwrap();
+        assert_eq!(resp["result"]["relayed"], json!(true), "{resp}");
+        let shown = lock(&rig.prompt.shown).clone();
+        assert_eq!(shown[0].command.as_deref(), Some(text), "the dialog shows the bytes that run");
+        assert!(shown[0].detail.clone().unwrap().contains("SQL:"));
+        let delegates = lock(&rig.link.delegates).clone();
+        assert_eq!(delegates.len(), 1);
+        let (resource, profile, call) = &delegates[0];
+        assert_eq!((resource.as_str(), profile.as_str(), call.tool.as_str()), ("orders-db", "agent-rw", SQL));
+        assert_eq!(call.args_hash, crate::dispatcher::args_hash(args.as_object().unwrap()));
+        let meta = last_meta(&rig);
+        assert_eq!(meta[OPERATOR_DELEGATION_META_KEY], json!(DELEGATION));
+        assert_eq!(meta[OPERATOR_CONFIRMATION_META_KEY]["by"], json!("operator"));
+
+        // Denied: nothing is minted and nothing reaches the vault.
+        *lock(&rig.prompt.confirm) = Some(Some(false));
+        let (raw, _) = sql_call(3, "DROP TABLE orders");
+        assert_eq!(data_code(&rig.server.handle_message(&stdio(), &raw).unwrap()), "mcp_confirmation_denied");
+        assert_eq!(lock(&rig.link.delegates).len(), 1);
+        assert_eq!(session_forwards(&rig), 1);
+    }
+
+    /// A delegation the vault will not issue stops the call after the
+    /// prompt; a client cannot carry one of its own.
+    #[test]
+    fn a_sql_call_without_a_delegation_is_not_relayed_and_a_forged_one_is_stripped() {
+        let rig = sql_rig("sql-no-delegation");
+        *lock(&rig.prompt.confirm) = Some(Some(true));
+        *lock(&rig.link.delegate) = Some(Err("permission denied".into()));
+        let (raw, _) = sql_call(2, "SELECT 1");
+        assert_eq!(data_code(&rig.server.handle_message(&stdio(), &raw).unwrap()), "mcp_sql_delegation_refused");
+        assert_eq!(session_forwards(&rig), 0);
+
+        *lock(&rig.link.delegate) = None;
+        let (raw, _) = sql_call(3, "SELECT 1");
+        let mut call: Value = serde_json::from_slice(&raw).unwrap();
+        call["params"]["_meta"][OPERATOR_DELEGATION_META_KEY] = json!("forged-delegation");
+        let resp = rig.server.handle_message(&stdio(), &serde_json::to_vec(&call).unwrap()).unwrap();
+        assert_eq!(resp["result"]["relayed"], json!(true), "{resp}");
+        assert_eq!(last_meta(&rig)[OPERATOR_DELEGATION_META_KEY], json!(DELEGATION), "only the minted one");
     }
 
     #[test]

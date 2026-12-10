@@ -21,6 +21,7 @@
 //! - Storage / audit / crypto host capabilities.
 //! - Hot reload, GUI, `bastion-plugin-sdk` crate, capability-as-mount.
 
+pub mod agent_sql;
 pub mod catalog;
 pub mod config;
 pub mod dynamic;

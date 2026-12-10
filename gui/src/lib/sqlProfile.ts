@@ -77,6 +77,8 @@ export interface SqlProfileForm {
   requireMfa: boolean;
   stepUp: SqlCapability[];
   credential: SqlCredential;
+  /** The MCP profile tier (features/mcp-sql.md §3): `agent_access = "allow"`. */
+  agentAccess: boolean;
 }
 
 /** The step-up list a new profile starts with (features/sql-browser.md §8.3):
@@ -108,6 +110,7 @@ export function blankSqlProfile(secretId = ""): SqlProfileForm {
     requireMfa: false,
     stepUp: [],
     credential: { kind: "secret", secretId },
+    agentAccess: false,
   };
 }
 
@@ -263,12 +266,14 @@ export function serializeSqlProfile(f: SqlProfileForm): Record<string, unknown> 
   if (Object.keys(target).length > 0) out.target = target;
   out.sql = sql;
   out.credential_source = credential_source;
+  // Absent is "deny": only the opt-in is written.
+  if (f.agentAccess) out.agent_access = "allow";
   return out;
 }
 
 // ── read shape (strict, like the backend) ───────────────────────────────
 
-const PROFILE_KEYS = ["id", "name", "label", "is_default", "protocol", "target", "sql", "credential_source"];
+const PROFILE_KEYS = ["id", "name", "label", "is_default", "protocol", "target", "sql", "credential_source", "agent_access"];
 const SQL_BLOCK_KEYS = ["catalog", "instance", "tls", "ceiling", "require_mfa", "step_up"];
 
 export interface SqlProfileRead {
@@ -324,6 +329,11 @@ export function readSqlProfile(raw: unknown, engine: SqlEngineId): SqlProfileRea
     problems.push("the profile `is_default` must be a boolean");
   }
   form.isDefault = raw["is_default"] === true;
+  const agent = raw["agent_access"];
+  if (agent !== undefined && agent !== null && agent !== "allow" && agent !== "deny") {
+    problems.push('the profile `agent_access` must be "allow" or "deny"');
+  }
+  form.agentAccess = agent === "allow";
 
   const target = raw["target"];
   if (target !== undefined && target !== null) {

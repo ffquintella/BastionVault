@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### MCP: SQL on database resources, as the operator
+
+- **Let a paired AI assistant run one SQL text (read or write) on a `database` resource with `bv_resource_sql_query`, through the SQL browser plugin and with your own SQL privileges, after you confirm the exact text** (T592, S127, S111, S109)
+  -- Every call shows the whole SQL text (desktop dialog "Run SQL on *resource*, as you?", or `bvault mcp serve` at the terminal) and runs only if you approve it; "Allow this server for 10 min" is never offered for SQL. Your approval mints a 60-second, single-use delegation with your own session (`POST resources/v2/connect/agent/sql/delegate`), bound to the text, resource, profile and pairing; the vault then runs the call through `dbms-management` with the assistant token's policies and your identity, so the plugin's classifier, your `sql_*` privileges (shares included), the profile's ceiling, its MFA (completed by you in the same dialog) and its audit all apply. Results are at most 500 rows and `max_output_bytes`, marked untrusted, sanitized and scrubbed of the database login, which never leaves the server; each call is transcribed for 30 days and audited as `connect.agent.sql.query` (the text only as an HMAC). Turn it on with `"sql"` in `mcp.brokered_sessions.protocols`, the runtime switch, the `database` type's `agent_sessions_max = "allow"`, the resource's new **Allow AI assistants (MCP)** switch, **Allow MCP agent sessions** on the `sql` profile, and `update` on `resources/v2/connect/agent/sql/*`. One plugin session per call: anything left uncommitted is rolled back; a statement needing a per-action step-up is refused (`mcp_sql_step_up_unsupported`). Not yet run against a registered plugin on a real database.
+
 #### SSO users: second factor
 
 - **Require a second factor for an SSO user from Users → SSO Users → Edit → Multi-factor: an OIDC or SAML sign-in then gets its token only after a TOTP code or a security key** (T590, S125, S123)
@@ -464,6 +469,11 @@ EXAMPLE ENTRY:
 - Run `bvault hsm-gateway --config gateway.hcl` on a host with a YubiHSM 2 to expose its localhost `yubihsm-connector` to vault nodes over mutual TLS: only TLS 1.3 clients whose certificate chains to `client_ca_file` and carries a DNS SAN exactly equal to one of `allowed_clients` get through; each client may have one request in flight and `max_rps_per_client` requests per second (default 50); only `POST /connector/api` (3–3139-byte body) and `GET /connector/status` are forwarded, bodies verbatim and client headers dropped, with a 5 s connector timeout; chunked, duplicated-length, pipelined and other malformed requests are refused before reaching the connector; a non-loopback `connector`, an empty or invalid `allowed_clients` or an unknown field stops the command at startup; logs name the peer and client and never contain a request or response body. The node-side loopback relay ships in the new `bv-hsm-link` crate but is not used by the HSM seal yet, so a `yubihsm2` pool is still refused (T454, S114)
 
 ### Changed
+
+#### MCP brokered sessions: each resource allows or forbids AI assistants
+
+- **Require `mcp_enabled = true` on a resource before any AI assistant reaches it through a brokered session (SSH, web or SQL); absent or `false` refuses with `mcp_resource_not_enabled`** (T592, S127, S111)
+  -- A third, independent opt-in next to the type's `connect.agent_sessions_max` and the profile's `agent_access`, set with **Allow AI assistants (MCP)** on the resource form. It is a strict JSON boolean: any other value is refused when saved and refuses every call. Upgrade note: there is no migration, so a resource whose profile was agent-enabled before this release is refused until its owner turns the switch on. An `sql` connection profile now accepts `agent_access`. The MCP catalogue gained `bv_resource_sql_query`, so its hash is now `c3c65b00bdf054432c6bde7407875a09794904e63f07c0cbfc0a69916d8de734`: re-pin `catalogue_pin`.
 
 #### Sharing: `unsharable` leaves user policies
 

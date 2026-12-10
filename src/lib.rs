@@ -321,6 +321,11 @@ impl BastionVault {
         crate::plugins::sql_host::set_sql_resource_source(Arc::new(
             crate::plugins::sql_resource::ResourceEngineSqlSource,
         ));
+        // MCP SQL (features/mcp-sql.md §6): the resource engine runs an
+        // agent's confirmed SQL call through the SQL browser plugin with this.
+        crate::modules::resource::agent_sql::runner::set_agent_sql_runner(Arc::new(
+            crate::plugins::agent_sql::PluginAgentSqlRunner,
+        ));
 
         // MCP brokered sessions (features/mcp-brokered-sessions.md §11-12):
         // the resource engine's session handler reads the server config's

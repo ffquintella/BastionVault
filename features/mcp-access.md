@@ -444,7 +444,7 @@ HashiCorp's server; a final (non-beta) OWASP MCP Top 10.
 | Who | An unattended or semi-attended application on an attested host | The signed-in operator's assistant on their own workstation |
 | Identity | AppID role (`auth/approle/role/<role>`) + FerroGate machine (or waiver) | The operator's own session token + the paired client's identity |
 | Record | `sys/mcp/apps/<name>` (server-side, admin-managed) | Pairing record in the local keystore (client-side, operator-managed) + `McpBinding::Pairing` on the minted token (server-side) |
-| Effective rights | role policies ∩ exchange-requested policies ∩ tool allow-list ∩ path scope; shares to the app's entity apply | operator policies ∩ pairing tool allow-list ∩ pairing path scope; operator's shares apply |
+| Effective rights | role policies ∩ exchange-requested policies ∩ tool allow-list ∩ path scope; shares to the app's entity apply | operator policies ∩ pairing tool allow-list ∩ pairing path scope. The pairing token carries no entity, so shares and ownership do not apply ([mcp-brokered-sessions.md](mcp-brokered-sessions.md) §1) — except for one `bv_resource_sql_query` call, whose SQL privileges are decided with the operator's identity under a per-call delegation the operator's own session mints ([mcp-sql.md](mcp-sql.md)) |
 | Human in the loop | None at call time; `destructive_allowed` off by default | Pairing consent + per-call MRTR confirmation for reveal/destructive |
 | Token TTL | `ttl` from app record, default 1 h, max 24 h | Pairing `ttl`, default 8 h, max 24 h; re-minted per `serve` run |
 | Transport | `POST /v2/mcp` over the server listener | stdio / UDS / loopback HTTP into the local server, which itself talks to the vault as an ordinary client |
@@ -743,6 +743,7 @@ BLAKE3 over the canonical JSON of the full `tools/list` result.
 | `bv_pki_issue` | `pki/issue/<role>` | | ✓ | | Phase 6; requires `destructive_allowed` **and** `reveal_allowed` (returns a private key) |
 | `bv_ssh_sign` | `ssh/sign/<role>` | | ✓ | | Phase 6; requires `destructive_allowed` |
 | `bv_resource_ssh_exec` | `resources/v2/connect/agent/ssh/exec` (scope subject `resources/secrets/<name>/`) | | ✓ | | Brokered sessions Phase 1 ([spec](mcp-brokered-sessions.md) §5); `openWorldHint: true`; requires `connect_allowed` on a local pairing and the operator's confirmation of every call, never `destructive_allowed` |
+| `bv_resource_sql_query` | `resources/v2/connect/agent/sql/query` (scope subject `resources/secrets/<name>/`) | | ✓ | | MCP SQL ([spec](mcp-sql.md), T592); `openWorldHint: true`; gated like `bv_resource_ssh_exec`, plus the resource's `mcp_enabled` and the operator's per-call delegation; runs as the confirming operator |
 
 Deliberately **absent**, permanently: anything under `sys/` or `auth/`
 (mounts, policies, tokens, seal, plugins, backup), `kv metadata destroy`,
@@ -754,7 +755,9 @@ connection (`openWorldHint` is `false` on every tool and no tool will ever set
 it `true`)". The repository owner reversed that rule on 2026-10-14
 ([mcp-brokered-sessions.md](mcp-brokered-sessions.md), "This reverses a stated
 rule"): `bv_resource_ssh_exec` sets `openWorldHint: true` and opens an SSH
-connection from the vault, under the gates that spec lists. Every other tool
+connection from the vault, under the gates that spec lists, as do
+`bv_resource_web_fetch` (HTTPS) and `bv_resource_sql_query` (a database session
+through the SQL browser plugin, [mcp-sql.md](mcp-sql.md)). Every other tool
 still reports `false`, and network-mode apps can never be granted a session
 tool.
 

@@ -373,7 +373,10 @@ pub struct SqlProfile {
     pub credential_source: SqlCredentialSource,
 }
 
-const PROFILE_KEYS: [&str; 8] = ["id", "name", "label", "is_default", "protocol", "target", "sql", "credential_source"];
+// `agent_access` is the MCP profile tier (`agent_access.rs`), read and vetted
+// there; the parser only admits it (features/mcp-sql.md §3).
+const PROFILE_KEYS: [&str; 9] =
+    ["id", "name", "label", "is_default", "protocol", "target", "sql", "credential_source", "agent_access"];
 const SQL_BLOCK_KEYS: [&str; 6] = ["catalog", "instance", "tls", "ceiling", "require_mfa", "step_up"];
 
 fn truncate(s: &str) -> String {
@@ -518,6 +521,9 @@ pub fn parse_sql_profile(profile: &Value, engine: SqlEngine) -> Result<SqlProfil
         return Err(SqlRefusal::new(403, reason::PROFILE_NOT_SQL, "the connection profile is not a `sql` profile"));
     }
     only_keys(o, &PROFILE_KEYS, "the profile")?;
+    if crate::agent_access::profile_gate(profile).is_err() {
+        return Err(SqlRefusal::invalid_profile("`agent_access` must be \"allow\" or \"deny\""));
+    }
     let id = match opt_text(o, "id", MAX_ID_LEN, "the profile")? {
         Some(id) => id,
         None => return Err(SqlRefusal::invalid_profile("the profile needs an `id`")),

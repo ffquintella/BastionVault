@@ -31,7 +31,9 @@ The session tools: `bv_resource_ssh_exec`, which runs one command on a server
 over an SSH session the vault opens (see
 [Brokered SSH sessions](#brokered-ssh-sessions)), and `bv_resource_web_fetch`,
 which fetches one page of a web application over an HTTPS session the vault
-opens (see [Brokered web fetches](#brokered-web-fetches)).
+opens (see [Brokered web fetches](#brokered-web-fetches)), and
+`bv_resource_sql_query`, which runs one SQL text on a database resource
+through the SQL browser plugin, as you (see [Brokered SQL](#brokered-sql)).
 
 A grant's **path scope** is matched against the path the tool sends to the
 vault, not the argument the assistant typed. Each line is an exact path or a
@@ -48,6 +50,7 @@ prefix ending in `*`:
 | `bv_audit_read` (optional `from`, `to`, `limit`) | `sys/audit/events` |
 | `bv_resource_ssh_exec` (`resource`, `profile`, `command`) | `resources/secrets/<resource>/`, the path the `connect` capability is checked on |
 | `bv_resource_web_fetch` (`resource`, `profile`, `path`, optional `method`) | `resources/secrets/<resource>/`, likewise |
+| `bv_resource_sql_query` (`resource`, `profile`, `sql`) | `resources/secrets/<resource>/`, likewise |
 
 ### Reading the audit trail
 
@@ -81,7 +84,8 @@ returns plaintext or a private key (`bv_transit_decrypt`, `bv_totp_code`,
 connection. That is no longer true, and the statement is withdrawn.**
 `bv_resource_ssh_exec` connects from the vault to a server and runs a command
 there; `bv_resource_web_fetch` connects from the vault to a web application
-and fetches a page. Each is off unless you turn it on in five places (below),
+and fetches a page; `bv_resource_sql_query` runs SQL on a database through the
+SQL browser plugin. Each is off unless you turn it on in six places (below),
 and every call must be confirmed by a person.
 
 Tool descriptions are constants in the software. `sys/mcp/config` accepts a
@@ -138,10 +142,15 @@ that requires MFA, and `bvault mcp serve` has no equivalent. See
    (sudo). Turning it off ends running sessions within two seconds.
 3. The resource type: `connect.agent_sessions_max = "allow"` in the saved type
    configuration.
-4. The connection profile: `agent_access = "allow"`, an SSH profile with a
+4. The resource itself: `mcp_enabled = true` on its record — **Allow AI
+   assistants (MCP)** on the resource form. Absent means not allowed, and only
+   the JSON boolean `true` allows; any other value is refused when saved.
+   **Upgrading:** a resource that already had an agent-enabled profile is off
+   until its owner sets this (`mcp_resource_not_enabled`).
+5. The connection profile: `agent_access = "allow"`, an SSH profile with a
    `host_key_pin` (`SHA256:…`) and an `ssh-engine` (CA mode) or `secret`
    credential source.
-5. The pairing: `connect_allowed`, chosen when you approve the assistant. A
+6. The pairing: `connect_allowed`, chosen when you approve the assistant. A
    pairing that may also reveal secrets can carry a revealed secret into a
    command; the only check on that is you, reading the command before you
    allow it.
@@ -246,19 +255,20 @@ password, a cookie, a session URL or any response header but the content
 type. Everything in [Brokered SSH sessions](#brokered-ssh-sessions) about
 approval, MFA, pairing, limits, audit and transcripts applies unchanged.
 
-**What turns it on.** The same five places, with `web` instead of `ssh`, and a
+**What turns it on.** The same six places, with `web` instead of `ssh`, and a
 binary built with the `mcp_sessions_web` cargo feature:
 
 1. `protocols = ["web"]` (or `["ssh", "web"]`) in `mcp.brokered_sessions`;
 2. the runtime switch;
 3. the resource type's `connect.agent_sessions_max = "allow"`;
-4. the connection profile: `agent_access = "allow"` on a **web** profile whose
+4. the resource's `mcp_enabled = true`;
+5. the connection profile: `agent_access = "allow"` on a **web** profile whose
    `login_mode` is `open` or `http-auth` (with a `secret` credential source),
    whose `start_url` and `allowed_origins` are `https://`, and without
    `allow_insecure_http`. `form` and `sso` profiles are refused
    (`mcp_web_login_mode_unsupported`): filling a login form needs a browser,
    which waits on proxy mode or Rustion browser isolation;
-5. the pairing's brokered sessions, with `bv_resource_web_fetch` ticked.
+6. the pairing's brokered sessions, with `bv_resource_web_fetch` ticked.
 
 The operator needs `update` on `resources/v2/connect/agent/web/fetch` and
 `connect` on `resources/secrets/<resource>/*`.
@@ -300,6 +310,63 @@ cut. The profile's password, and every session cookie value the site set, are
 replaced with `<redacted:credential>` wherever the page echoes them, in every
 encoding the vault knows. Text a page hides with CSS is still returned: the
 reduction does not run the page's styles.
+
+## Brokered SQL
+
+`bv_resource_sql_query` lets a paired assistant run **one SQL text** — a
+`SELECT`, or a write — on a `database` resource. The vault runs it through the
+SQL browser plugin (`dbms-management`) **as you**: the plugin's classifier,
+your `sql_*` privileges, the profile's ceiling and the database login decide
+each statement, exactly as in the SQL workspace. The assistant gets each
+statement's outcome and at most 500 rows (and at most `max_output_bytes` of
+them). It never receives the database login. The design is in
+[`features/mcp-sql.md`](../features/mcp-sql.md).
+
+**Each call runs as you, and only that call.** When you approve the call, the
+gatekeeper asks the vault, with your own login, for a **delegation** bound to
+that exact SQL text, the resource, the profile and the pairing
+(`resources/v2/connect/agent/sql/delegate`). It is valid for 60 seconds and
+usable once; the assistant never sees it. The vault then decides the SQL with
+the assistant's token policies (never more than yours) and your identity, so
+SQL privileges shared with you apply to this call. Nothing else the assistant
+does gains your identity. The call is audited with both the assistant and you
+(`connect.agent.sql.query`, `connect.agent.sql.delegated`).
+
+**Every call is shown to you**, with the whole text: **Run SQL on *orders-db*,
+as you?** in the desktop app, `Run this SQL once, with your privileges?` at the
+terminal. **Allow this server for 10 min** is never offered for SQL.
+
+**What turns it on.** The same six places, with `sql`, and a registered SQL
+browser plugin:
+
+1. `protocols = ["sql"]` (with the others you use) in `mcp.brokered_sessions`;
+2. the runtime switch;
+3. the `database` type's `connect.agent_sessions_max = "allow"`;
+4. the resource's `mcp_enabled = true`;
+5. the `sql` profile: `agent_access = "allow"` (**Allow MCP agent sessions** in
+   the SQL profile editor), a stored `secret` login (dynamic credentials are
+   not released);
+6. the pairing's brokered sessions, with `bv_resource_sql_query` ticked.
+
+You also need `update` on `resources/v2/connect/agent/sql/*` (query and
+delegate), `connect` on `resources/secrets/<resource>/*`, the `sql_*`
+privileges the statements need, and an identity-backed login: the SQL browser
+binds every session to your identity. The plugin's `sql-gate` and
+`resource-credentials` grants must be live, and exactly one SQL browser plugin
+may be registered.
+
+**What runs.** One plugin session per call: opened, the text run once, its
+rows read, closed. Anything left uncommitted is rolled back at the close, so a
+write must commit in the same text (or run in autocommit). A profile with
+`sql.require_mfa` asks for your factor in the same dialog, bound to the call. A
+statement that needs a per-action step-up (`sql.step_up`) is refused for an
+assistant (`mcp_sql_step_up_unsupported`); nothing runs. A resource whose
+transport is `rustion-required` is refused, as in the SQL workspace.
+
+**What comes back.** Rows, column names and database messages are untrusted
+data: sanitized, wrapped in the untrusted preamble, and scrubbed of the
+profile's login wherever they echo it. The transcript keeps the text and the
+rows (credential-scrubbed) for 30 days, like the other session tools.
 
 ## Enabling the network endpoint
 
@@ -736,7 +803,12 @@ CSS, so text a page hides is returned.
 | `mcp_connect_not_allowed` | The pairing was not granted brokered sessions (`connect_allowed`) |
 | `mcp_confirmation_required` | A session call reached the vault without a gatekeeper's confirmation: the assistant called `/v2/mcp` directly, or through a gatekeeper older than this release |
 | `mcp_brokered_sessions_disabled` / `mcp_session_protocol_disabled` | A switch is off: `mcp.brokered_sessions`, its `protocols`, the runtime switch, or a build without `mcp_sessions_ssh` / `mcp_sessions_web` |
-| `mcp_session_profile_not_agent_enabled` | The type's `agent_sessions_max` or the profile's `agent_access` is not `allow` |
+| `mcp_session_profile_not_agent_enabled` | The type's `agent_sessions_max` or the profile's `agent_access` is not `allow`, or an `sql` profile does not parse strictly |
+| `mcp_resource_not_enabled` | The resource does not set `mcp_enabled = true` (Allow AI assistants on the resource form); every protocol |
+| `mcp_sql_delegation_required` / `mcp_sql_delegation_refused` | A SQL call reached the vault without your delegation (a gatekeeper older than this release) / the delegation was for another text, operator, pairing or resource, expired (60 s) or already used, or your login has no identity entity |
+| `mcp_sql_refused` | The SQL browser refused the text or a statement: your `sql_*` privileges, the classifier, the profile's ceiling or a credential release rule (named in the message) |
+| `mcp_sql_step_up_unsupported` | A statement needs a per-action step-up, which an assistant's call cannot do; nothing ran |
+| `mcp_sql_unavailable` | No SQL browser plugin (or more than one) is registered, or this server has no plugin host |
 | `mcp_session_mfa_required` / `mcp_session_mfa_unavailable` | The profile requires MFA and the call carried no ticket (a gatekeeper older than this release) / you cannot complete it here: not a userpass user, no factor enrolled, or only a security key at `bvault mcp serve` |
 | `mcp_namespace_not_permitted` | The exchange asked for a namespace your sign-in may not narrow to: not your own, nor beneath it with a child-visible sign-in, nor one assigned to you, or not a well-formed path. Nothing was minted |
 | `mcp_policy_not_in_namespace` | Only from a vault older than T470, which required a narrowed token's policies to exist by name in the target namespace. Current vaults never send it: the token uses your sign-in's own policies |

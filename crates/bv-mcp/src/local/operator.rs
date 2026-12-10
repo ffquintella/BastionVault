@@ -179,8 +179,10 @@ pub fn render_session_detail(call: &SessionCall) -> String {
     }
     let command = escape_for_display(&call.command);
     let lines = command.split('\n').count();
+    // SQL (`features/mcp-sql.md` §9): the text that runs, shown the same way.
+    let label = if call.protocol == "sql" { "SQL:      " } else { "Command:  " };
     let mut out = format!(
-        "Resource:  {}\nProfile:   {}\nProtocol:  {}\nCommand:   {} bytes, {} line{}",
+        "Resource:  {}\nProfile:   {}\nProtocol:  {}\n{label} {} bytes, {} line{}",
         escape_for_display(&call.resource),
         escape_for_display(&call.profile),
         call.protocol,
@@ -426,6 +428,29 @@ mod tests {
                 "Resource:  grafana\nProfile:   agent-api\nProtocol:  web\nRequest:   HEAD {path}\nPath:      {} bytes, with its query",
                 path.len()
             )
+        );
+    }
+
+    /// A SQL call shows its whole text, line by line, labelled as SQL.
+    #[test]
+    fn the_sql_detail_shows_the_whole_text() {
+        let sql = "DELETE FROM orders\nWHERE id = 42;";
+        let call = SessionCall {
+            tool: "bv_resource_sql_query",
+            protocol: "sql",
+            resource: "orders-db".into(),
+            profile: "agent-rw".into(),
+            command: sql.into(),
+            method: String::new(),
+            path: String::new(),
+            timeout_secs: None,
+            args_hash: "h".into(),
+            scope_subject: "resources/secrets/orders-db/".into(),
+        };
+        assert_eq!(
+            render_session_detail(&call),
+            "Resource:  orders-db\nProfile:   agent-rw\nProtocol:  sql\nSQL:       33 bytes, 2 lines\n  | DELETE FROM \
+             orders\n  | WHERE id = 42;"
         );
     }
 

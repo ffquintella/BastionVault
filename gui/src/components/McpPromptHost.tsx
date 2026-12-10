@@ -459,10 +459,11 @@ function McpCallConfirmModal({ prompt, onDone }: { prompt: McpConfirmPrompt; onD
  *  escaped anything that could hide or disguise text. */
 function CommandBox({ session }: { session: McpSessionPrompt }) {
   const lines = session.command.split("\n");
+  const label = session.protocol === "sql" ? "SQL" : "Command";
   return (
     <div className="space-y-1">
       <p className="text-xs text-[var(--color-text-muted)]">
-        {`Command — ${session.command_bytes} bytes, ${lines.length} line${lines.length === 1 ? "" : "s"}`}
+        {`${label} — ${session.command_bytes} bytes, ${lines.length} line${lines.length === 1 ? "" : "s"}`}
       </p>
       <div
         data-testid="mcp-session-command"
@@ -586,19 +587,27 @@ function McpSessionConfirmModal({
 
   const canRunWithCode = hasTotp && /^\d{6,10}$/.test(code.trim());
   const web = session.protocol === "web";
+  // SQL runs as the operator (features/mcp-sql.md): every call is asked,
+  // so it is never offered "allow for 10 min".
+  const sql = session.protocol === "sql";
   const act = web ? "fetch" : "run";
+  const title = web
+    ? `Fetch a page from ${session.resource}?`
+    : sql
+      ? `Run SQL on ${session.resource}, as you?`
+      : `Run a command on ${session.resource}?`;
   return (
     <Modal
       open
       onClose={() => void send(false)}
-      title={web ? `Fetch a page from ${session.resource}?` : `Run a command on ${session.resource}?`}
+      title={title}
       size="lg"
       actions={
         <>
           <Button variant="ghost" onClick={() => void send(false)} disabled={busy !== null} autoFocus>
             Deny
           </Button>
-          {!needsMfa && (
+          {!needsMfa && !sql && (
             <Button
               variant="ghost"
               onClick={() => void send(true, undefined, true)}
@@ -640,7 +649,7 @@ function McpSessionConfirmModal({
       <div className="space-y-3 text-sm">
         <p>
           <span className="font-medium">{prompt.client_name}</span> wants to{" "}
-          {web ? "fetch a page from" : "run a command on"}{" "}
+          {web ? "fetch a page from" : sql ? "run SQL, with your own SQL privileges, on" : "run a command on"}{" "}
           <span className="font-medium break-all">{session.resource}</span> over{" "}
           {web ? "HTTPS" : session.protocol.toUpperCase()}, through a session the vault opens and closes for this one
           call.
@@ -685,7 +694,9 @@ function McpSessionConfirmModal({
         <p className="text-xs text-[var(--color-text-muted)]">
           {web
             ? "Read the request: it is sent exactly as shown to the profile's own address. When the site asks for a login, the vault answers with the profile's credential, which the assistant never sees. The page text goes back to the assistant."
-            : "Read the command: it runs exactly as shown, with the profile's credential, which the assistant never sees. Its output goes back to the assistant."}
+            : sql
+              ? "Read the SQL: it runs exactly as shown, with the profile's database login, which the assistant never sees, and only as far as your own SQL privileges allow. Approving lends your identity to this one statement. Anything left uncommitted is rolled back when the session closes. The rows go back to the assistant."
+              : "Read the command: it runs exactly as shown, with the profile's credential, which the assistant never sees. Its output goes back to the assistant."}
         </p>
         {needsMfa && (
           <div className="space-y-2 rounded border border-[var(--color-border)] p-3">

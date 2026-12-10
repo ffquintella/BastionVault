@@ -22,6 +22,7 @@ mod kv_version_read;
 mod mcp_access;
 mod mcp_sessions_ssh;
 mod mcp_sessions_web;
+mod mcp_sql;
 mod mcp_transcripts;
 mod notifications;
 mod oidc;

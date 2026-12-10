@@ -4294,8 +4294,11 @@ never run at root), `mcp_connect_not_allowed` (a
 session tool on a token without `connect_allowed` and `confirm_connect`) and
 `mcp_connect_requires_local_operator` (a session tool on an app token,
 always), plus the session handlers' codes listed under
-[`resources/v2/connect/agent/ssh/exec`](#post-resourcesv2connectagentsshexec-mcp-only)
-and [`resources/v2/connect/agent/web/fetch`](#post-resourcesv2connectagentwebfetch-mcp-only).
+[`resources/v2/connect/agent/ssh/exec`](#post-resourcesv2connectagentsshexec-mcp-only),
+[`resources/v2/connect/agent/web/fetch`](#post-resourcesv2connectagentwebfetch-mcp-only)
+and [`resources/v2/connect/agent/sql/query`](#post-resourcesv2connectagentsqlquery-mcp-only).
+Every session route also refuses a resource without `mcp_enabled = true`
+(`mcp_resource_not_enabled`, `features/mcp-sql.md` §3).
 
 `params._meta` may carry, besides `io.modelcontextprotocol/*`, the local
 gatekeeper's `io.bastionvault/confirmation` (the operator approved this call)
@@ -4757,6 +4760,69 @@ and the pairing, operator and confirmation fields the SSH event carries);
 after dialing (an off-list redirect, a refused hop, a refused certificate);
 `connect.agent.aborted` for a timeout, a revocation or a failure. Every fetch
 that sent a request is recorded in a transcript.
+
+### `POST resources/v2/connect/agent/sql/query` (MCP only)
+
+The route behind `bv_resource_sql_query` ([spec](../features/mcp-sql.md)):
+one SQL text run on a `database` resource through the SQL browser plugin, as
+the operator who confirmed it. Internal to MCP like the SSH route (`403
+mcp_connect_not_allowed` for a request the dispatcher did not route), not in
+the `default` policy, and v2 only:
+
+```hcl
+path "resources/v2/connect/agent/sql/*"      { capabilities = ["update"] }   # query + delegate
+path "resources/secrets/<resource>/*"        { capabilities = ["connect"] }
+path "resources/resources/<resource>/sql/*"  { capabilities = ["sql_select"] } # what the statements need
+```
+
+`sql` must be in `mcp.brokered_sessions.protocols`; no cargo feature is
+needed (the plugin runs the session). Body (built by the dispatcher):
+`resource`, `profile_id`, `sql` (1-16384 bytes, no control, bidi, zero-width
+or tag character), optional `timeout_secs`, the relayed `connect_ticket` (an
+`sql.require_mfa` profile) and `operator_delegation` (always).
+
+| Step | Refusal |
+|---|---|
+| Dispatched, pairing, `connect_allowed`, gatekeeper confirmation | `mcp_connect_not_allowed`, `mcp_connect_requires_local_operator`, `mcp_confirmation_required` |
+| `sql` re-checked with the dispatcher's rule | `mcp_invalid_argument` |
+| `sql` listed, switches on | `mcp_brokered_sessions_disabled`, `mcp_session_protocol_disabled` |
+| `connect` on `resources/secrets/<resource>/` (policy grants of the MCP token) | the vault's permission denial |
+| The type's `agent_sessions_max`, the resource's `mcp_enabled`, the profile's `agent_access`, a strict `sql` profile with a stored secret, `sql` offered by the `database` type | `mcp_session_profile_not_agent_enabled`, `mcp_resource_not_enabled`, `agent_policy_invalid`, `mcp_session_login_class_unsupported` |
+| The operator's delegation for this exact call (below), single use | `mcp_sql_delegation_required`, `mcp_sql_delegation_refused` |
+| The operator's MFA ticket for this call, when `sql.require_mfa` | `mcp_session_mfa_required`, `mcp_session_mfa_unavailable`, `mcp_session_mfa_ticket_refused` |
+| Rate and concurrency | `mcp_rate_limited`, `mcp_session_busy` |
+| The endpoint's addresses against the destination policy (the plugin resolves again and applies its own `allowed_networks`) | `mcp_session_destination_refused` |
+| The plugin: classifier, the operator's `sql_*` privileges, ceiling, release rules | `mcp_sql_refused`, `mcp_session_requires_bastion` (`rustion-required`), `mcp_sql_step_up_unsupported`, `mcp_sql_unavailable` |
+
+**As the operator.** The plugin's invocations carry a caller built from the
+MCP token's policies and the operator's identity (`McpBinding.operator`), and
+from nothing in the body. One plugin session per call: open, execute, read the
+pages, close (rolling back anything uncommitted).
+
+Response `data` (wrapped by the dispatcher in the untrusted envelope):
+`session_id`, `engine`, `state` (`done` | `failed` | `cancelled`),
+`statements` (the plugin's per-statement outcomes), `columns`, `rows` (arrays
+of cells, at most 500 rows and `max_output_bytes`), `rows_returned`,
+`truncated`, `row_cap`, `credential_echo_redacted`, `duration_ms`. Every
+string is scrubbed of the profile's login and sanitized.
+
+### `POST resources/v2/connect/agent/sql/delegate`
+
+Called by the local gatekeeper **with the operator's own session** after the
+operator approved one SQL call ([spec](../features/mcp-sql.md) §5). Refused
+for an MCP-bound token and for a login without an identity entity.
+
+```jsonc
+{ "resource": "orders-db", "profile_id": "agent-rw",
+  "mcp_call": { "pairing_id": "…", "tool": "bv_resource_sql_query", "args_hash": "<64 hex>" } }
+// data: { "ticket": "<opaque>", "expires_at": "<RFC 3339>" }
+```
+
+The ticket is bound to the operator, the namespace the call runs in, the
+resource, the profile and the call; it expires after 60 seconds and is
+redeemed once, deleted before it is compared. Only its SHA-256 is stored
+(barrier root, `connect/agent-sql-delegations/`). It is not an MFA ticket and
+is never accepted as one. Audited as `connect.agent.sql.delegated`.
 
 ### `POST resources/v2/connect/mfa/verify` with `mcp_call`
 

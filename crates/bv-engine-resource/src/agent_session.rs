@@ -5,9 +5,9 @@
 //! and `agent_web` (Phase 2) both run their calls through these, so a check
 //! is written once and holds for every protocol.
 //!
-//! The half that only a compiled executor needs (the ticket, the transport
-//! and destination checks, revocation) is behind the executor features, as
-//! the executors themselves are.
+//! The half that only a running session needs (the ticket, the transport
+//! and destination checks, revocation) is compiled in every async build:
+//! the SQL route (`agent_sql`) uses it without an executor feature.
 
 use serde_json::Value;
 
@@ -51,10 +51,7 @@ impl SessionRefusal {
 /// How a call ended, when it did not return output. `Vault` and `Ended`
 /// come from an executor's half, so a build without one never makes them.
 #[derive(Debug)]
-#[cfg_attr(
-    not(all(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web"), not(feature = "sync_handler"))),
-    allow(dead_code)
-)]
+#[cfg_attr(feature = "sync_handler", allow(dead_code))]
 pub(crate) enum CallError {
     /// Refused before anything was dialed: the handler emits
     /// `connect.agent.refused` with `reason`.
@@ -318,11 +315,13 @@ pub(crate) fn decide_route(
     }
 }
 
-#[cfg(all(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web"), not(feature = "sync_handler")))]
+// The SQL route (`agent_sql`) runs its call through the plugin host rather
+// than a compiled-in executor, so it needs this half in every async build.
+#[cfg(not(feature = "sync_handler"))]
 pub(crate) use executor::*;
 
 /// The executors' shared half.
-#[cfg(all(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web"), not(feature = "sync_handler")))]
+#[cfg(not(feature = "sync_handler"))]
 mod executor {
     use std::{
         num::NonZeroU32,
@@ -509,6 +508,7 @@ mod executor {
     /// is refused: guessing "direct" is how a lock gets bypassed. A route
     /// that cannot take an agent session (the web tool) refuses
     /// [`TransportRoute::Bastion`] itself.
+    #[cfg_attr(not(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web")), allow(dead_code))]
     pub async fn check_transport(
         backend: &ResourceBackendInner,
         req: &Request,

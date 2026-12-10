@@ -562,6 +562,14 @@ It is never consulted by ACL evaluation, share resolution, ownership,
 templating or the connect gate. A regression test asserts that a share to the
 operator's entity does not authorize an agent session (Testing).
 
+**Amended by T592 ([mcp-sql.md](mcp-sql.md)):** a third reader, narrowly.
+For one `bv_resource_sql_query` call that carries a delegation the operator's
+own session minted for that exact SQL text, the operator's identity is lent
+to the SQL browser plugin's invocations, so the `sql_*` privilege decision
+(templates and shares included) is the operator's, under the MCP token's own
+policies. Nothing else changes: the token stays entity-less, and the connect
+gate above still uses policy grants only.
+
 #### 3.1 MFA step-up by the operator, bound to one call
 
 Decided 2026-10-14 by the owner: MFA-gated profiles are in scope, and the
@@ -1304,6 +1312,7 @@ their responses, are kept 30 days, and are then pruned.
 | `connect_allowed` | per binding | `false` | `mcp_connect_not_allowed` |
 | `agent_sessions_max` | per resource type | `deny` | `mcp_session_profile_not_agent_enabled` |
 | `agent_access` | per connection profile | absent = deny | `mcp_session_profile_not_agent_enabled` |
+| `mcp_enabled` | per resource record (T592, [mcp-sql.md](mcp-sql.md) §3) | absent = deny | `mcp_resource_not_enabled` |
 
 Decided 2026-10-14 by the owner: the resource-type ceiling `agent_sessions_max`
 is kept, in the manner of `web_exposure_max`

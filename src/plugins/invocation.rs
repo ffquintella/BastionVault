@@ -5,7 +5,20 @@
 
 use std::sync::{Arc, Mutex};
 
+use zeroize::Zeroizing;
+
 use crate::logical::Request;
+
+/// The one connect-MFA redemption an MCP SQL call carries into the plugin
+/// (`features/mcp-sql.md` §6 step 3): the vault already redeemed the
+/// operator's ticket bound to the call; this nonce lets the plugin's own
+/// gate see that, once, for this exact profile.
+struct AgentMfaNonce {
+    namespace: String,
+    resource: String,
+    profile: String,
+    nonce: Zeroizing<String>,
+}
 
 /// The caller of one plugin invocation. Built by the host from the routed
 /// request, never from anything the plugin sends, and alive only while that
@@ -16,6 +29,10 @@ pub struct InvocationCaller {
     /// Connect-MFA tickets redeemed during this invocation, as
     /// `(namespace, resource, profile)`; shared by every clone of it.
     mfa_redeemed: Arc<Mutex<Vec<(String, String, String)>>>,
+    /// `Some` only for an invocation the MCP SQL bridge built
+    /// (`features/mcp-sql.md` §6): such a caller redeems no human ticket,
+    /// only its own nonce, when it holds one.
+    agent: Option<Arc<Mutex<Option<AgentMfaNonce>>>>,
 }
 
 impl InvocationCaller {
@@ -32,7 +49,38 @@ impl InvocationCaller {
         snapshot.secret = None;
         snapshot.match_path = None;
         snapshot.mcp_audit = None;
-        Some(Self { req: Arc::new(snapshot), mfa_redeemed: Arc::default() })
+        Some(Self { req: Arc::new(snapshot), mfa_redeemed: Arc::default(), agent: None })
+    }
+
+    /// The caller of an MCP SQL call's plugin invocations: the operator
+    /// principal the resource engine built, snapshot like
+    /// [`Self::from_request`], with the MFA nonce when the vault redeemed the
+    /// operator's ticket for this call. `nonce` is `(namespace, resource,
+    /// profile, value)`.
+    pub fn for_agent_call(req: &Request, nonce: Option<(String, String, String, Zeroizing<String>)>) -> Option<Self> {
+        let mut caller = Self::from_request(req)?;
+        let nonce =
+            nonce.map(|(namespace, resource, profile, nonce)| AgentMfaNonce { namespace, resource, profile, nonce });
+        caller.agent = Some(Arc::new(Mutex::new(nonce)));
+        Some(caller)
+    }
+
+    /// Whether the MCP SQL bridge built this caller.
+    pub fn is_agent_call(&self) -> bool {
+        self.agent.is_some()
+    }
+
+    /// Spend the agent call's nonce on `presented` for exactly
+    /// `(namespace, resource, profile)`. The slot is emptied by the first
+    /// presentation whatever it holds, so a wrong guess burns it and the
+    /// plain comparison leaks nothing that a second try could use.
+    pub fn take_agent_mfa_nonce(&self, namespace: &str, resource: &str, profile: &str, presented: &str) -> bool {
+        let Some(slot) = &self.agent else { return false };
+        let Some(held) = slot.lock().unwrap_or_else(|p| p.into_inner()).take() else { return false };
+        held.namespace == namespace
+            && held.resource == resource
+            && held.profile == profile
+            && held.nonce.as_bytes() == presented.as_bytes()
     }
 
     /// Record that this invocation redeemed a connect-MFA ticket for
@@ -95,6 +143,30 @@ mod tests {
         assert_eq!(c.request().client_token, "tok");
         assert_eq!(c.request().namespace_path.as_deref(), Some("dti"));
         assert!(c.request().body.is_none() && c.request().data.is_none());
+    }
+
+    /// The MCP SQL nonce redeems once, only for its triple and value, and
+    /// only on the invocation the bridge built.
+    #[test]
+    fn an_agent_nonce_is_spent_once_and_only_for_its_triple() {
+        let mut req = Request::new("dbms/v2/sessions");
+        req.auth = Some(Auth::default());
+        let nonce = || Some(("".to_string(), "orders-db".to_string(), "rw".to_string(), Zeroizing::new("n-1".into())));
+        let c = InvocationCaller::for_agent_call(&req, nonce()).unwrap();
+        assert!(c.is_agent_call());
+        assert!(c.take_agent_mfa_nonce("", "orders-db", "rw", "n-1"));
+        assert!(!c.take_agent_mfa_nonce("", "orders-db", "rw", "n-1"), "spent");
+        for (ns, r, p, v) in [("t", "orders-db", "rw", "n-1"), ("", "x", "rw", "n-1"), ("", "orders-db", "ro", "n-1")] {
+            let c = InvocationCaller::for_agent_call(&req, nonce()).unwrap();
+            assert!(!c.take_agent_mfa_nonce(ns, r, p, v));
+            assert!(!c.take_agent_mfa_nonce("", "orders-db", "rw", "n-1"), "a wrong try burns it");
+        }
+        let c = InvocationCaller::for_agent_call(&req, nonce()).unwrap();
+        assert!(!c.take_agent_mfa_nonce("", "orders-db", "rw", "n-2"));
+        let plain = InvocationCaller::from_request(&req).unwrap();
+        assert!(!plain.is_agent_call() && !plain.take_agent_mfa_nonce("", "orders-db", "rw", "n-1"));
+        let ungated = InvocationCaller::for_agent_call(&req, None).unwrap();
+        assert!(ungated.is_agent_call() && !ungated.take_agent_mfa_nonce("", "orders-db", "rw", ""));
     }
 
     /// A redemption is shared by the invocation's clones, bound to its

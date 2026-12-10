@@ -114,7 +114,9 @@ fn unknown_or_misplaced_profile_keys_fail_closed() {
     for (key, value) in [
         ("require_mfa", json!(true)),
         ("target_host", json!("db2")),
-        ("agent_access", json!("allow")),
+        // The MCP profile tier is admitted, but only with its own vocabulary.
+        ("agent_access", json!("ALLOW")),
+        ("agent_access", json!(true)),
         ("kind", json!("rustion")),
         ("username", json!("sa")),
         ("is_default", json!("yes")),
@@ -123,6 +125,13 @@ fn unknown_or_misplaced_profile_keys_fail_closed() {
         assert_eq!(code(parse_sql_profile(&p, SqlEngine::Postgresql)), "invalid_profile", "{key}={value}");
         p.as_object_mut().unwrap().remove(key);
     }
+    // `agent_access` is the MCP profile tier (features/mcp-sql.md §3): the
+    // parser admits `allow` and `deny`, and leaves the decision to the gate.
+    for value in [json!("allow"), json!("deny"), Value::Null] {
+        p["agent_access"] = value.clone();
+        assert!(parse_sql_profile(&p, SqlEngine::Postgresql).is_ok(), "agent_access={value}");
+    }
+    p.as_object_mut().unwrap().remove("agent_access");
     let targets = [
         json!("db1:5432"),
         json!({ "host": "db1/x" }),

@@ -538,7 +538,7 @@ block lives in the one file that declares `mcp` (see above).
 mcp {
   brokered_sessions {
     enabled                  = false
-    protocols                = []   # subset of ["ssh", "web", "rdp"]
+    protocols                = []   # subset of ["ssh", "web", "rdp", "sql"]
     allowed_target_cidrs     = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
     max_concurrent           = 4
     rate_per_binding_per_min = 6

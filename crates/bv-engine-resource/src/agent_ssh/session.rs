@@ -301,7 +301,7 @@ pub(crate) async fn prepare_and_run(
             format!("the {} resource type configuration is not a JSON object", source.as_str()),
         ),
     })?;
-    agent_access::check_agent_enabled(types.type_def(type_id), &profile)
+    agent_access::check_agent_enabled(types.type_def(type_id), &meta, &profile)
         .map_err(|r| refused(r.code(), r.status(), r.to_string()))?;
 
     // 7. The route, before MFA: a refusal here costs the operator no ticket.

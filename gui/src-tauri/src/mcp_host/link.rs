@@ -28,12 +28,13 @@ use bastion_vault::{
 };
 use bv_client::{Backend, Operation};
 use bv_mcp::{
+    dispatcher::SQL_DELEGATE_PATH,
     local::{
         exchange_request_body, mfa_begin_body, mfa_begin_error, mfa_preflight_from_begin, mfa_verify_body,
-        minted_token_from_exchange, operator_namespace_from_lookup, ticket_from_verify, vault_error_text,
-        vault_id_from_answer, vault_identity_request_body, ForwardError, McpCallRef, MfaBeginError, MfaFactor,
-        MfaPreflight, MintedToken, VaultLink, CONNECT_MFA_BEGIN_PATH, CONNECT_MFA_VERIFY_PATH, NAMESPACE_HEADER,
-        TOKEN_LOOKUP_SELF_PATH,
+        minted_token_from_exchange, operator_namespace_from_lookup, sql_delegate_body, ticket_from_delegate,
+        ticket_from_verify, vault_error_text, vault_id_from_answer, vault_identity_request_body, ForwardError,
+        McpCallRef, MfaBeginError, MfaFactor, MfaPreflight, MintedToken, VaultLink, CONNECT_MFA_BEGIN_PATH,
+        CONNECT_MFA_VERIFY_PATH, NAMESPACE_HEADER, TOKEN_LOOKUP_SELF_PATH,
     },
     pairing::{hash_token, new_pairing_token, now_secs, PairingRecord},
     request_state::SingleUseGuard,
@@ -406,6 +407,20 @@ impl VaultLink for GuiVaultLink {
             mfa_verify_body(resource, profile_id, factor, call),
         )?;
         ticket_from_verify(&answer)
+    }
+
+    /// `features/mcp-sql.md` §5: with the operator's own session, once the
+    /// operator approved the SQL call in the dialog.
+    fn agent_sql_delegate(
+        &self,
+        namespace: Option<&str>,
+        resource: &str,
+        profile_id: &str,
+        call: &McpCallRef,
+    ) -> Result<Zeroizing<String>, String> {
+        let answer =
+            self.operator_write(namespace, SQL_DELEGATE_PATH, sql_delegate_body(resource, profile_id, call))?;
+        ticket_from_delegate(&answer)
     }
 
     fn operator_namespace(&self) -> Option<String> {

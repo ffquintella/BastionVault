@@ -182,6 +182,18 @@ pub fn connect_ticket(meta: Option<&Value>) -> Option<&str> {
     (!ticket.is_empty() && ticket.len() <= MAX_CONNECT_TICKET_LEN).then_some(ticket)
 }
 
+/// The `_meta` key under which the gatekeeper relays the operator's
+/// delegation ticket for one `bv_resource_sql_query` call
+/// (`features/mcp-sql.md` §5). Same rules as the MFA ticket's key.
+pub const OPERATOR_DELEGATION_META_KEY: &str = "io.bastionvault/operator_delegation";
+
+/// The relayed delegation ticket, read like [`connect_ticket`]: the vault
+/// redeems it single-use against the call.
+pub fn operator_delegation(meta: Option<&Value>) -> Option<&str> {
+    let ticket = meta?.get(OPERATOR_DELEGATION_META_KEY)?.as_str()?.trim();
+    (!ticket.is_empty() && ticket.len() <= MAX_CONNECT_TICKET_LEN).then_some(ticket)
+}
+
 #[cfg(test)]
 mod confirmation_tests {
     use super::*;
