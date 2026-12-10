@@ -1,39 +1,25 @@
-//! Actix-web middleware function, captures and monitors HTTP requests.
-//!
-//! # Usage
-//! The actix-web middleware function could be used as following:
-//!
-//! ```text
-//! let mut http_server = HttpServer::new(move || {
-//!        App::new()
-//!            //skip
-//!            .wrap(from_fn(metrics_midleware))
-//!            //skip
-//!    })
-//! ```
+//! Middleware that counts and times every HTTP request into the Prometheus
+//! families, labelled by raw path, method and status. Wrap it outermost
+//! (`App::wrap(metrics::layer)` last), as `bvault server` does.
 use std::{
     sync::{Arc, RwLock},
     time::Instant,
 };
 
-use actix_web::{
-    body::MessageBody,
-    dev::{ServiceRequest, ServiceResponse},
-    http::Method,
-    middleware::Next,
-    web::Data,
-    Error,
-};
+use axum::{extract::Request, middleware::Next, response::Response};
 
+use crate::transport::{http::Method, web::Data, SharedAppData};
 use bv_metrics::http_metrics::HttpLabel;
 use bv_metrics::{http_metrics::MetricsMethod, manager::MetricsManager};
 
-pub async fn metrics_midleware(
-    req: ServiceRequest,
-    next: Next<impl MessageBody>,
-) -> Result<ServiceResponse<impl MessageBody>, Error> {
+/// Wrap a router in the request metrics.
+pub fn layer(router: axum::Router) -> axum::Router {
+    router.layer(axum::middleware::from_fn(metrics_midleware))
+}
+
+pub async fn metrics_midleware(req: Request, next: Next) -> Response {
     let start_time = Instant::now();
-    let path = req.path().to_string();
+    let path = req.uri().path().to_string();
     let method = match *req.method() {
         Method::GET => MetricsMethod::GET,
         _ if *req.method() == "LIST" => MetricsMethod::LIST,
@@ -42,19 +28,21 @@ pub async fn metrics_midleware(
         Method::DELETE => MetricsMethod::DELETE,
         _ => MetricsMethod::OTHER,
     };
+    let manager =
+        req.extensions().get::<SharedAppData>().and_then(|d| d.0.get::<Data<Arc<RwLock<MetricsManager>>>>().cloned());
 
-    let res = next.call(req).await?;
+    let res = next.run(req).await;
 
     let status = res.status().as_u16();
     let label = HttpLabel { path, method, status };
-    if let Some(m) = res.request().app_data::<Data<Arc<RwLock<MetricsManager>>>>() {
+    if let Some(m) = manager {
         let metrics_manager = m.read().unwrap();
         metrics_manager.http_metrics.increment_request_count(&label);
         let duration = start_time.elapsed().as_secs_f64();
         metrics_manager.http_metrics.observe_duration(&label, duration);
     }
 
-    Ok(res)
+    res
 }
 
 #[cfg(test)]

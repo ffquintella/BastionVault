@@ -56,8 +56,9 @@ path never touches storage.
 
 ### Middleware (`src/dos/middleware.rs`)
 
-An actix `from_fn` layer wrapped outermost in the `App` (before logging and
-metrics). It resolves the client IP with `ClientIp::resolve` — honoring
+An axum `from_fn` layer (`bv-server`'s `middleware::dos`) wrapped first in the
+`App`, so it sits inside the metrics layer and the access log: a refused request
+is still logged and counted. It resolves the client IP with `ClientIp::resolve` — honoring
 `BASTIONVAULT_TRUSTED_PROXIES` / `X-Forwarded-For` / `Forwarded` exactly as the
 logical handler does, so deployments behind a reverse proxy key on the real
 client, not the proxy — then calls `guard.check`. On a ban it short-circuits

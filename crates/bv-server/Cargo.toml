@@ -2,7 +2,7 @@
 name = "bv-server"
 version = "0.41.0"
 edition = "2021"
-description = "BastionVault's HTTP(S) API surface: the actix-web routes, middleware and TLS plumbing"
+description = "BastionVault's HTTP(S) API surface: the routes, middleware and TLS plumbing"
 license = "Apache-2.0"
 repository = "https://github.com/ffquintella/BastionVault"
 
@@ -15,10 +15,9 @@ publish = ["uox-bastionvault"]
 # HTTP surface is the assembly layer -- it mounts the kernel, the plugin
 # runtime, the exchange, the backup and the scheduled-export subsystems, so
 # something has to name all of them, and that something cannot be underneath
-# them. What the split buys is the other direction: `actix-web` and
-# `actix-tls` are no longer dependencies of the library, so the Tauri host and
-# every consumer that embeds a vault without serving HTTP stops building a web
-# framework.
+# them. What the split buys is the other direction: the web framework is no
+# longer a dependency of the library, so the Tauri host and every consumer that
+# embeds a vault without serving HTTP stops building one.
 
 [dependencies]
 bastion_vault = { path = "../..", version = "0.55.0", registry = "uox-bastionvault", default-features = false }
@@ -36,8 +35,46 @@ bv_plugin_surface = { path = "../bv_plugin_surface", version = "0.42.0", registr
 # `bastion_vault::mcp_endpoint`, shared with the desktop app's embedded vault.
 bv-mcp = { path = "../bv-mcp", version = "0.3.0", registry = "uox-bastionvault" }
 
-actix-web = { version = "4.13", features = ["rustls-0_23"] }
-actix-tls = "3.5"
+# The HTTP stack (replacing actix-web 4, whose `actix-http` is pinned to
+# `h2 0.3` and `cookie 0.16`: RUSTSEC-2026-0258, RUSTSEC-2026-0594). axum is
+# the service / middleware layer only (no default features: no `serve`, no
+# matchit routing -- `transport::router` keeps the ordered first-match table
+# the route inventory depends on); hyper 1 + hyper-util serve HTTP/1.1 and
+# HTTP/2 (h2 0.4) on worker-local runtimes; tokio-rustls does the handshake
+# with the `rustls::ServerConfig` the caller builds (no provider of its own).
+# All were already in the lockfile via hiqlite / reqwest, so this adds no new
+# crate, no `openssl-sys` and no `aws-lc-sys` beyond the rustls provider the
+# listener already used.
+axum = { version = "0.8", default-features = false }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "server-graceful", "service", "tokio", "http1", "http2"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tower = { version = "0.5", features = ["util"] }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await", "async-await-macro"] }
+# Listening sockets with backlog 1024 and SO_REUSEADDR, made before a runtime
+# exists (the CLI binds before it starts one).
+socket2 = "0.6"
+# `Set-Cookie` formatting and request-cookie parsing (percent-decoded), as
+# actix-web did with cookie 0.16; 0.18 formats the same attributes the same way.
+cookie = { version = "0.18", features = ["percent-encode"] }
+# `web::Json`'s Content-Type check (`application/json` or a `+json` suffix).
+mime = "0.3"
+# Route patterns with `{name}` / `{name:.*}` segments, compiled once at startup.
+regex = "1.12"
+# `web::Query`.
+serde_urlencoded = "0.7"
+# Request-body `Content-Encoding` (gzip, deflate, br, zstd), which actix-web's
+# default features decoded for every body extractor; kept so a client that
+# compresses its request is still understood. Decoding writes into a buffer
+# capped at the extractor's limit, so a bomb stops there. All pure Rust except
+# zstd, which the root crate already links.
+flate2 = "1"
+brotli-decompressor = "6"
+zstd = "0.14"
 base64 = "0.23"
 blake3 = "1.8"
 chrono = "0.4"
@@ -54,7 +91,7 @@ rustls = { version = "0.23.37", features = ["aws_lc_rs"] }
 serde = { version = "^1.0", features = ["derive", "rc", "alloc"] }
 serde_json = "^1.0"
 thiserror = { version = "^2.0" }
-tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "time", "io-util"] }
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "time", "io-util", "net", "sync", "signal"] }
 # `sys.rs` uses it for the cluster-peer probes; `test_support`'s harness uses
 # it to drive the server it starts.
 # `platform-verifier` is required by `RootCerts::PlatformVerifier` in the
@@ -63,11 +100,6 @@ ureq = { version = "3.3", features = ["json", "socks-proxy", "win-system-proxy",
 uuid = { version = "1", features = ["v4"] }
 zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 
-# `test_support`'s harness only. `http::Request::builder` builds the requests
-# it sends over the wire; `actix-rt` stops the `System` the harness runs the
-# server on.
-actix-rt = { version = "2.11", optional = true }
-http = { version = "1", optional = true }
 
 [dev-dependencies]
 # Re-declared to turn on the fixtures this crate's own tests need
@@ -77,6 +109,15 @@ http = { version = "1", optional = true }
 bastion_vault = { path = "../..", features = ["test-support"] }
 bv-server = { path = ".", features = ["test-support"] }
 ctor = "1.0"
+# The wire-level conformance test (`conformance_tests.rs`) sends compressed
+# request bodies in every encoding the listener decodes.
+brotli = "9"
+flate2 = "1"
+zstd = "0.14"
+# The listener tests (`transport/server_tests.rs`) mint throwaway server and
+# client certificates and drive HTTP/1.1 and HTTP/2 with hyper's client.
+rcgen = "0.14"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
 
 [features]
 default = []
@@ -84,7 +125,7 @@ default = []
 # spawns threads, binds ports and shells out to the `bvault` binary.
 # `bastion_vault` dev-depends on this crate with the feature on -- a
 # dev-dependency cycle, which cargo allows.
-test-support = ["dep:actix-rt", "dep:http", "bastion_vault/test-support"]
+test-support = ["bastion_vault/test-support"]
 sync_handler = ["maybe-async/is_sync", "bastion_vault/sync_handler"]
 storage_mysql = ["bastion_vault/storage_mysql"]
 storage_hiqlite = ["bastion_vault/storage_hiqlite"]

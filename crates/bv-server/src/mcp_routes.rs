@@ -15,7 +15,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use actix_web::{web, HttpRequest, HttpResponse};
+use crate::transport::{web, HttpRequest, HttpResponse};
 use bastion_vault::mcp_endpoint::{self, McpEndpoint, McpEndpointOutcome};
 use bv_mcp::request_state::SingleUseGuard;
 use serde_json::{json, Value};
@@ -68,7 +68,7 @@ fn transport_gate(req: &HttpRequest, cfg: &McpConfig) -> Option<HttpResponse> {
         return None;
     }
     Some(response_error(
-        actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+        crate::transport::http::StatusCode::SERVICE_UNAVAILABLE,
         "mcp_requires_tls: MCP is served over TLS only (or plaintext on a loopback-only listener with mcp.allow_plaintext_loopback = true)",
     ))
 }
@@ -80,7 +80,7 @@ fn transport_gate(req: &HttpRequest, cfg: &McpConfig) -> Option<HttpResponse> {
 fn hybrid_kex_gate(cfg: &McpConfig) -> Option<HttpResponse> {
     cfg.require_hybrid_kex.then(|| {
         response_error(
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+            crate::transport::http::StatusCode::SERVICE_UNAVAILABLE,
             "mcp_hybrid_kex_unverifiable: mcp.require_hybrid_kex is set but this build cannot verify the negotiated key exchange, so /v2/mcp is not served",
         )
     })
@@ -118,7 +118,10 @@ async fn mcp_token_exchange(
     mcp_config: web::Data<McpConfig>,
 ) -> Result<HttpResponse, HttpError> {
     if !mcp_config.enabled {
-        return Ok(response_error(actix_web::http::StatusCode::SERVICE_UNAVAILABLE, "MCP Access is not enabled"));
+        return Ok(response_error(
+            crate::transport::http::StatusCode::SERVICE_UNAVAILABLE,
+            "MCP Access is not enabled",
+        ));
     }
     if let Some(refusal) = transport_gate(&req, &mcp_config) {
         return Ok(refusal);
@@ -167,7 +170,10 @@ async fn mcp_dispatch(
     mcp_config: web::Data<McpConfig>,
 ) -> Result<HttpResponse, HttpError> {
     if !mcp_config.enabled {
-        return Ok(response_error(actix_web::http::StatusCode::SERVICE_UNAVAILABLE, "MCP Access is not enabled"));
+        return Ok(response_error(
+            crate::transport::http::StatusCode::SERVICE_UNAVAILABLE,
+            "MCP Access is not enabled",
+        ));
     }
     if let Some(refusal) = transport_gate(&req, &mcp_config) {
         return Ok(refusal);
@@ -177,22 +183,22 @@ async fn mcp_dispatch(
     }
     if body.len() > max_request_bytes(&mcp_config) {
         return Ok(response_error(
-            actix_web::http::StatusCode::PAYLOAD_TOO_LARGE,
+            crate::transport::http::StatusCode::PAYLOAD_TOO_LARGE,
             "request body exceeds mcp.max_request_bytes",
         ));
     }
 
     // Origin: absent, or must be in the allow-list (exact match).
-    if let Some(origin) = req.headers().get(actix_web::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    if let Some(origin) = req.headers().get(crate::transport::http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
         if !mcp_config.allowed_origins.iter().any(|o| o == origin) {
-            return Ok(response_error(actix_web::http::StatusCode::FORBIDDEN, "origin not allowed"));
+            return Ok(response_error(crate::transport::http::StatusCode::FORBIDDEN, "origin not allowed"));
         }
     }
 
     // Bearer from the Authorization header only; the query string is
     // never inspected for a token, which is structural, not a filter.
     let Ok(token) = get_token_from_req(&req) else {
-        return Ok(response_error(actix_web::http::StatusCode::UNAUTHORIZED, "missing bearer token"));
+        return Ok(response_error(crate::transport::http::StatusCode::UNAUTHORIZED, "missing bearer token"));
     };
 
     let client_ip = req.conn_data::<Connection>().map(|c| c.peer.to_string()).unwrap_or_default();
@@ -207,8 +213,12 @@ async fn mcp_dispatch(
     };
     Ok(match mcp_endpoint::handle_jsonrpc(&endpoint, &token, &body).await? {
         McpEndpointOutcome::Answer(response) => HttpResponse::Ok().json(response),
-        McpEndpointOutcome::BadRequest(message) => response_error(actix_web::http::StatusCode::BAD_REQUEST, &message),
-        McpEndpointOutcome::Unauthorized(message) => response_error(actix_web::http::StatusCode::UNAUTHORIZED, message),
+        McpEndpointOutcome::BadRequest(message) => {
+            response_error(crate::transport::http::StatusCode::BAD_REQUEST, &message)
+        }
+        McpEndpointOutcome::Unauthorized(message) => {
+            response_error(crate::transport::http::StatusCode::UNAUTHORIZED, message)
+        }
     })
 }
 
@@ -219,7 +229,7 @@ fn server_major_minor() -> String {
 
 #[cfg(test)]
 mod tests {
-    use actix_web::test::TestRequest;
+    use crate::transport::test::TestRequest;
 
     use super::*;
 
@@ -234,7 +244,7 @@ mod tests {
         assert!(!req.app_config().secure(), "the fixture must be a plaintext listener");
 
         let refusal = transport_gate(&req, &McpConfig::default()).expect("plaintext is refused by default");
-        assert_eq!(refusal.status(), actix_web::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal.status(), crate::transport::http::StatusCode::SERVICE_UNAVAILABLE);
 
         let allowed = McpConfig { allow_plaintext_loopback: true, ..Default::default() };
         assert!(transport_gate(&req, &allowed).is_none(), "explicit opt-in on a loopback listener is honoured");
@@ -251,7 +261,7 @@ mod tests {
         assert!(hybrid_kex_gate(&McpConfig::default()).is_none());
         let refusal = hybrid_kex_gate(&McpConfig { require_hybrid_kex: true, ..Default::default() })
             .expect("a requirement that cannot be checked must not be silently dropped");
-        assert_eq!(refusal.status(), actix_web::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(refusal.status(), crate::transport::http::StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

@@ -1,11 +1,11 @@
-//! The in-process HTTP test harness: [`TestHttpServer`] stands up a real
-//! actix `App` over a real [`Core`], on a real port, and drives it over the
-//! wire with `ureq`.
+//! The in-process HTTP test harness: [`TestHttpServer`] stands up the real
+//! listener and `App` over a real [`Core`], on a real port, and drives it over
+//! the wire with `ureq`.
 //!
 //! It lived in `bastion_vault::test_utils` until Phase 4, and it is the reason
-//! that module named `crate::http` at all. It cannot stay there: the actix
-//! `App` it builds is configured by [`crate::init_service`], so the harness
-//! has to sit on the same side of the split as the routes it serves.
+//! that module named `crate::http` at all. It cannot stay there: the `App` it
+//! builds is configured by [`crate::init_service`], so the harness has to sit
+//! on the same side of the split as the routes it serves.
 //!
 //! The rest of `test_utils` — `new_test_bastion_vault`, the seal helpers, the
 //! `test_*_api` request helpers — stays in `bastion_vault` behind that crate's
@@ -27,11 +27,6 @@ use std::{
     time::Duration,
 };
 
-use actix_web::{
-    dev::Server,
-    middleware::{self, from_fn},
-    web, App, HttpResponse, HttpServer,
-};
 use bv_metrics::{manager::MetricsManager, system_metrics::SystemMetrics};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use serde_json::{json, Map, Value};
@@ -53,7 +48,10 @@ use bastion_vault::{
 };
 
 use crate::{
-    client_ip::TrustedProxies, init_service, middleware::metrics::metrics_midleware, request_on_connect_handler,
+    client_ip::TrustedProxies,
+    init_service,
+    middleware::{logger, metrics},
+    transport::{web, App, HttpResponse, HttpServer, Server},
 };
 
 #[derive(Debug, Clone)]
@@ -633,21 +631,19 @@ pub fn new_test_http_server(core: Arc<Core>, tls_config: Option<TestTlsConfig>) 
     // One store for every worker, as `bvault server` does: a preview minted on
     // one worker must be consumable by an apply that lands on another.
     let preview_store = web::Data::new(bastion_vault::exchange::PreviewStore::default());
-    let mut http_server = HttpServer::new(move || {
-        App::new()
-            .wrap(middleware::Logger::default())
-            .app_data(web::Data::new(core.clone()))
-            .app_data(trusted_proxies.clone())
-            .app_data(mcp_config.clone())
-            .app_data(preview_store.clone())
-            .configure(init_service)
-            .default_service(web::to(HttpResponse::NotFound))
-    })
-    .on_connect(request_on_connect_handler);
+    let app = App::new()
+        .wrap(logger::layer)
+        .app_data(web::Data::new(core.clone()))
+        .app_data(trusted_proxies)
+        .app_data(mcp_config)
+        .app_data(preview_store)
+        .configure(init_service)
+        .default_service(web::to(HttpResponse::NotFound));
+    let mut http_server = HttpServer::new(app).disable_signals();
 
     if let Some(tls) = tls_config {
         let tls_config = build_test_rustls_server_config(&tls)?;
-        http_server = http_server.bind_rustls_0_23("127.0.0.1:0", tls_config)?;
+        http_server = http_server.bind_rustls("127.0.0.1:0", tls_config)?;
     } else {
         http_server = http_server.bind("127.0.0.1:0")?;
     }
@@ -666,22 +662,20 @@ pub fn new_test_http_server_with_prometheus(
 ) -> Result<(Server, String), RvError> {
     let trusted_proxies = web::Data::new(TrustedProxies::default());
     let preview_store = web::Data::new(bastion_vault::exchange::PreviewStore::default());
-    let mut http_server = HttpServer::new(move || {
-        App::new()
-            .wrap(middleware::Logger::default())
-            .wrap(from_fn(metrics_midleware))
-            .app_data(web::Data::new(core.clone()))
-            .app_data(web::Data::new(metrics_manager.clone()))
-            .app_data(trusted_proxies.clone())
-            .app_data(preview_store.clone())
-            .configure(init_service)
-            .default_service(web::to(HttpResponse::NotFound))
-    })
-    .on_connect(request_on_connect_handler);
+    let app = App::new()
+        .wrap(logger::layer)
+        .wrap(metrics::layer)
+        .app_data(web::Data::new(core.clone()))
+        .app_data(web::Data::new(metrics_manager))
+        .app_data(trusted_proxies)
+        .app_data(preview_store)
+        .configure(init_service)
+        .default_service(web::to(HttpResponse::NotFound));
+    let mut http_server = HttpServer::new(app).disable_signals();
 
     if let Some(tls) = tls_config {
         let tls_config = build_test_rustls_server_config(&tls)?;
-        http_server = http_server.bind_rustls_0_23("127.0.0.1:0", tls_config)?;
+        http_server = http_server.bind_rustls("127.0.0.1:0", tls_config)?;
     } else {
         http_server = http_server.bind("127.0.0.1:0")?;
     }
@@ -724,32 +718,32 @@ pub fn start_test_http_server(
     stop_rx: oneshot::Receiver<()>,
 ) -> thread::JoinHandle<()> {
     let server_thread = thread::spawn(move || {
-        let sys = actix_web::rt::System::new();
-
-        let server_future = async {
-            server.await.unwrap();
-        };
-
-        let stop_future = async {
-            stop_rx.await.ok();
-        };
+        let rt = test_runtime();
+        let handle = server.handle();
 
         barrier.wait();
 
-        sys.block_on(async {
+        rt.block_on(async {
+            tokio::pin!(server);
             tokio::select! {
-                _ = server_future => {},
-                _ = stop_future => {
-                    actix_rt::System::current().stop();
+                result = &mut server => result.unwrap(),
+                _ = stop_rx => {
+                    // As `System::stop` did: drop open connections now.
+                    handle.stop(false);
+                    server.await.unwrap();
                 }
             }
         });
 
-        sys.run().unwrap();
         println!("HTTP Server has stopped.");
     });
 
     server_thread
+}
+
+/// The runtime the harness's server thread drives the listener on.
+fn test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().expect("test server runtime")
 }
 
 pub fn start_test_http_server_with_prometheus(
@@ -759,15 +753,8 @@ pub fn start_test_http_server_with_prometheus(
     system_metrics: Arc<SystemMetrics>,
 ) -> thread::JoinHandle<()> {
     let server_thread = thread::spawn(move || {
-        let sys = actix_web::rt::System::new();
-
-        let server_future = async {
-            server.await.unwrap();
-        };
-
-        let stop_future = async {
-            stop_rx.await.ok();
-        };
+        let rt = test_runtime();
+        let handle = server.handle();
 
         let system_metrics_fucture = async {
             system_metrics.start_collecting().await;
@@ -775,17 +762,21 @@ pub fn start_test_http_server_with_prometheus(
 
         barrier.wait();
 
-        sys.block_on(async {
+        rt.block_on(async {
+            tokio::pin!(server);
             tokio::select! {
-                _ = server_future => {},
-                _ = system_metrics_fucture => {},
-                _ = stop_future => {
-                    actix_rt::System::current().stop();
+                result = &mut server => result.unwrap(),
+                _ = system_metrics_fucture => {
+                    handle.stop(false);
+                    server.await.unwrap();
+                },
+                _ = stop_rx => {
+                    handle.stop(false);
+                    server.await.unwrap();
                 }
             }
         });
 
-        sys.run().unwrap();
         println!("HTTP Server has stopped.");
     });
 

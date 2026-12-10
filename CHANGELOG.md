@@ -583,6 +583,12 @@ EXAMPLE ENTRY:
 - Refuse with a deterministic `409` a renew or revoke that overlaps another one on the same lease, instead of letting a renewal re-create a lease that was revoked while it ran. (T62, S13)
 - Store lease records as format version 1, which adds the lease's max_ttl and its revoke state: records written by earlier versions load unchanged and are rewritten on their next update, and an older server reading a new record ignores the new fields. (T62, S13)
 
+#### HTTP server: axum replaces actix-web
+
+- **Serve the HTTP API with axum, hyper 1.x and tokio-rustls instead of actix-web; the routes, status codes, headers, cookies, TLS/mTLS and ALPN h2 / http/1.1 behaviour are unchanged** (T593)
+  -- `h2` 0.3 and `cookie` 0.16 no longer appear in the lockfile, which clears RUSTSEC-2026-0258 (empty HTTP/2 DATA frames) and RUSTSEC-2026-0594. Malformed-HTTP errors now come from hyper, and an HTTP/2 connection is limited to 200 concurrent streams.
+
+
 ### Fixed
 
 #### Policies: Helper no longer proposes a wrong `list` denial

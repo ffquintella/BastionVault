@@ -1,77 +1,75 @@
-//! Actix-web middleware that enforces the IP-based DoS guard.
+//! Middleware that enforces the IP-based DoS guard.
 //!
-//! Wrapped as the **outermost** layer in the HTTP `App` (before logging and
-//! metrics) so a banned IP is rejected as early and cheaply as possible. It
+//! Wrapped inside the access log and the metrics layer (see `bvault-cli`'s
+//! `command::server`), so a refused request is still logged and counted. It
 //! resolves the trusted-proxy-aware client IP exactly as the logical handler
 //! does (`ClientIp::resolve`), consults the shared [`DosGuard`] held on `Core`,
 //! and either passes the request through or short-circuits with
 //! `429 Too Many Requests` + a `Retry-After` header.
 //!
-//! Modeled on `crate::middleware::metrics::metrics_midleware`.
+//! [`DosGuard`]: bastion_vault::dos::guard::DosGuard
 
 use std::sync::Arc;
 
-use actix_web::{
-    body::{EitherBody, MessageBody},
-    dev::{ServiceRequest, ServiceResponse},
-    http::header,
-    middleware::Next,
-    web::Data,
-    Error, HttpResponse,
-};
+use axum::{extract::Request, middleware::Next, response::Response};
 
 use crate::client_ip::{ClientIp, TrustedProxies};
 use crate::core::Core;
 use crate::kernel_api::VaultCtx;
+use crate::transport::{http::header, web::Data, HttpResponse, PeerAddr, SharedAppData};
 use crate::Connection;
 
 use bastion_vault::dos::guard::{is_exempt_path, BanInfo};
 
-pub async fn dos_middleware(
-    req: ServiceRequest,
-    next: Next<impl MessageBody + 'static>,
-) -> Result<ServiceResponse<EitherBody<impl MessageBody + 'static>>, Error> {
+/// Wrap a router in the DoS guard.
+pub fn layer(router: axum::Router) -> axum::Router {
+    router.layer(axum::middleware::from_fn(dos_middleware))
+}
+
+pub async fn dos_middleware(req: Request, next: Next) -> Response {
     // Health / seal-status / metrics are never rate-limited.
-    let path = req.path().to_string();
+    let path = req.uri().path().to_string();
     if is_exempt_path(&path) {
-        return Ok(next.call(req).await?.map_into_left_body());
+        return next.run(req).await;
     }
 
     // The guard lives on Core; Core is always registered as app data. Without
     // it (should never happen) we fail open rather than blocking traffic.
-    let Some(core) = req.app_data::<Data<Arc<Core>>>().map(|d| d.get_ref().clone()) else {
-        return Ok(next.call(req).await?.map_into_left_body());
+    let app_data = req.extensions().get::<SharedAppData>().cloned();
+    let Some(core) = app_data.as_ref().and_then(|d| d.0.get::<Data<Arc<Core>>>()).map(|d| d.get_ref().clone()) else {
+        return next.run(req).await;
     };
 
     // Resolve the client IP the same way the logical handler does: honor the
     // configured trusted proxies. Prefer the connection's captured socket peer;
-    // fall back to actix's `peer_addr` if the connect hook did not run (e.g.
-    // under the test harness). If neither is available we cannot key the guard,
-    // so we fail open.
-    let socket_peer = req.conn_data::<Connection>().map(|c| c.peer).or_else(|| req.peer_addr());
+    // fall back to the request's peer address when no connection was captured
+    // (e.g. under the test harness). If neither is available we cannot key
+    // the guard, so we fail open.
+    let socket_peer = req
+        .extensions()
+        .get::<Connection>()
+        .map(|c| c.peer)
+        .or_else(|| req.extensions().get::<PeerAddr>().map(|p| p.0));
     let Some(socket_peer) = socket_peer else {
-        return Ok(next.call(req).await?.map_into_left_body());
+        return next.run(req).await;
     };
-    let default_trusted;
-    let trusted = match req.app_data::<Data<TrustedProxies>>() {
-        Some(d) => d.get_ref(),
-        None => {
-            default_trusted = TrustedProxies::default();
-            &default_trusted
-        }
-    };
-    let client_ip = ClientIp::resolve(socket_peer, req.request(), trusted).derived;
+    let default_trusted = TrustedProxies::default();
+    let trusted = app_data
+        .as_ref()
+        .and_then(|d| d.0.get::<Data<TrustedProxies>>())
+        .map(|d| d.get_ref())
+        .unwrap_or(&default_trusted);
+    let client_ip = ClientIp::resolve_headers(socket_peer, req.headers(), trusted).derived;
 
     match core.dos_guard.check(client_ip, &path) {
-        Ok(()) => Ok(next.call(req).await?.map_into_left_body()),
+        Ok(()) => next.run(req).await,
         Err(info) => {
             // Best-effort: audit exactly the transition into a ban, never every
             // blocked request (a flood would otherwise flood the audit log).
             if info.newly_banned {
                 emit_ban_audit(&core, client_ip, &path, &info).await;
             }
-            let resp = ban_response(&info);
-            Ok(req.into_response(resp).map_into_right_body())
+            ban_response(&info).into_http()
         }
     }
 }
@@ -111,7 +109,7 @@ async fn emit_ban_audit(core: &dyn VaultCtx, ip: std::net::IpAddr, path: &str, i
 mod tests {
     use super::*;
     use crate::core::Core;
-    use actix_web::{middleware::from_fn, test, web, App, HttpResponse};
+    use crate::transport::{test, web, App, HttpResponse};
     use bastion_vault::dos::DosConfig;
 
     fn test_core(cfg: DosConfig) -> Arc<Core> {
@@ -120,7 +118,7 @@ mod tests {
         core
     }
 
-    #[actix_web::test]
+    #[tokio::test]
     async fn flooding_ip_gets_429_but_exempt_path_never_does() {
         let cfg = DosConfig {
             enabled: true,
@@ -133,7 +131,7 @@ mod tests {
         let core = test_core(cfg);
         let app = test::init_service(
             App::new()
-                .wrap(from_fn(dos_middleware))
+                .wrap(layer)
                 .app_data(web::Data::new(core.clone()))
                 .route("/v1/secret/data/x", web::get().to(|| async { HttpResponse::Ok().finish() }))
                 .route("/v1/sys/health", web::get().to(|| async { HttpResponse::Ok().finish() })),

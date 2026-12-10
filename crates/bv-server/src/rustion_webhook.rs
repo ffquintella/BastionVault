@@ -1,4 +1,4 @@
-//! Dedicated actix route for the Rustion `recording.ready` webhook.
+//! Dedicated route for the Rustion `recording.ready` webhook.
 //!
 //! Rustion's `rustion-control-plane::webhook` deliverer POSTs the
 //! **raw recording sidecar JSON** as the request body, with the
@@ -13,7 +13,7 @@
 //! BV's logical-backend plumbing only exposes the *parsed* JSON body
 //! and cannot recover the exact bytes the bastion signed (key order /
 //! whitespace would differ on re-serialisation), nor read the
-//! signature header. This dedicated actix route sits in front of the
+//! signature header. This dedicated route sits in front of the
 //! `/v1` catch-all and verifies `sha256(raw body)` against the
 //! pinned key directly off the wire.
 //!
@@ -24,7 +24,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use actix_web::{dev::Payload, web, FromRequest, HttpRequest, HttpResponse};
+use crate::transport::{dev::Payload, web, FromRequest, HttpRequest, HttpResponse};
 use serde_json::{Map, Value};
 
 use crate::routes::{resource, route, ResourceSpec};
@@ -78,7 +78,7 @@ impl crate::authz::sealed::Sealed for SignatureVerified {}
 impl crate::authz::Witness for SignatureVerified {}
 
 impl FromRequest for SignatureVerified {
-    type Error = actix_web::Error;
+    type Error = crate::transport::Error;
     type Future = crate::authz::WitnessFuture<Self>;
 
     fn from_request(req: &HttpRequest, payload: &mut Payload) -> Self::Future {

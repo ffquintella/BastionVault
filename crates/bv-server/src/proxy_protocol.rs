@@ -1,5 +1,5 @@
 //! HAProxy PROXY-protocol v1 + v2 acceptor (skeleton — not yet wired
-//! into the actix-web listener).
+//! into the listener, `crate::transport::server`).
 //!
 //! Wave 2 / Phase 1.5 of the Packaging & Distribution roadmap.
 //!
@@ -8,18 +8,15 @@
 //! This module ships the **parser** for both PROXY-protocol versions,
 //! sufficient to extract the original client `(SocketAddr, SocketAddr)`
 //! pair from the leading bytes of a TCP connection. What it does NOT
-//! yet do is intercept the connection before actix-web's
-//! `request_on_connect_handler` runs — that requires either:
+//! yet do is intercept the connection before the listener
+//! (`crate::transport::server::serve`) captures its socket peer. The
+//! listener owns its accept loop since the move off actix-web, so the
+//! wiring is a change there rather than a shim in front of it.
 //!
-//! 1. a custom `actix_server::ServerBuilder::bind_uri` that wraps the
-//!    `TcpListener` accept loop, or
-//! 2. a small reverse-proxy "shim" listener that accepts PROXY headers
-//!    and forwards plain TCP to actix-web on a localhost port.
-//!
-//! Both options are non-trivial and out of scope for the parser-only
-//! Phase 1.5 deliverable. The `BASTIONVAULT_PROXY_PROTOCOL` env var is
+//! That wiring is out of scope for the parser-only Phase 1.5
+//! deliverable. The `BASTIONVAULT_PROXY_PROTOCOL` env var is
 //! parsed and validated, and a future PR will wire the parser into the
-//! listener once the design choice between (1) and (2) is settled. In
+//! listener. In
 //! the interim, deployments behind an L4 LB can still get correct
 //! client IPs via `BASTIONVAULT_TRUSTED_PROXIES` + `X-Forwarded-For`,
 //! which IS wired in this phase.

@@ -1,6 +1,6 @@
 //! This crate handles almost everything related to BastionVault's HTTP(S) server, including basic
 //! connection, HTTP request reading, HTTP response writing, data encoding/decoding, TLS stuffs, etc.
-//! This crate utilize `actix_web` crate as the underlying provider.
+//! The transport is axum over hyper (HTTP/1.1 and HTTP/2) with rustls; see [`transport`].
 //!
 //! # Where it sits
 //!
@@ -9,9 +9,9 @@
 //! compromise — the HTTP surface is the assembly layer: it mounts the kernel,
 //! the plugin runtime, the exchange, the backup and the scheduled-export
 //! subsystems, and something has to name all of them. What it buys is that
-//! `actix-web` and `actix-tls` are no longer dependencies of the library, so
-//! the Tauri host and every consumer that embeds a vault without serving HTTP
-//! stops building a web framework.
+//! the web framework is not a dependency of the library, so the Tauri host
+//! and every consumer that embeds a vault without serving HTTP stops building
+//! one.
 //!
 //! `bastion_vault` keeps a **dev-dependency** on this crate so
 //! `test_utils::TestHttpServer` — and the ~50 root-crate tests that drive a
@@ -20,16 +20,8 @@
 //!
 //! [`bastion_vault`]: bastion_vault
 
-use std::{any::Any, net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 
-use actix_tls::accept::rustls_0_23::TlsStream as RustlsTlsStream;
-use actix_web::{
-    cookie::Cookie,
-    dev::Extensions,
-    http::{header, StatusCode},
-    rt::net::TcpStream,
-    web, HttpRequest, HttpResponse, ResponseError,
-};
 use rustls::pki_types::CertificateDer;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -53,7 +45,16 @@ use bastion_vault::{
 // this crate reach them as `crate::bv_error_*`.
 pub use bastion_vault::{bv_error_response, bv_error_response_status, bv_error_string};
 
-use crate::{core::Core, errors::RvError, logical::Request};
+use crate::{
+    core::Core,
+    errors::RvError,
+    logical::Request,
+    transport::{
+        cookie::Cookie,
+        http::{header, StatusCode},
+        web, HttpRequest, HttpResponse, ResponseError,
+    },
+};
 
 /// Authorization witnesses: `Authorized<R>` and the registration constructors
 /// that refuse a privileged handler without one.
@@ -78,6 +79,9 @@ pub mod proxy_protocol;
 pub mod routes;
 pub mod rustion_webhook;
 pub mod sys;
+/// The HTTP transport: request, response, extractor and route-table types
+/// on axum, and the hyper/rustls listener.
+pub mod transport;
 
 /// The in-process HTTP test harness, behind a feature so it never reaches a
 /// shipped build. `bastion_vault` dev-depends on this crate with the feature
@@ -85,6 +89,10 @@ pub mod sys;
 /// drive a real server keep working unchanged.
 #[cfg(feature = "test-support")]
 pub mod test_support;
+
+/// Wire-level conformance of the listener against a golden file.
+#[cfg(all(test, not(feature = "sync_handler")))]
+mod conformance_tests;
 
 /// `sys.rs`'s cluster-peer test builds a `crate::api::Client`.
 #[cfg(test)]
@@ -105,6 +113,8 @@ pub const AUTH_COOKIE_NAME: &str = "token";
 pub const AUTH_HEADER_NAME: &str = "X-BastionVault-Token";
 pub const VAULT_AUTH_HEADER_NAME: &str = "X-Vault-Token";
 
+/// The TLS facts of a connection: the client certificate chain the
+/// handshake verified, if the client sent one.
 #[derive(Debug, Clone)]
 pub struct TlsClientInfo {
     pub client_cert_chain: Option<Vec<CertificateDer<'static>>>,
@@ -116,6 +126,8 @@ impl TlsClientInfo {
     }
 }
 
+/// What the listener captured about a connection when it accepted it,
+/// handed to every request on it (`HttpRequest::conn_data`).
 #[derive(Debug, Clone)]
 pub struct Connection {
     pub bind: SocketAddr,
@@ -135,39 +147,6 @@ impl Connection {
     }
 }
 
-pub fn request_on_connect_handler(conn: &dyn Any, ext: &mut Extensions) {
-    if let Some(tls_stream) = conn.downcast_ref::<RustlsTlsStream<TcpStream>>() {
-        let (socket, session) = tls_stream.get_ref();
-        let peer_addr = socket.peer_addr();
-        if peer_addr.is_err() {
-            return;
-        }
-
-        let cert_chain = session.peer_certificates().map(|certs| certs.to_vec());
-
-        ext.insert(Connection {
-            bind: socket.local_addr().unwrap(),
-            peer: peer_addr.unwrap(),
-            ttl: socket.ttl().ok(),
-            tls: Some(TlsClientInfo { client_cert_chain: cert_chain }),
-        });
-    } else if let Some(socket) = conn.downcast_ref::<TcpStream>() {
-        let peer_addr = socket.peer_addr();
-        if peer_addr.is_err() {
-            return;
-        }
-
-        ext.insert(Connection {
-            bind: socket.local_addr().unwrap(),
-            peer: peer_addr.unwrap(),
-            ttl: socket.ttl().ok(),
-            tls: None,
-        });
-    } else {
-        unreachable!("socket should be TLS or plaintext");
-    }
-}
-
 /// Register every route the listener serves: [`routes::LISTENER`], in order,
 /// and nothing else.
 ///
@@ -184,11 +163,9 @@ pub fn init_service(cfg: &mut web::ServiceConfig) {
 /// The HTTP layer's error type: a newtype around [`RvError`].
 ///
 /// `RvError` lives in the `bv-errors` crate so that the Tier 0 substrate does
-/// not depend on a web framework, and `ResponseError` comes from `actix-web`.
-/// Both are therefore foreign to this crate, and the orphan rule forbids
-/// `impl ResponseError for RvError` here. Wrapping it locally is the standard
-/// way out, and it also confines actix to the assembly layer, which is where
-/// Phase 4 of the decomposition wants it.
+/// not depend on a web framework, and the response conversion belongs to this
+/// crate's transport. Wrapping it locally keeps that conversion in the
+/// assembly layer, which is where Phase 4 of the decomposition wants it.
 ///
 /// Handlers return `Result<HttpResponse, HttpError>`. The `From<RvError>` impl
 /// below means `?` on any `RvError`-returning call still works untouched; only
@@ -204,9 +181,9 @@ impl std::fmt::Display for HttpError {
 
 // Both formats forward to the wrapped error rather than being derived, so the
 // wrapper is invisible in output. `Debug` matters as much as `Display` here:
-// actix's error middleware logs the boxed `ResponseError` with `{:?}`, and a
-// derived impl would have rewritten every such log line from
-// `ErrPermissionDenied` to `HttpError(ErrPermissionDenied)`.
+// the access log prints a failed response's error with `{:?}`, and a derived
+// impl would have rewritten every such log line from `ErrPermissionDenied` to
+// `HttpError(ErrPermissionDenied)`.
 impl std::fmt::Debug for HttpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Debug::fmt(&self.0, f)
@@ -237,7 +214,7 @@ impl ResponseError for HttpError {
     // builds the actual response to send back when an error occurs
     fn error_response(&self) -> HttpResponse {
         // `response_status()` returns a bare u16 so `bv-errors` stays free of any
-        // web framework (Tier 0 of the decomposition). Mapping it to actix's
+        // web framework (Tier 0 of the decomposition). Mapping it to a
         // `StatusCode` is this layer's job. `from_u16` only rejects codes outside
         // 100..600, which the table cannot produce, so the fallback is unreachable
         // -- it is there so a future bad entry degrades to a 500 instead of panicking.

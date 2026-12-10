@@ -48,7 +48,9 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use actix_web::{dev::Payload, error::InternalError, http::StatusCode, web, FromRequest, HttpRequest, HttpResponse};
+use crate::transport::{
+    dev::Payload, error::InternalError, http::StatusCode, web, FromRequest, HttpRequest, HttpResponse,
+};
 use ipnetwork::IpNetwork;
 use prometheus_client::encoding::text::encode;
 
@@ -137,7 +139,7 @@ impl crate::authz::sealed::Sealed for ScrapeAuthorized {}
 impl crate::authz::Witness for ScrapeAuthorized {}
 
 impl FromRequest for ScrapeAuthorized {
-    type Error = actix_web::Error;
+    type Error = crate::transport::Error;
     type Future = crate::authz::WitnessFuture<Self>;
 
     fn from_request(req: &HttpRequest, _payload: &mut Payload) -> Self::Future {
@@ -221,8 +223,8 @@ fn allowlisted_source(req: &HttpRequest, core: &Arc<Core>) -> bool {
         return false;
     }
 
-    // Prefer the socket peer captured by the on-connect hook; fall back to
-    // actix's `peer_addr` when that hook did not run (test harness).
+    // Prefer the socket peer the listener captured; fall back to the request's
+    // `peer_addr` when no connection was captured (in-process test request).
     let Some(socket_peer) = req.conn_data::<Connection>().map(|c| c.peer).or_else(|| req.peer_addr()) else {
         return false;
     };
@@ -454,7 +456,7 @@ mod test {
     /// proxy — an untrusted hop leaves the socket peer authoritative.
     #[test]
     fn test_allowlisted_source_paths() {
-        use actix_web::test::TestRequest;
+        use crate::transport::test::TestRequest;
 
         let core = crate::test_utils::new_test_bastion_vault("test_metrics_allowlist_source").core.load().clone();
 

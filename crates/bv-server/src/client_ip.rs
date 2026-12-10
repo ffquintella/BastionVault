@@ -6,7 +6,7 @@
 //! `features/packaging-podman-server.md`, "Client IP visibility"):
 //!
 //! - The **socket-level peer** is always recorded. That's what
-//!   `actix-web`'s `getpeername` saw — the proxy's IP if there is one,
+//!   the listener's `getpeername` saw — the proxy's IP if there is one,
 //!   the client's IP otherwise.
 //! - If `BASTIONVAULT_TRUSTED_PROXIES` is set to a CIDR list, the
 //!   request's `X-Forwarded-For` is walked **right-to-left** and the
@@ -32,8 +32,10 @@
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 
-use actix_web::HttpRequest;
+use http::HeaderMap;
 use ipnetwork::IpNetwork;
+
+use crate::transport::HttpRequest;
 
 /// CIDR list whose `X-Forwarded-For` / `Forwarded` headers may be
 /// promoted to the canonical client IP. Constructed once at startup
@@ -98,11 +100,17 @@ impl ClientIp {
     /// configured trusted-proxy set. Pure: the only inputs are the
     /// socket peer, the request headers, and the trusted-proxy list.
     pub fn resolve(socket: SocketAddr, req: &HttpRequest, trusted: &TrustedProxies) -> Self {
+        Self::resolve_headers(socket, req.headers(), trusted)
+    }
+
+    /// [`ClientIp::resolve`] from the request headers alone, for middleware
+    /// that runs before a request is routed.
+    pub fn resolve_headers(socket: SocketAddr, headers: &HeaderMap, trusted: &TrustedProxies) -> Self {
         let derived = if trusted.is_empty() {
             socket.ip()
-        } else if let Some(ip) = derive_from_forwarded(req, trusted, socket.ip()) {
+        } else if let Some(ip) = derive_from_forwarded(headers, trusted, socket.ip()) {
             ip
-        } else if let Some(ip) = derive_from_xff(req, trusted, socket.ip()) {
+        } else if let Some(ip) = derive_from_xff(headers, trusted, socket.ip()) {
             ip
         } else {
             socket.ip()
@@ -118,14 +126,14 @@ impl ClientIp {
 /// caller will fall back to the socket peer). Otherwise we walk the
 /// header values right-to-left, stopping at the first untrusted hop
 /// or returning the leftmost hop if every recorded hop is trusted.
-fn derive_from_xff(req: &HttpRequest, trusted: &TrustedProxies, socket_ip: IpAddr) -> Option<IpAddr> {
+fn derive_from_xff(headers: &HeaderMap, trusted: &TrustedProxies, socket_ip: IpAddr) -> Option<IpAddr> {
     if !trusted.contains(socket_ip) {
         return None;
     }
 
     // X-Forwarded-For may appear multiple times; flatten in order.
     let mut chain: Vec<IpAddr> = Vec::new();
-    for hv in req.headers().get_all(actix_web::http::header::HeaderName::from_static("x-forwarded-for")) {
+    for hv in headers.get_all(http::header::HeaderName::from_static("x-forwarded-for")) {
         let Ok(s) = hv.to_str() else { continue };
         for raw in s.split(',') {
             if let Ok(ip) = parse_ip_token(raw.trim()) {
@@ -153,12 +161,12 @@ fn derive_from_xff(req: &HttpRequest, trusted: &TrustedProxies, socket_ip: IpAdd
 /// RFC 7239 `Forwarded:` header. The "for=" parameter is what we want;
 /// values are quoted-pair-tolerant strings that may include port and
 /// brackets for IPv6.
-fn derive_from_forwarded(req: &HttpRequest, trusted: &TrustedProxies, socket_ip: IpAddr) -> Option<IpAddr> {
+fn derive_from_forwarded(headers: &HeaderMap, trusted: &TrustedProxies, socket_ip: IpAddr) -> Option<IpAddr> {
     if !trusted.contains(socket_ip) {
         return None;
     }
     let mut chain: Vec<IpAddr> = Vec::new();
-    for hv in req.headers().get_all(actix_web::http::header::HeaderName::from_static("forwarded")) {
+    for hv in headers.get_all(http::header::HeaderName::from_static("forwarded")) {
         let Ok(s) = hv.to_str() else { continue };
         for elem in s.split(',') {
             for kv in elem.split(';') {
@@ -204,7 +212,7 @@ fn parse_ip_token(s: &str) -> Result<IpAddr, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use actix_web::test::TestRequest;
+    use crate::transport::test::TestRequest;
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()

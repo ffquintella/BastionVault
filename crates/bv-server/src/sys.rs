@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use actix_web::{
+use crate::transport::{
     http::{header, StatusCode},
     web, HttpRequest, HttpResponse,
 };
@@ -366,8 +366,8 @@ async fn sys_hsm_pool_request_handler(
     let tail = req.path().strip_prefix("/v2/sys/").unwrap_or_default();
     r.path = format!("sys/{tail}");
     r.operation = match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => Operation::Write,
-        actix_web::http::Method::DELETE => Operation::Delete,
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => Operation::Write,
+        crate::transport::http::Method::DELETE => Operation::Delete,
         _ => Operation::Read,
     };
     if !body.is_empty() && r.operation != Operation::Read {
@@ -704,14 +704,14 @@ async fn sys_namespace_path_request_handler(
     r.path = format!("sys/namespaces/{}", path.into_inner());
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
                 body.clear();
             }
         }
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => r.operation = Operation::Read,
     }
     handle_request(core, &mut r).await
@@ -728,7 +728,7 @@ async fn sys_namespace_links_request_handler(
     let mut r = request_auth(&req);
     r.path = "sys/namespace-links".to_string();
     copy_namespace_header(&req, &mut r);
-    if *req.method() == actix_web::http::Method::POST || *req.method() == actix_web::http::Method::PUT {
+    if *req.method() == crate::transport::http::Method::POST || *req.method() == crate::transport::http::Method::PUT {
         r.operation = Operation::Write;
         if !body.is_empty() {
             r.body = Some(serde_json::from_slice(&body)?);
@@ -751,7 +751,8 @@ async fn sys_namespace_link_path_request_handler(
     let mut r = request_auth(&req);
     r.path = format!("sys/namespace-links/{}", path.into_inner());
     copy_namespace_header(&req, &mut r);
-    r.operation = if *req.method() == actix_web::http::Method::DELETE { Operation::Delete } else { Operation::Read };
+    r.operation =
+        if *req.method() == crate::transport::http::Method::DELETE { Operation::Delete } else { Operation::Read };
     handle_request(core, &mut r).await
 }
 
@@ -783,14 +784,14 @@ async fn sys_ns_assignment_path_request_handler(
     r.path = format!("sys/identity/ns-assignment/{}", path.into_inner());
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
                 body.clear();
             }
         }
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => r.operation = Operation::Read,
     }
     handle_request(core, &mut r).await
@@ -809,7 +810,7 @@ async fn sys_sso_settings_request_handler(
     r.path = "sys/sso/settings".to_string();
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
@@ -845,7 +846,7 @@ async fn sys_sso_users_list_request_handler(
     let mut r = request_auth(&req);
     r.path = "sys/sso/users".to_string();
     r.operation = match *req.method() {
-        actix_web::http::Method::GET => Operation::Read,
+        crate::transport::http::Method::GET => Operation::Read,
         _ => Operation::List,
     };
     copy_namespace_header(&req, &mut r);
@@ -862,7 +863,7 @@ async fn sys_sharing_rules_list_request_handler(
     let mut r = request_auth(&req);
     r.path = "sys/sharing-rules".to_string();
     r.operation = match *req.method() {
-        actix_web::http::Method::GET => Operation::Read,
+        crate::transport::http::Method::GET => Operation::Read,
         _ => Operation::List,
     };
     copy_namespace_header(&req, &mut r);
@@ -881,14 +882,14 @@ async fn sys_sharing_rule_request_handler(
     r.path = format!("sys/sharing-rules/{}", name.into_inner());
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
                 body.clear();
             }
         }
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => r.operation = Operation::Read,
     }
     handle_request(core, &mut r).await
@@ -907,14 +908,14 @@ async fn sys_sso_user_path_request_handler(
     r.path = format!("sys/sso/users/{}", path.into_inner());
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
                 body.clear();
             }
         }
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => r.operation = Operation::Read,
     }
     handle_request(core, &mut r).await
@@ -932,7 +933,7 @@ async fn sys_dos_config_request_handler(
     r.path = "sys/dos/config".to_string();
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
@@ -956,7 +957,7 @@ async fn sys_audit_retention_request_handler(
     let mut r = request_auth(&req);
     r.path = "sys/audit-retention".to_string();
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
@@ -993,7 +994,7 @@ async fn sys_dos_ban_request_handler(
     r.path = format!("sys/dos/bans/{}", path.into_inner());
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => {
             r.operation = Operation::Write;
             if !body.is_empty() {
@@ -1033,7 +1034,7 @@ async fn sys_default_account_self_request_handler(
     r.path = "sys/identity/default-account/self".to_string();
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
@@ -1109,14 +1110,14 @@ async fn sys_default_account_path_request_handler(
     r.path = format!("sys/identity/default-account/{}", path.into_inner());
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
                 body.clear();
             }
         }
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => r.operation = Operation::Read,
     }
     handle_request(core, &mut r).await
@@ -1150,14 +1151,14 @@ async fn sys_ssh_security_key_self_request_handler(
     r.path = "sys/identity/ssh-security-key/self".to_string();
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
                 body.clear();
             }
         }
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => r.operation = Operation::Read,
     }
     handle_request(core, &mut r).await
@@ -1175,14 +1176,14 @@ async fn sys_ssh_security_key_path_request_handler(
     r.path = format!("sys/identity/ssh-security-key/{}", path.into_inner());
     copy_namespace_header(&req, &mut r);
     match *req.method() {
-        actix_web::http::Method::POST | actix_web::http::Method::PUT => {
+        crate::transport::http::Method::POST | crate::transport::http::Method::PUT => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
                 body.clear();
             }
         }
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => r.operation = Operation::Read,
     }
     handle_request(core, &mut r).await
@@ -1732,7 +1733,7 @@ async fn sys_permission_report_request_handler(
     let mut r = request_auth(&req);
     r.path = "sys/permission-report".to_string();
     match *req.method() {
-        actix_web::http::Method::POST => {
+        crate::transport::http::Method::POST => {
             r.operation = Operation::Write;
             let payload: serde_json::Map<String, serde_json::Value> =
                 if body.is_empty() { serde_json::Map::new() } else { serde_json::from_slice(&body)? };
@@ -4756,7 +4757,7 @@ async fn sys_mcp_config_request_handler(
     let mut r = request_auth(&req);
     r.path = "sys/mcp/config".to_string();
     match *req.method() {
-        actix_web::http::Method::POST => {
+        crate::transport::http::Method::POST => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
@@ -4787,14 +4788,14 @@ async fn sys_mcp_app_request_handler(
     let mut r = request_auth(&req);
     r.path = format!("sys/mcp/apps/{}", path.into_inner());
     match *req.method() {
-        actix_web::http::Method::POST => {
+        crate::transport::http::Method::POST => {
             r.operation = Operation::Write;
             if !body.is_empty() {
                 r.body = Some(serde_json::from_slice(&body)?);
                 body.clear();
             }
         }
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => r.operation = Operation::Read,
     }
     handle_request(core, &mut r).await
@@ -4809,7 +4810,7 @@ async fn sys_mcp_app_waiver_request_handler(
     let mut r = request_auth(&req);
     r.path = format!("sys/mcp/apps/{}/machine-waiver", path.into_inner());
     match *req.method() {
-        actix_web::http::Method::DELETE => r.operation = Operation::Delete,
+        crate::transport::http::Method::DELETE => r.operation = Operation::Delete,
         _ => {
             r.operation = Operation::Write;
             if !body.is_empty() {
@@ -4944,7 +4945,7 @@ const fn default_exchange_import_body_limit() -> usize {
 
 #[cfg(test)]
 mod plugin_surface_mount_tests {
-    use actix_web::test::TestRequest;
+    use crate::transport::test::TestRequest;
     use serde_json::json;
 
     use super::{active_plugin_mounts, plugin_surface_mount_map, plugin_surface_mount_router};
@@ -6551,7 +6552,7 @@ mod sys_init_version_tests {
 /// with 503 instead of telling the caller the seal is Shamir.
 #[cfg(all(test, not(feature = "sync_handler")))]
 mod seal_bootstrap_window_tests {
-    use actix_web::{body::to_bytes, http::StatusCode, test::TestRequest, web};
+    use crate::transport::{body::to_bytes, http::StatusCode, test::TestRequest, web};
     use bastion_vault::test_utils::new_test_bastion_vault;
 
     use super::{sys_health_request_handler, sys_init, InitRequest};
@@ -6593,7 +6594,7 @@ mod seal_bootstrap_window_tests {
             Ok(resp) => panic!("init must be refused, got {}", resp.status()),
             Err(e) => e,
         };
-        let status = actix_web::ResponseError::error_response(&err).status();
+        let status = crate::transport::ResponseError::error_response(&err).status();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!core.inited().await.unwrap(), "a refused init must not write anything");
     }

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use actix_web::{
+use crate::transport::{
     cookie::{time::OffsetDateTime, Cookie},
     http::{Method, StatusCode},
     web, HttpRequest, HttpResponse,
@@ -176,7 +176,7 @@ fn response_logical(resp: &Response, path: &str) -> Result<HttpResponse, HttpErr
 
         if !path.starts_with("auth/token/") {
             let expire_time = OffsetDateTime::now_utc() + expire_duration;
-            cookie = Some(Cookie::build(AUTH_COOKIE_NAME, &auth.client_token).path("/").expires(expire_time).finish());
+            cookie = Some(Cookie::build((AUTH_COOKIE_NAME, &auth.client_token)).path("/").expires(expire_time).build());
         }
 
         logical_resp.auth = Some(Auth {

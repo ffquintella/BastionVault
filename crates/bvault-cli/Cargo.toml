@@ -14,7 +14,7 @@ publish = ["uox-bastionvault"]
 # This was `bastion_vault::cli` -- 111 of the last 300 commits and 11,126
 # lines sitting inside the library's compilation unit, so every flag edit
 # recompiled the vault. It sits above `bv-server` because `command::server`
-# is the actix wrap site: the one place that assembles an `App` out of the
+# is the wrap site: the one place that assembles an `App` out of the
 # HTTP crate's routes and middleware. That is also why the two crates had to
 # be extracted in the same change -- leaving `src/cli` in the library while
 # `src/http` moved above it would have been a dependency cycle.
@@ -48,7 +48,9 @@ bv_crypto = { path = "../bv_crypto", version = "0.42.0", registry = "uox-bastion
 # crate; the command only loads the file, starts logging and runs it.
 bv-hsm-link = { path = "../bv-hsm-link", version = "0.41.0", registry = "uox-bastionvault" }
 
-actix-web ={ version = "4.13", features = ["rustls-0_23"] }
+# `bvault server` runs on an actix-rt `System` (a current-thread Tokio runtime
+# plus a `LocalSet`): the HSM auto-unseal is `actix_rt::spawn`ed beside the
+# listener. The HTTP stack itself is `bv-server`'s.
 actix-rt = "2.11"
 anyhow = { version = "^1.0" }
 base64 = "0.23"
@@ -65,11 +67,11 @@ hex = "0.4"
 hkdf = "0.13"
 # Parses the requests on `bvault mcp serve --listen`'s loopback HTTP
 # transport, so a security-relevant listener does not carry a hand-rolled
-# HTTP/1.1 parser. Already in the lockfile via actix.
+# HTTP/1.1 parser. Already in the lockfile via hyper.
 httparse = "1.10"
 # `bvault mcp pairings revoke` reads only the status of a DELETE whose success
 # body is empty, which the shared `api::Client::request` (it always parses
-# JSON) reports as an error. Already in the lockfile via ureq/actix.
+# JSON) reports as an error. Already in the lockfile via ureq/hyper.
 http = "1"
 humantime = "2.3"
 lazy_static = "1.5.0"

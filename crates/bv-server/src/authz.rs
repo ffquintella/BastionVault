@@ -7,7 +7,7 @@
 //! authorization helper; delete that line and the handler still compiled and
 //! still served (finding F1). Here the call is an *argument*:
 //!
-//! - [`Authorized<R>`] is an actix extractor, so it runs before the handler
+//! - [`Authorized<R>`] is an extractor, so it runs before the handler
 //!   body — no privileged code can precede it.
 //! - Its fields are private to this module, so nothing else can construct one:
 //!   a handler that holds an `Authorized<R>` provably ran after the chokepoint.
@@ -30,7 +30,7 @@
 //! for their stated reason and not for a typo.
 //!
 //! ```
-//! use actix_web::{http::Method, HttpResponse};
+//! use bv_server::transport::{http::Method, HttpResponse};
 //! use bv_server::{authz::{privileged, Authorized}, sys::SysSeal};
 //!
 //! async fn seal(_authz: Authorized<SysSeal>) -> HttpResponse {
@@ -43,7 +43,7 @@
 //! A handler without the witness cannot be registered as privileged:
 //!
 //! ```compile_fail,E0277
-//! use actix_web::{http::Method, HttpResponse};
+//! use bv_server::transport::{http::Method, HttpResponse};
 //! use bv_server::{authz::{privileged, Authorized}, sys::SysSeal};
 //!
 //! async fn seal() -> HttpResponse {
@@ -56,7 +56,7 @@
 //! Nor can a handler holding the witness for a *different* route:
 //!
 //! ```compile_fail,E0631
-//! use actix_web::{http::Method, HttpResponse};
+//! use bv_server::transport::{http::Method, HttpResponse};
 //! use bv_server::{authz::{privileged, Authorized}, sys::{SysBackup, SysSeal}};
 //!
 //! async fn seal(_authz: Authorized<SysBackup>) -> HttpResponse {
@@ -70,7 +70,7 @@
 //! would race the witness for the body and see an empty one:
 //!
 //! ```compile_fail,E0277
-//! use actix_web::{http::Method, web, HttpResponse};
+//! use bv_server::transport::{http::Method, web, HttpResponse};
 //! use bv_server::{authz::{privileged, Authorized}, sys::SysRestore};
 //!
 //! async fn restore(_authz: Authorized<SysRestore>, _body: web::Bytes) -> HttpResponse {
@@ -94,7 +94,9 @@
 
 use std::{future::Future, marker::PhantomData, pin::Pin, sync::Arc};
 
-use actix_web::{dev::Payload, http::Method, web, FromRequest, Handler, HttpRequest, HttpResponse, Responder, Route};
+use crate::transport::{
+    dev::Payload, http::Method, web, FromRequest, Handler, HttpRequest, HttpResponse, Responder, Route,
+};
 use serde_json::{Map, Value};
 
 use crate::{
@@ -105,7 +107,7 @@ use crate::{
 };
 
 /// The future every witness extractor returns.
-pub type WitnessFuture<T> = Pin<Box<dyn Future<Output = Result<T, actix_web::Error>>>>;
+pub type WitnessFuture<T> = Pin<Box<dyn Future<Output = Result<T, crate::transport::Error>> + Send>>;
 
 /// Whether a refused request is written to the audit trail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +161,7 @@ pub(crate) mod sealed {
 /// refusal audit can carry it. The handler then takes it from the witness.
 pub trait WitnessBody: sealed::Sealed + 'static {
     /// What the witness holds: `()` or the body bytes.
-    type Stored: 'static;
+    type Stored: Send + 'static;
 
     #[doc(hidden)]
     fn start(req: &HttpRequest, payload: &mut Payload) -> WitnessFuture<Self::Stored>;
@@ -247,7 +249,7 @@ impl<R: SysRoute> sealed::Sealed for Authorized<R> {}
 impl<R: SysRoute> Witness for Authorized<R> {}
 
 impl<R: SysRoute> FromRequest for Authorized<R> {
-    type Error = actix_web::Error;
+    type Error = crate::transport::Error;
     type Future = WitnessFuture<Self>;
 
     fn from_request(req: &HttpRequest, payload: &mut Payload) -> Self::Future {
@@ -385,8 +387,8 @@ async fn authorize_sys_request(
 
 /// The logical `Connection` for an inline `sys` handler, resolved the same way
 /// [`crate::logical_routes`] resolves it for a routed request: the socket peer
-/// from the on-connect hook (falling back to actix's `peer_addr` when that hook
-/// did not run, as in the test harness), plus the trusted-proxy-aware derived
+/// the listener captured (falling back to the request's `peer_addr` when no
+/// connection was captured, as for an in-process test request), plus the trusted-proxy-aware derived
 /// client IP.
 ///
 /// Returns `None` only when no peer address can be determined at all, which
@@ -469,7 +471,7 @@ impl SysAuditCtx {
 pub trait PayloadFree: FromRequest {}
 
 impl PayloadFree for HttpRequest {}
-impl<T: ?Sized + 'static> PayloadFree for web::Data<T> {}
+impl<T: ?Sized + Send + Sync + 'static> PayloadFree for web::Data<T> {}
 
 /// Implemented for a handler's argument tuple when its first element is the
 /// witness `W` and every other element is [`PayloadFree`].
@@ -491,14 +493,14 @@ starts_with!(A, B, C, D, E);
 /// Register a handler that cannot be *written* without witness `W` as its
 /// first argument.
 ///
-/// The enforcement is `Args: StartsWith<W>`: actix implements `Handler<Args>`
+/// The enforcement is `Args: StartsWith<W>`: `Handler<Args>` is implemented
 /// for a function only with `Args` equal to its argument tuple, so a handler
 /// missing the witness in position 0 does not typecheck at this call site.
 pub fn guarded<W, H, Args>(method: Method, handler: H) -> Route
 where
     W: Witness,
     H: Handler<Args>,
-    Args: FromRequest + StartsWith<W> + 'static,
+    Args: FromRequest + StartsWith<W> + Send + 'static,
     H::Output: Responder + 'static,
 {
     web::method(method).to(handler)
@@ -510,7 +512,7 @@ pub fn privileged<R, H, Args>(method: Method, handler: H) -> Route
 where
     R: SysRoute,
     H: Handler<Args>,
-    Args: FromRequest + StartsWith<Authorized<R>> + 'static,
+    Args: FromRequest + StartsWith<Authorized<R>> + Send + 'static,
     H::Output: Responder + 'static,
 {
     guarded::<Authorized<R>, H, Args>(method, handler)
@@ -544,7 +546,7 @@ pub(crate) use sys_route;
 
 #[cfg(test)]
 mod tests {
-    use actix_web::test::TestRequest;
+    use crate::transport::test::TestRequest;
     use serde_json::{json, Value};
 
     use super::{expand_policy_path, template_params};

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use actix_web::{
+use crate::transport::{
     cookie::{Cookie, SameSite},
     http::{header, StatusCode},
     web, HttpRequest, HttpResponse,
@@ -139,7 +139,7 @@ async fn oidc_token(
     trusted: web::Data<TrustedProxies>,
 ) -> HttpResponse {
     let one = |name: header::HeaderName| {
-        let mut all = req.headers().get_all(name);
+        let mut all = req.headers().get_all(name).iter();
         match (all.next(), all.next()) {
             (_, Some(_)) => Err(OAuthError::invalid_request("a header is repeated")),
             // A header that is not visible ASCII reads as empty: refused
@@ -325,8 +325,12 @@ fn error_page(status: StatusCode, message: &str) -> HttpResponse {
 /// Every answer tells the browser to drop the cookie: the session is
 /// single use whatever happened, so a copy left behind is only clutter.
 fn removal_cookie() -> Cookie<'static> {
-    let mut c =
-        Cookie::build(COOKIE_NAME, "").path(COOKIE_PATH).secure(true).http_only(true).same_site(SameSite::Lax).finish();
+    let mut c = Cookie::build((COOKIE_NAME, ""))
+        .path(COOKIE_PATH)
+        .secure(true)
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .build();
     c.make_removal();
     c
 }
@@ -339,11 +343,10 @@ mod tests {
     //! JSON API (T545); then replay, wrong credentials, malformed requests,
     //! the fall-through to the logical API and what the audit log holds.
 
-    use actix_web::{
+    use crate::transport::{
         cookie::Cookie,
-        dev::ServiceResponse,
         http::header,
-        test::{call_service, init_service, read_body, TestRequest},
+        test::{call_service, init_service, read_body, ServiceResponse, TestRequest},
         App,
     };
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -462,8 +465,8 @@ mod tests {
         Vault { _bvault: bvault, core, root, token, alice, client_secret, audit_dir, audit_log }
     }
 
-    /// The listener over the vault (a macro: actix's test request type
-    /// cannot be named here, so the service cannot be a function's type).
+    /// The listener over the vault: the real route table and extractors,
+    /// with the data `bvault server` registers.
     macro_rules! listener {
         ($v:expr) => {
             init_service(
@@ -503,7 +506,7 @@ mod tests {
         }
     }
 
-    fn header_of<B>(resp: &ServiceResponse<B>, name: header::HeaderName) -> Option<String> {
+    fn header_of(resp: &ServiceResponse, name: header::HeaderName) -> Option<String> {
         resp.headers().get(name).map(|v| v.to_str().unwrap().to_string())
     }
 
@@ -553,7 +556,7 @@ mod tests {
         (status, error, body, challenge)
     }
 
-    #[actix_web::test]
+    #[tokio::test]
     async fn the_browser_endpoint_signs_in_once_with_a_launch_session() {
         let v = signed_in_vault("test_idp_browser_authorize").await;
         let (ctx, token, client_secret) = (v.ctx(), v.token.clone(), v.client_secret.clone());
@@ -660,7 +663,7 @@ mod tests {
     /// ID token verified against the raw JWKS — and the RFC 6749 §5.2
     /// answers for replay, wrong secrets, a bad verifier and a wrong
     /// redirect URI.
-    #[actix_web::test]
+    #[tokio::test]
     async fn a_relying_party_redeems_the_code_over_the_back_channel() {
         let v = signed_in_vault("test_idp_back_channel").await;
         let app = listener!(v);
@@ -769,7 +772,7 @@ mod tests {
     /// T546: what the token endpoint refuses before the engine sees it
     /// (so the code survives), what the engine refuses without consuming
     /// it, what falls through to the logical API, and a disabled OP.
-    #[actix_web::test]
+    #[tokio::test]
     async fn the_token_endpoint_refuses_malformed_requests_and_leaves_json_to_the_logical_api() {
         let v = signed_in_vault("test_idp_back_channel_malformed").await;
         let app = listener!(v);

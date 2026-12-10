@@ -9,8 +9,8 @@
 //! therefore a route that is listed, with its class next to it where review can
 //! see it. The tables themselves live with their handlers
 //! (`sys/routes.rs`, `metrics_routes.rs`, …); this module holds the shapes, the
-//! one builder that turns them into actix services, and the tests that pin
-//! them:
+//! one builder that turns them into route-table services, and the tests that
+//! pin them:
 //!
 //! - `tests/golden/anonymous-routes.txt` — every route an anonymous caller can
 //!   reach, with the written justification. Widening the unauthenticated
@@ -18,7 +18,7 @@
 //! - `tests/golden/route-inventory.txt` — the whole inventory: path, method,
 //!   class, and the policy path each route is judged on.
 //! - a text gate: no module other than this one and [`crate::authz`] calls
-//!   actix's registration API directly, so a route cannot be added beside the
+//!   the registration API directly, so a route cannot be added beside the
 //!   tables.
 //!
 //! The constructors that tie a class to its registration are the `route!`
@@ -27,7 +27,7 @@
 //! every anonymous arm demands a justification string, and there is no arm
 //! without one.
 
-use actix_web::{
+use crate::transport::{
     guard,
     http::{Method, StatusCode},
     web, FromRequest, Handler, HttpResponse, Responder, Route,
@@ -76,7 +76,7 @@ impl RouteMethod {
         }
     }
 
-    /// The actix route guarded on this method.
+    /// The route guarded on this method.
     fn route(self) -> Route {
         match self {
             RouteMethod::Get => web::get(),
@@ -197,7 +197,7 @@ pub struct RouteSpec {
 /// Per-resource request-body limit, set as resource app data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyLimit {
-    /// actix's default (256 KiB for `web::Bytes`).
+    /// The extractor defaults (256 KiB for `web::Bytes`, 2 MiB for `web::Json`).
     ActixDefault,
     /// A `PayloadConfig` limit (`web::Bytes` / `String` extractors).
     Payload(usize),
@@ -208,7 +208,7 @@ pub enum BodyLimit {
 /// What a resource answers for a method it has no route for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fallback {
-    /// actix's default.
+    /// An empty `405` with an `Allow` header naming the routes' methods.
     Default,
     /// An explicit empty `405`.
     MethodNotAllowed,
@@ -275,7 +275,7 @@ pub const LOGICAL: &[Surface] =
 /// `/metrics` — [`crate::metrics_routes::init_metrics_service`].
 pub const METRICS: &[Surface] = &[Surface::Resources(crate::metrics_routes::RESOURCES)];
 
-/// The whole listener, in registration order. actix matches resources in
+/// The whole listener, in registration order. Resources are matched in
 /// registration order, so order is part of the contract: the exact-path
 /// webhook, MCP and IdP resources precede the `/v1` and `/v2` catch-alls they
 /// sit inside.
@@ -318,7 +318,7 @@ pub(crate) fn register(cfg: &mut web::ServiceConfig, surfaces: &[Surface]) {
     }
 }
 
-fn build_resource(spec: &ResourceSpec) -> actix_web::Resource {
+fn build_resource(spec: &ResourceSpec) -> web::Resource {
     let mut resource = match spec.body_limit {
         BodyLimit::ActixDefault => web::resource(spec.path),
         BodyLimit::Payload(limit) => web::resource(spec.path).app_data(web::PayloadConfig::default().limit(limit)),
@@ -331,8 +331,8 @@ fn build_resource(spec: &ResourceSpec) -> actix_web::Resource {
         Fallback::Default => resource,
         Fallback::MethodNotAllowed => resource.default_service(web::route().to(method_not_allowed)),
         Fallback::PassThrough => {
-            // A resource-level guard makes actix skip the resource, unlike a
-            // route guard, which would answer 405 from it.
+            // A resource-level guard makes the router skip the resource, unlike
+            // a route guard, which would answer 405 from it.
             let routes = spec.routes;
             resource.guard(guard::fn_guard(move |ctx| routes.iter().any(|r| r.method.matches(&ctx.head().method))))
         }
@@ -346,9 +346,9 @@ fn build_resource(spec: &ResourceSpec) -> actix_web::Resource {
 }
 
 /// Whether the request declares an `application/json` body (any parameters).
-fn has_json_body(head: &actix_web::dev::RequestHead) -> bool {
+fn has_json_body(head: &crate::transport::dev::RequestHead) -> bool {
     head.headers()
-        .get(actix_web::http::header::CONTENT_TYPE)
+        .get(crate::transport::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"))
@@ -364,7 +364,7 @@ async fn method_not_allowed() -> HttpResponse {
 pub(crate) fn open<H, Args>(method: RouteMethod, handler: H) -> Route
 where
     H: Handler<Args>,
-    Args: FromRequest + 'static,
+    Args: FromRequest + Send + 'static,
     H::Output: Responder + 'static,
 {
     method.route().to(handler)
@@ -431,20 +431,20 @@ pub fn render_inventory(entries: &[InventoryEntry]) -> String {
     out
 }
 
-/// The actix method guard for a route that names one. No `Any` arm: a
+/// The method guard for a route that names one. No `Any` arm: a
 /// privileged or witness-gated route always names its method.
 macro_rules! http_method {
     (Get) => {
-        ::actix_web::http::Method::GET
+        $crate::transport::http::Method::GET
     };
     (Post) => {
-        ::actix_web::http::Method::POST
+        $crate::transport::http::Method::POST
     };
     (Put) => {
-        ::actix_web::http::Method::PUT
+        $crate::transport::http::Method::PUT
     };
     (Delete) => {
-        ::actix_web::http::Method::DELETE
+        $crate::transport::http::Method::DELETE
     };
     (List) => {
         $crate::routes::list_method()
@@ -546,7 +546,7 @@ pub(crate) use {http_method, resource, route};
 pub(crate) mod tests {
     use std::path::{Path, PathBuf};
 
-    use actix_web::{web, App, HttpRequest, HttpResponse};
+    use crate::transport::{App, HttpResponse};
 
     use super::{inventory, render_anonymous_surface, render_inventory, InventoryEntry, RouteClass};
 
@@ -624,7 +624,7 @@ pub(crate) mod tests {
         for e in &entries {
             assert!(
                 seen.insert((e.method.as_str(), e.pattern.clone())),
-                "{} {} is registered twice; actix would serve only the first",
+                "{} {} is registered twice; the router would serve only the first",
                 e.method.as_str(),
                 e.pattern
             );
@@ -676,25 +676,15 @@ pub(crate) mod tests {
         out
     }
 
-    async fn resolve_inventory(req: HttpRequest) -> HttpResponse {
-        let rmap = req.resource_map();
-        let resolved: Vec<(String, Option<String>)> =
-            inventory().iter().map(|e| (e.pattern.clone(), rmap.match_pattern(&sample_path(&e.pattern)))).collect();
-        HttpResponse::Ok().json(resolved)
-    }
-
     /// Every listed route is served by its own resource, through the real
     /// `init_service`. A resource shadowed by an earlier, broader one — the
     /// `/plugins/{name}` wildcard registered ahead of `/plugins/publishers`,
     /// say — resolves to the wrong pattern and fails here.
-    #[actix_web::test]
-    async fn every_listed_route_is_served_by_its_own_resource() {
-        let app = actix_web::test::init_service(
-            App::new().configure(crate::init_service).route("/__inventory_probe", web::get().to(resolve_inventory)),
-        )
-        .await;
-        let req = actix_web::test::TestRequest::get().uri("/__inventory_probe").to_request();
-        let resolved: Vec<(String, Option<String>)> = actix_web::test::call_and_read_body_json(&app, req).await;
+    #[test]
+    fn every_listed_route_is_served_by_its_own_resource() {
+        let app = App::new().configure(crate::init_service);
+        let resolved: Vec<(String, Option<String>)> =
+            inventory().iter().map(|e| (e.pattern.clone(), app.match_pattern(&sample_path(&e.pattern)))).collect();
         assert_eq!(resolved.len(), inventory().len());
         for (pattern, matched) in resolved {
             assert_eq!(matched.as_deref(), Some(pattern.as_str()), "{pattern} is shadowed or unregistered");
@@ -752,9 +742,9 @@ pub(crate) mod tests {
     /// A `PassThrough` resource answers only its own methods; every other
     /// method reaches the catch-all behind it instead of a 405. Without it
     /// the same resource swallows them.
-    #[actix_web::test]
+    #[tokio::test]
     async fn a_pass_through_resource_leaves_other_methods_to_the_catch_all() {
-        use actix_web::test::{call_service, init_service, read_body, TestRequest};
+        use crate::transport::test::{call_service, init_service, read_body, TestRequest};
 
         use super::{register, Surface};
 
@@ -762,7 +752,7 @@ pub(crate) mod tests {
         let app = init_service(App::new().configure(|cfg| register(cfg, surfaces))).await;
         for (method, want) in [("GET", "claimed"), ("POST", "caught"), ("PUT", "caught"), ("LIST", "caught")] {
             let req = TestRequest::default()
-                .method(actix_web::http::Method::from_bytes(method.as_bytes()).unwrap())
+                .method(crate::transport::http::Method::from_bytes(method.as_bytes()).unwrap())
                 .uri("/v2/x/authorize")
                 .to_request();
             let resp = call_service(&app, req).await;
@@ -783,9 +773,9 @@ pub(crate) mod tests {
     /// A `PassThroughJson` resource also leaves a JSON body to the catch-all
     /// (the vault's own JSON callers), and claims every other content type,
     /// including none.
-    #[actix_web::test]
+    #[tokio::test]
     async fn a_pass_through_json_resource_leaves_json_bodies_to_the_catch_all() {
-        use actix_web::test::{call_service, init_service, read_body, TestRequest};
+        use crate::transport::test::{call_service, init_service, read_body, TestRequest};
 
         use super::{register, Surface};
 
@@ -802,17 +792,17 @@ pub(crate) mod tests {
         ];
         for (method, content_type, want) in cases {
             let mut req = TestRequest::default()
-                .method(actix_web::http::Method::from_bytes(method.as_bytes()).unwrap())
+                .method(crate::transport::http::Method::from_bytes(method.as_bytes()).unwrap())
                 .uri("/v2/x/token");
             if let Some(ct) = content_type {
-                req = req.insert_header((actix_web::http::header::CONTENT_TYPE, ct));
+                req = req.insert_header((crate::transport::http::header::CONTENT_TYPE, ct));
             }
             let resp = call_service(&app, req.to_request()).await;
             assert_eq!(read_body(resp).await, want.as_bytes(), "{method} {content_type:?}");
         }
     }
 
-    /// Calls into actix's registration API.
+    /// Calls into the route-table registration API.
     const REGISTRATION: &[&str] = &[
         "web::resource(",
         "web::scope(",
@@ -830,8 +820,8 @@ pub(crate) mod tests {
         "RouteSpec {",
     ];
 
-    /// Every line of `source`'s production part that calls actix's
-    /// registration API.
+    /// Every line of `source`'s production part that calls the registration
+    /// API.
     fn registration_offenders(file: &str, source: &str) -> Vec<String> {
         production_part(source)
             .lines()
@@ -845,7 +835,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Actix's registration API is called from this module and `authz.rs`
+    /// The registration API is called from this module and `authz.rs`
     /// only, so a route cannot be added beside the tables — the text
     /// equivalent of "grep finds no bare `.to(` in `configure_sys_routes`"
     /// (the function the `sys::routes` table replaced), widened to the whole

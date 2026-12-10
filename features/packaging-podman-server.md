@@ -302,7 +302,7 @@ network tools to the container image. The image's job is twofold:
 
 1. **Don't strip away kernel-level peer information.** The container
    runs with the default network namespace (or the operator's chosen
-   shared namespace) and `actix-web`'s socket layer reports the peer
+   shared namespace) and the listener's socket layer reports the peer
    `SocketAddr` for every accepted connection. Distroless does not get
    in the way of this — the syscalls (`getpeername`, `accept4`) are
    kernel-level and need no userspace tools.

@@ -8,7 +8,7 @@
 //! the last 300 commits' worth of churn sitting inside the library's
 //! compilation unit — every `bvault read` flag edit recompiled the vault.
 //!
-//! It also owns the actix wrap site: [`command::server`] is the one place that
+//! It also owns the HTTP wrap site: [`command::server`] is the one place that
 //! assembles an `App` out of `bv_server`'s routes and middleware, which is why
 //! this crate and `bv-server` had to be extracted together. Leaving `src/cli`
 //! in the library while `src/http` moved above it would have been a dependency

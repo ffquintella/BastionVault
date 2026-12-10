@@ -5,10 +5,6 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use actix_web::{
-    middleware::{self, from_fn},
-    web, App, HttpResponse, HttpServer,
-};
 use anyhow::format_err;
 use clap::Parser;
 use derive_more::Deref;
@@ -19,11 +15,14 @@ use rustls::{
 };
 use sysexits::ExitCode;
 
-// The HTTP surface and its two actix middleware layers live in `bv-server`
-// as of Phase 4. This command is the wrap site — the one place that assembles
-// an actix `App` out of them.
+// The HTTP surface, its middleware layers and its listener live in
+// `bv-server`. This command is the wrap site — the one place that assembles an
+// `App` out of them.
 use bv_server as http;
-use bv_server::middleware::{dos::dos_middleware, metrics::metrics_midleware};
+use bv_server::{
+    middleware::{dos, logger, metrics},
+    transport::{web, App, HttpResponse, HttpServer},
+};
 
 use crate::kernel_api::VaultCtx;
 use crate::{
@@ -350,32 +349,32 @@ impl Server {
         let exchange_preview_store = web::Data::new(bastion_vault::exchange::PreviewStore::default());
 
         // Clone for the background DoS sweep task (see below); the original
-        // `core` is moved into the per-worker `App` factory closure.
+        // `core` is moved into the `App`.
         let dos_sweep_core = core.clone();
 
-        let mut http_server = HttpServer::new(move || {
-            App::new()
-                // IP-based DoS guard. Registered first so it wraps the whole
-                // stack; a banned IP is rejected before routing. It reads the
-                // guard from the `Arc<Core>` app data below. Ordering relative
-                // to Logger/metrics is not correctness-critical — the guard
-                // short-circuits regardless of layer position.
-                .wrap(from_fn(dos_middleware))
-                .wrap(middleware::Logger::default())
-                .wrap(from_fn(metrics_midleware))
-                .app_data(web::Data::new(core.clone()))
-                // The exchange import preview → apply cache. App data rather
-                // than a field on `Core` since Phase 4.5; `bv-server` is its
-                // only reader.
-                .app_data(exchange_preview_store.clone())
-                .app_data(web::Data::new(metrics_manager.clone()))
-                .app_data(trusted_proxies.clone())
-                .app_data(metrics_access.clone())
-                .app_data(mcp_config.clone())
-                .configure(http::init_service)
-                .default_service(web::to(HttpResponse::NotFound))
-        })
-        .on_connect(http::request_on_connect_handler);
+        let app = App::new()
+            // The last layer wrapped is the outermost: metrics, then the
+            // access log, then the IP-based DoS guard, then routing. A banned
+            // IP is refused before routing and is still logged and counted.
+            // The guard reads itself from the `Arc<Core>` app data below.
+            .wrap(dos::layer)
+            .wrap(logger::layer)
+            .wrap(metrics::layer)
+            .app_data(web::Data::new(core))
+            // The exchange import preview → apply cache. App data rather
+            // than a field on `Core` since Phase 4.5; `bv-server` is its
+            // only reader.
+            .app_data(exchange_preview_store)
+            .app_data(web::Data::new(metrics_manager))
+            .app_data(trusted_proxies)
+            .app_data(metrics_access)
+            .app_data(mcp_config)
+            .configure(http::init_service)
+            .default_service(web::to(HttpResponse::NotFound));
+        // The listener hands every request its connection's socket peer, TLS
+        // client chain and listener kind (`conn_data`, `app_config`), which the
+        // cert auth backend and the MCP transport gate read.
+        let mut http_server = HttpServer::new(app);
 
         log::info!(
             "start listen, addr: {}, tls_disable: {}, tls_disable_client_certs: {}",
@@ -389,7 +388,7 @@ impl Server {
         } else {
             let rustls_config = build_rustls_server_config(&listener)?;
             publish_ca_for_local_clients(&listener);
-            http_server = http_server.bind_rustls_0_23(listener.address, rustls_config)?;
+            http_server = http_server.bind_rustls(listener.address, rustls_config)?;
         }
 
         log::info!("bastion_vault server starts, waiting for request...");
@@ -465,9 +464,10 @@ impl Server {
                     }
                 }
             });
+            // Serves until SIGTERM (graceful, 30 s) or SIGINT / SIGQUIT
+            // (immediate), then returns and the process exits.
             http_server.run().await
         })?;
-        let _ = server.run();
 
         Ok(())
     }
