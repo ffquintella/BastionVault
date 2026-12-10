@@ -24,7 +24,7 @@ use hyper_util::{
 };
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
+    sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore},
 };
 use tower::ServiceExt as _;
 
@@ -47,6 +47,10 @@ const MAX_HANDSHAKES_PER_WORKER: usize = 256;
 const MAX_CONNECTIONS_PER_WORKER: usize = 25_600;
 const BACKLOG: u32 = 1024;
 const MAX_WORKERS: usize = 512;
+/// Blocking threads (`spawn_blocking`, e.g. request decompression) for the
+/// whole listener: one Tokio runtime's default, shared out across the
+/// workers as actix-web did, at least one each.
+const BLOCKING_THREAD_BUDGET: usize = 512;
 /// HTTP/1 request-head limits: 96 headers, 128 KiB.
 const H1_MAX_HEADERS: usize = 96;
 const H1_MAX_BUF: usize = 131_072;
@@ -202,7 +206,7 @@ async fn run(server: HttpServer, handle: ServerHandle, mut stop_rx: mpsc::Unboun
     let (shutdown_tx, shutdown_rx) = watch::channel(None::<bool>);
     let mut pool = Vec::with_capacity(workers);
     for idx in 0..workers {
-        pool.push(spawn_worker(idx, router.clone(), shutdown_rx.clone())?);
+        pool.push(spawn_worker(idx, blocking_threads_per_worker(workers), router.clone(), shutdown_rx.clone())?);
     }
     let senders: Arc<Vec<mpsc::UnboundedSender<Accepted>>> = Arc::new(pool.iter().map(|w| w.tx.clone()).collect());
     let capacity = Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_WORKER * workers));
@@ -308,14 +312,29 @@ async fn stop_on_signal(handle: ServerHandle) {
     }
 }
 
-fn spawn_worker(idx: usize, router: axum::Router, shutdown: watch::Receiver<Option<bool>>) -> io::Result<Worker> {
+/// Each worker's share of [`BLOCKING_THREAD_BUDGET`].
+fn blocking_threads_per_worker(workers: usize) -> usize {
+    (BLOCKING_THREAD_BUDGET / workers.max(1)).max(1)
+}
+
+/// A worker's runtime: current-thread, with its share of blocking threads.
+fn worker_runtime(blocking_threads: usize) -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(blocking_threads).build()
+}
+
+fn spawn_worker(
+    idx: usize,
+    blocking_threads: usize,
+    router: axum::Router,
+    shutdown: watch::Receiver<Option<bool>>,
+) -> io::Result<Worker> {
     let (tx, rx) = mpsc::unbounded_channel();
     let (done_tx, done) = oneshot::channel();
     // The runtime is built (and dropped) on the worker thread itself: a Tokio
     // runtime must not be dropped from inside another one's async context.
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
     std::thread::Builder::new().name(format!("bv-http-worker-{idx}")).spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        let rt = match worker_runtime(blocking_threads) {
             Ok(rt) => rt,
             Err(err) => {
                 let _ = ready_tx.send(Err(err));
@@ -412,6 +431,8 @@ async fn serve(
         }
     };
     let ttl = stream.ttl().ok();
+    let accepted_at = tokio::time::Instant::now();
+    let first_request = Arc::new(Notify::new());
 
     let Some(acceptor) = tls else {
         // HTTP/2 with prior knowledge or HTTP/1.1, told apart by the first
@@ -429,12 +450,13 @@ async fn serve(
             }
         };
         let conn = Connection { bind, peer, ttl, tls: None };
-        let svc = connection_service(router, conn, peer, AppConfig::new(false, listener_addr));
+        let svc = connection_service(router, conn, peer, AppConfig::new(false, listener_addr), first_request.clone());
         let builder = if h2 { http_builder().http2_only() } else { http_builder().http1_only() };
         let io = TokioIo::new(Prefixed { prefix: seen, inner: stream });
-        if let Err(err) = watcher.watch(builder.serve_connection(io, svc)).await {
-            log::debug!("connection from {peer} ended: {err}");
-        }
+        // One head budget from accept: the preface (above) and the first
+        // request's HEADERS share it, as one HTTP/1 request head would.
+        let deadline = h2.then(|| (accepted_at + KEEP_ALIVE_AND_HEAD_TIMEOUT, first_request));
+        drive(watcher.watch(builder.serve_connection(io, svc)), deadline, peer).await;
         return;
     };
 
@@ -456,9 +478,40 @@ async fn serve(
     let client_cert_chain = session.peer_certificates().map(|certs| certs.to_vec());
     let h2 = session.alpn_protocol() == Some(b"h2");
     let conn = Connection { bind, peer, ttl, tls: Some(TlsClientInfo { client_cert_chain }) };
-    let svc = connection_service(router, conn, peer, AppConfig::new(true, listener_addr));
+    let svc = connection_service(router, conn, peer, AppConfig::new(true, listener_addr), first_request.clone());
     let builder = if h2 { http_builder().http2_only() } else { http_builder().http1_only() };
-    if let Err(err) = watcher.watch(builder.serve_connection(TokioIo::new(tls_stream), svc)).await {
+    // From the end of the TLS handshake, as actix-web timed its HTTP/2 handshake.
+    let deadline = h2.then(|| (tokio::time::Instant::now() + KEEP_ALIVE_AND_HEAD_TIMEOUT, first_request));
+    drive(watcher.watch(builder.serve_connection(TokioIo::new(tls_stream), svc)), deadline, peer).await;
+}
+
+/// Serve `conn` to its end. With a deadline (HTTP/2), the connection is
+/// dropped unless its first request's HEADERS reach the service by then:
+/// hyper's PING keep-alive starts only after the preface and is answered by
+/// any live client, so on its own it would keep an idle connection (and its
+/// capacity permit) forever. Once a request has arrived the keep-alive rules.
+async fn drive<F, E>(conn: F, deadline: Option<(tokio::time::Instant, Arc<Notify>)>, peer: SocketAddr)
+where
+    F: Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    tokio::pin!(conn);
+    if let Some((deadline, first_request)) = deadline {
+        tokio::select! {
+            result = &mut conn => {
+                if let Err(err) = result {
+                    log::debug!("connection from {peer} ended: {err}");
+                }
+                return;
+            }
+            _ = first_request.notified() => {}
+            _ = tokio::time::sleep_until(deadline) => {
+                log::debug!("connection from {peer} sent no HTTP/2 request in time");
+                return;
+            }
+        }
+    }
+    if let Err(err) = conn.await {
         log::debug!("connection from {peer} ended: {err}");
     }
 }
@@ -539,6 +592,7 @@ fn connection_service(
     conn: Connection,
     peer: SocketAddr,
     app_config: AppConfig,
+    first_request: Arc<Notify>,
 ) -> impl hyper::service::Service<
     http::Request<Incoming>,
     Response = http::Response<Body>,
@@ -546,6 +600,7 @@ fn connection_service(
     Future = impl Future<Output = Result<http::Response<Body>, std::convert::Infallible>> + 'static,
 > + Clone {
     hyper::service::service_fn(move |req: http::Request<Incoming>| {
+        first_request.notify_one();
         let head = req.method() == http::Method::HEAD;
         let mut req = req.map(Body::new);
         req.extensions_mut().insert(conn.clone());
@@ -555,7 +610,7 @@ fn connection_service(
         async move {
             let mut response = response.await?;
             if head {
-                declare_head_length(&mut response);
+                strip_head_body(&mut response);
             }
             Ok(response)
         }
@@ -563,21 +618,21 @@ fn connection_service(
 }
 
 /// A `HEAD` answer states the length its `GET` body would have, as actix-web
-/// did; hyper writes an explicit `Content-Length` for `HEAD` but does not
-/// derive one from an empty body.
-fn declare_head_length(response: &mut http::Response<Body>) {
+/// did, and carries no body on any protocol: hyper suppresses it for HTTP/1
+/// but sends it as DATA over HTTP/2, and the router serves `HEAD` itself
+/// (axum's own `HEAD` handling is bypassed by its fallback service).
+fn strip_head_body(response: &mut http::Response<Body>) {
     use http_body::Body as _;
     let status = response.status();
-    if status.is_informational()
+    let may_declare = !(status.is_informational()
         || status == http::StatusCode::NO_CONTENT
-        || status == http::StatusCode::NOT_MODIFIED
-        || response.headers().contains_key(http::header::CONTENT_LENGTH)
-    {
-        return;
+        || status == http::StatusCode::NOT_MODIFIED);
+    if may_declare && !response.headers().contains_key(http::header::CONTENT_LENGTH) {
+        if let Some(len) = response.body().size_hint().exact() {
+            response.headers_mut().insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(len));
+        }
     }
-    if let Some(len) = response.body().size_hint().exact() {
-        response.headers_mut().insert(http::header::CONTENT_LENGTH, http::HeaderValue::from(len));
-    }
+    *response.body_mut() = Body::empty();
 }
 
 /// The listener over real sockets: ALPN (`h2`, `http/1.1`, none), HTTP/2
@@ -616,8 +671,13 @@ mod tests {
         }))
     }
 
+    /// A route that answers every method, `HEAD` included, with a body.
+    async fn with_body() -> HttpResponse {
+        HttpResponse::Ok().json(json!({ "payload": "x".repeat(64) }))
+    }
+
     fn app() -> App {
-        App::new().route("/probe", web::get().to(probe))
+        App::new().route("/probe", web::get().to(probe)).route("/any", web::route().to(with_body))
     }
 
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -814,5 +874,180 @@ mod tests {
         handle.stop(true);
         tokio::time::timeout(Duration::from_secs(10), task).await.expect("graceful stop completes").unwrap().unwrap();
         assert!(TcpStream::connect(addr).await.is_err(), "the listener is closed after the stop");
+    }
+
+    /// Finding: every per-CPU worker runtime used to get Tokio's default 512
+    /// blocking threads, so 32 workers could grow 16 384 of them under
+    /// concurrent compressed bodies. The listener now shares one budget.
+    #[test]
+    fn the_blocking_thread_budget_is_shared_out_across_workers() {
+        assert_eq!(super::blocking_threads_per_worker(1), 512);
+        assert_eq!(super::blocking_threads_per_worker(32), 16);
+        assert_eq!(super::blocking_threads_per_worker(512), 1);
+        assert_eq!(super::blocking_threads_per_worker(0), 512);
+        for workers in 1..=super::MAX_WORKERS {
+            let each = super::blocking_threads_per_worker(workers);
+            assert!(each >= 1 && each * workers <= super::BLOCKING_THREAD_BUDGET, "{workers} workers");
+        }
+
+        // The runtime honours its share: six blocking jobs, two at a time.
+        let rt = super::worker_runtime(2).unwrap();
+        let running = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        rt.block_on(async {
+            let jobs: Vec<_> = (0..6)
+                .map(|_| {
+                    let (running, peak) = (running.clone(), peak.clone());
+                    tokio::task::spawn_blocking(move || {
+                        use std::sync::atomic::Ordering::SeqCst;
+                        let now = running.fetch_add(1, SeqCst) + 1;
+                        peak.fetch_max(now, SeqCst);
+                        std::thread::sleep(Duration::from_millis(100));
+                        running.fetch_sub(1, SeqCst);
+                    })
+                })
+                .collect();
+            for job in jobs {
+                job.await.unwrap();
+            }
+        });
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Completes when the server drops an HTTP/2 connection that finished its
+    /// handshake (the client answers PINGs) but never sends a request.
+    async fn idle_h2_connection_is_dropped<IO>(io: IO) -> bool
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (sender, conn) =
+            hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(TokioExecutor::new(), TokioIo::new(io))
+                .await
+                .unwrap();
+        let conn = tokio::spawn(conn);
+        let dropped = tokio::time::timeout(Duration::from_secs(9), conn).await.is_ok();
+        drop(sender);
+        dropped
+    }
+
+    /// A connection that sent its first request in time outlives the
+    /// first-request deadline.
+    async fn used_h2_connection_is_kept<IO>(io: IO, uri: &str)
+    where
+        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io)).await.unwrap();
+        tokio::spawn(conn);
+        for round in 0..2 {
+            if round == 1 {
+                tokio::time::sleep(Duration::from_secs(7)).await;
+            }
+            sender.ready().await.expect("the connection is still open");
+            let req = http::Request::get(uri).body(Empty::<Bytes>::new()).unwrap();
+            assert_eq!(sender.send_request(req).await.unwrap().status(), 200, "round {round}");
+        }
+    }
+
+    /// Finding: after ALPN `h2` (or the plaintext preface) a client could hold
+    /// a connection open without ever sending a request. Like actix-web, the
+    /// listener now drops it unless the first request's HEADERS arrive within
+    /// 5 s; after that the PING keep-alive governs.
+    #[tokio::test]
+    async fn an_http2_connection_must_send_its_first_request_in_time() {
+        let server_id = identity("localhost");
+        let tls = HttpServer::new(app()).disable_signals().workers(1);
+        let tls = tls.bind_rustls("127.0.0.1:0", server_config(&server_id)).unwrap();
+        let plain = HttpServer::new(app()).disable_signals().workers(1).bind("127.0.0.1:0").unwrap();
+        let (tls_addr, tls_handle, tls_task) = start(tls);
+        let (plain_addr, plain_handle, plain_task) = start(plain);
+        let h2 = || client_config(&server_id, None, &[b"h2"]);
+
+        // TLS with `h2` negotiated and not even a preface sent.
+        let silent = async {
+            let mut tls = tls_connect(tls_addr, h2()).await;
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+            let mut buf = [0u8; 256];
+            tokio::time::timeout(Duration::from_secs(9), async {
+                while !matches!(tls.read(&mut buf).await, Ok(0) | Err(_)) {}
+            })
+            .await
+            .is_ok()
+        };
+        let (silent, tls_idle, plain_idle, (), ()) = tokio::join!(
+            silent,
+            async { idle_h2_connection_is_dropped(tls_connect(tls_addr, h2()).await).await },
+            async { idle_h2_connection_is_dropped(TcpStream::connect(plain_addr).await.unwrap()).await },
+            async { used_h2_connection_is_kept(tls_connect(tls_addr, h2()).await, "https://localhost/probe").await },
+            async {
+                let uri = format!("http://{plain_addr}/probe");
+                used_h2_connection_is_kept(TcpStream::connect(plain_addr).await.unwrap(), &uri).await
+            },
+        );
+        assert!(silent, "a TLS h2 connection that sent no preface was kept open");
+        assert!(tls_idle, "a TLS h2 connection that sent no request was kept open");
+        assert!(plain_idle, "a prior-knowledge h2 connection that sent no request was kept open");
+
+        tls_handle.stop(false);
+        plain_handle.stop(false);
+        tls_task.await.unwrap().unwrap();
+        plain_task.await.unwrap().unwrap();
+    }
+
+    /// Finding: a `HEAD` answer kept its body, which hyper sends as DATA over
+    /// HTTP/2. Every protocol now gets the `GET` length and no body.
+    #[tokio::test]
+    async fn head_answers_carry_the_length_but_no_body_on_every_protocol() {
+        let server_id = identity("localhost");
+        let tls = HttpServer::new(app()).disable_signals().workers(1);
+        let tls = tls.bind_rustls("127.0.0.1:0", server_config(&server_id)).unwrap();
+        let plain = HttpServer::new(app()).disable_signals().workers(1).bind("127.0.0.1:0").unwrap();
+        let (tls_addr, tls_handle, tls_task) = start(tls);
+        let (plain_addr, plain_handle, plain_task) = start(plain);
+
+        async fn h2_head_and_get<IO>(io: IO, uri: &str) -> (usize, Option<String>, usize)
+        where
+            IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        {
+            let (mut sender, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(io)).await.unwrap();
+            tokio::spawn(conn);
+            let get = sender.send_request(http::Request::get(uri).body(Empty::<Bytes>::new()).unwrap()).await.unwrap();
+            let get_len = get.into_body().collect().await.unwrap().to_bytes().len();
+            sender.ready().await.unwrap();
+            let head =
+                sender.send_request(http::Request::head(uri).body(Empty::<Bytes>::new()).unwrap()).await.unwrap();
+            assert_eq!(head.status(), 200);
+            let declared = head.headers().get(http::header::CONTENT_LENGTH).map(|v| v.to_str().unwrap().to_string());
+            let body = head.into_body().collect().await.expect("a HEAD answer without DATA").to_bytes();
+            (get_len, declared, body.len())
+        }
+
+        let tls_io = tls_connect(tls_addr, client_config(&server_id, None, &[b"h2"])).await;
+        for (get_len, declared, head_len) in [
+            h2_head_and_get(tls_io, "https://localhost/any").await,
+            h2_head_and_get(TcpStream::connect(plain_addr).await.unwrap(), &format!("http://{plain_addr}/any")).await,
+        ] {
+            assert!(get_len > 0);
+            assert_eq!(declared, Some(get_len.to_string()));
+            assert_eq!(head_len, 0);
+        }
+
+        // HTTP/1.1: the same length, nothing after the head.
+        let mut stream = TcpStream::connect(plain_addr).await.unwrap();
+        stream.write_all(b"HEAD /any HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        let answer = String::from_utf8(answer).unwrap();
+        let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let expected = serde_json::to_string(&json!({ "payload": "x".repeat(64) })).unwrap().len();
+        assert!(head.to_ascii_lowercase().contains(&format!("content-length: {expected}")), "{head}");
+        assert_eq!(body, "");
+
+        tls_handle.stop(false);
+        plain_handle.stop(false);
+        tls_task.await.unwrap().unwrap();
+        plain_task.await.unwrap().unwrap();
     }
 }

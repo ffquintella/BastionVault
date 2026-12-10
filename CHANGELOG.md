@@ -917,6 +917,11 @@ EXAMPLE ENTRY:
 - **Run the connect-MFA step-up on the userpass mount the operator signed in through, so users of a second userpass mount can open MFA-gated profiles** (T532, S9, S61)
   -- `resources/v2/connect/mfa/begin` and `/verify` sent every userpass user's step-up to `auth/userpass/`, because a userpass token's `mount_path` is `userpass/` whatever mount issued it: a user of `auth/corp/` was refused where `auth/userpass/` had no such user, and was checked against the other person's factors where a duplicate from before T500 lived there. The mount now comes from the token's login path; a token whose login mount is not a userpass mount is refused with `mfa_unavailable`. `auth/<mount>/v2/step-up/{begin,verify}` now refuse (403) a token that did not log in through that mount. Users of `auth/userpass/` see no change, and tickets stay bound to the principal (`userpass/<name>`), so an MCP agent call's ticket is redeemed as before. Proven by `src/engine_tests/connect_mfa_mounts.rs`.
 
+#### HTTP server: transport regressions after the axum migration
+
+- **Close HTTP/2 connections that send no request within 5 s, share the 512 blocking threads across workers, and send no body for HEAD on HTTP/2** (T593)
+  -- Found by an independent review of the actix-to-axum change: a client could hold an HTTP/2 connection open without ever sending the preface or a first request, the per-worker blocking pool multiplied the decompression thread budget by the worker count, and HTTP/2 answers to HEAD (including the DoS 429) carried a body.
+
 ### Security
 
 #### MCP Access: an AI-assistant pairing belongs to one vault
