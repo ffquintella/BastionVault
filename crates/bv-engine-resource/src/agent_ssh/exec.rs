@@ -417,7 +417,17 @@ async fn connect_and_login(
             handle.authenticate_publickey(username, PrivateKeyWithHashAlg::new(key.clone(), hash)).await
         }
         SshLogin::Certificate { key, cert, .. } => {
-            handle.authenticate_openssh_cert(username, key.clone(), (**cert).clone()).await
+            // russh signs the certificate request with this hash and names
+            // the matching `rsa-sha2-*-cert` type (RFC 8332 §3), so pick it
+            // the same way as for a bare key. Non-RSA keys ignore it.
+            let hash = if key.algorithm().is_rsa() {
+                handle.best_supported_rsa_hash().await.map_err(|e| ExecError::Protocol(e.to_string()))?.flatten()
+            } else {
+                None
+            };
+            handle
+                .authenticate_openssh_cert(username, PrivateKeyWithHashAlg::new(key.clone(), hash), (**cert).clone())
+                .await
         }
     }
     .map_err(|e| ExecError::Protocol(e.to_string()))?;
@@ -891,6 +901,39 @@ mod tests {
             events.iter().any(|e| e.starts_with("auth_cert:ops:options[force-command=id]:extensions[]")),
             "{events:?}"
         );
+    }
+
+    /// An RSA certificate authenticates end to end. The executor passes the
+    /// hash the server advertises, which russh 0.66 uses for both the
+    /// `rsa-sha2-*-cert` type it names and the signature (RFC 8332 §3).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_rsa_certificate_authenticates_with_a_sha2_signature() {
+        use russh::keys::ssh_key::private::RsaKeypair;
+
+        let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let reply = ScriptedReply { stdout: b"ok\n".to_vec(), exit_status: Some(0), ..Default::default() };
+        let mut config = TestServerConfig::new(move |_| reply.clone());
+        config.trusted_ca = Some(ca.public_key().clone());
+        let server = TestSshServer::start(config).await;
+
+        let ephemeral = PrivateKey::from(RsaKeypair::random(&mut rand::rng(), 2048).unwrap());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let mut builder = Builder::new_with_random_nonce(
+            &mut rand::rng(),
+            ephemeral.public_key().key_data().clone(),
+            now - 5,
+            now + 60,
+        )
+        .unwrap();
+        builder.serial(2).unwrap();
+        builder.key_id("agent-rsa").unwrap();
+        builder.valid_principal("ops").unwrap();
+        let cert = builder.sign(&ca).unwrap();
+        let (_tx, rx) = no_abort();
+        let login = SshLogin::Certificate { username: "ops".into(), key: Arc::new(ephemeral), cert: Box::new(cert) };
+        let report = run(spec(&server, login, "id", Duration::from_secs(20)), rx).await.unwrap();
+        assert_eq!(report.exit_status, Some(0));
+        assert!(server.events().iter().any(|e| e.starts_with("auth_cert:ops:")), "{:?}", server.events());
     }
 
     /// russh can hand `check_server_key` a host certificate. The pin names a

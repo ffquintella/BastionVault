@@ -579,8 +579,15 @@ pub(super) async fn connect_authenticated(
             let key = decode_secret_key(pem.as_str(), None).map_err(|e| format!("parse ephemeral private key: {e}"))?;
             let cert = russh::keys::ssh_key::Certificate::from_openssh(cert_openssh.trim())
                 .map_err(|e| format!("parse signed certificate: {e}"))?;
+            // Same rule as a bare RSA key: russh signs with this hash and
+            // names the matching `rsa-sha2-*-cert` type (RFC 8332 §3).
+            let hash = if key.algorithm().is_rsa() {
+                session.best_supported_rsa_hash().await.map_err(|e| format!("openssh-cert auth: {e}"))?.flatten()
+            } else {
+                None
+            };
             session
-                .authenticate_openssh_cert(username, Arc::new(key), cert)
+                .authenticate_openssh_cert(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash), cert)
                 .await
                 .map_err(|e| format!("openssh-cert auth: {e}"))?
         }

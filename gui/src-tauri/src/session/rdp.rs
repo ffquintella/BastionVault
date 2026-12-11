@@ -50,12 +50,13 @@ use ironrdp::cliprdr::backend::ClipboardMessage;
 use ironrdp::cliprdr::{Cliprdr, CliprdrClient};
 use ironrdp::connector::connection_activation::ConnectionActivationState;
 use ironrdp::connector::{
-    ClientConnector, Config as ConnectorConfig, ConnectionResult, Credentials, DesktopSize, SmartCardIdentity,
+    AudioPlaybackMode, ClientConnector, Config as ConnectorConfig, ConnectionResult, Credentials, DesktopSize,
+    SmartCardIdentity, SmartCardKey,
 };
 use ironrdp::displaycontrol::client::DisplayControlClient;
 use ironrdp::displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp::dvc::DrdynvcClient;
-use ironrdp::pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp::pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
 use ironrdp::pdu::geometry::InclusiveRectangle;
 use ironrdp::pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
 use ironrdp::pdu::input::mouse::{MousePdu, PointerFlags};
@@ -1037,7 +1038,13 @@ async fn dial(
         } else {
             DialError::fatal(message)
         }
-    })?;
+    })?
+    // A Server Redirection PDU (MS-RDPBCGR 3.2.5.13.1) names another
+    // host to dial. This client does not follow one — the target came
+    // from the operator's connection profile and the bastion policy, not
+    // from the server — so a redirect fails the dial explicitly.
+    .into_connected()
+    .map_err(|e| DialError::fatal(describe_connect_error(args, "connect_finalize", &e)))?;
 
     // What the server actually agreed to. The bitmap codec is not
     // in `ConnectionResult` — ironrdp keeps the server's capability
@@ -1458,7 +1465,9 @@ fn build_connector_config(args: &RdpOpenArgs) -> ConnectorConfig {
                     reader_name: "BastionVault Virtual SmartCard".to_owned(),
                     container_name: "bv-rdp".to_owned(),
                     csp_name: "Microsoft Base Smart Card Crypto Provider".to_owned(),
-                    private_key: sc.private_key_der.clone(),
+                    // Emulated card: the connector parses the DER (PKCS#8,
+                    // then PKCS#1) and wipes its copy on drop.
+                    key: SmartCardKey::Emulated(sc.private_key_der.clone()),
                 }),
             },
             true,
@@ -1480,6 +1489,16 @@ fn build_connector_config(args: &RdpOpenArgs) -> ConnectorConfig {
         // describes it, and the DisplayControl resize path sends its
         // own monitor layout per activation.
         monitor_layout: None,
+        // Client Core Data fields the previous connector (0.10) filled
+        // in itself; these keep its values: physical size 0x0, orientation
+        // derived from `desktop_size`, device scale 100, no per-monitor
+        // extended data, absolute mouse input, RDP 5+ announced.
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        rdp_version: RdpVersion::V5_PLUS,
         // Standard RDP Security (`PROTOCOL_RDP`, no enhanced flags)
         // stays off. It only takes effect when both `enable_tls` and
         // `enable_credssp` are false; `enable_tls` is unconditionally
@@ -1557,6 +1576,12 @@ fn build_connector_config(args: &RdpOpenArgs) -> ConnectorConfig {
         // Smart-card sessions authenticate inside CredSSP and are not
         // affected.
         autologon: matches!(&args.credential, RdpCredential::Password(pw) if !pw.is_empty()),
+        // No audio anywhere (INFO_NOAUDIOPLAYBACK), as before.
+        audio_playback_mode: Some(AudioPlaybackMode::Disabled),
+        #[expect(
+            deprecated,
+            reason = "a Config literal must still name the legacy field; `audio_playback_mode` above takes precedence"
+        )]
         enable_audio_playback: false,
         // Accelerated, not software. Software rendering composites the
         // sprite into the `DecodedImage`, which would make the cursor
@@ -1949,7 +1974,7 @@ async fn active_stage_loop(
                 stats.pdus += 1;
                 last_pdu_at = tokio::time::Instant::now();
                 stats.wire_bytes_in += payload.len() as u64;
-                let outputs = match active_stage.process(&mut image, action, &payload) {
+                let outputs = match active_stage.process(&mut image, action, &payload, framed.last_read_at()) {
                     Ok(v) => v,
                     Err(e) => break 'pump PumpExit::Ended(format!("RDP protocol error: {}", e.report())),
                 };
@@ -2158,8 +2183,9 @@ where
             Ok(Ok(v)) => v,
         };
         drained += 1;
-        let outputs =
-            active_stage.process(image, action, &payload).map_err(|e| format!("undecodable pdu: {}", e.report()))?;
+        let outputs = active_stage
+            .process(image, action, &payload, framed.last_read_at())
+            .map_err(|e| format!("undecodable pdu: {}", e.report()))?;
         for out in outputs {
             if let ActiveStageOutput::Terminate(reason) = out {
                 return Ok(reason.description());

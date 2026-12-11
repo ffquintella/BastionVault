@@ -1066,6 +1066,11 @@ EXAMPLE ENTRY:
 - **Update `russh` to 0.65.1, `ssh-key` to 0.7.0-rc.11 and the FerroGate verifier crates to 0.29.0, and take yanked `serde`, `p521` and `ecdsa` to their fixed releases** (T594)
   -- Clears RUSTSEC-2026-0495 and -0492 (SSH agent confirmation, callbacks for channels never opened), -0662 (`p521` private-key leak) and -0620 (`curve25519-dalek` 4, no longer in the lockfile). A host certificate presented to the SSH clients is refused. Stored SSH CA keys and certificates still load and re-sign byte for byte. Known and still open: `crypto-bigint` 0.5 (RUSTSEC-2026-0387, GUI YubiKey path only).
 
+#### Dependencies: russh 0.66 and the RDP forks on rsa 0.10
+
+- **Update `russh` to 0.66.1 and rebuild the `sspi` and IronRDP forks on their latest upstream so the whole tree uses the stable `rsa` 0.10** (T595)
+  -- Closes the russh advisories fixed in 0.65.3 to 0.66.0 (an incomplete channel fix, an unchecked host-key algorithm, unbounded pre-authentication memory growth, host/user certificate confusion). The SSH client offers the same algorithms as before and refuses host certificates. A server redirect during an RDP connect now fails instead of continuing.
+
 ### Abandoned
 
 - Abandon keying userpass identity by the mount a user logs in through: the maintainer decided on 2026-11-18 to keep T500's model, one username is one principal across all userpass mounts, because a path-keyed alias does not survive `sys/remount`, a per-mount token `mount_path` would make step-up and connect-MFA refuse those users and could leave an assigned user unrestricted, and the user groups, namespace assignments, notifications, default accounts and SSH keys stay keyed by bare username (T521, S47, S61)

@@ -34,10 +34,22 @@ serde_json = "^1.0"
 sha2 = "0.11"
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "time", "io-util"] }
 
-# Pinned: 0.65.0 fixes RUSTSEC-2026-0495, 0.63.1 RUSTSEC-2026-0492. 0.65.2+
-# need stable `rsa ^0.10`; the sspi/IronRDP forks pin picky rc.26 and
-# `rsa =0.10.0-rc.18`, and cargo cannot mix an rc with its stable release.
-russh = { version = "=0.65.1", optional = true, default-features = true }
+# Pinned: 0.65.0 fixes RUSTSEC-2026-0495, 0.63.1 RUSTSEC-2026-0492, 0.65.3
+# GHSA-ppq4-8rhp-9xrq / GHSA-66vf-xq4p-pg7q, 0.65.4 GHSA-7qgr-cjxw-6vjf and
+# 0.66.0 GHSA-x27v-4rm5-89m6. 0.66 needs stable `rsa ^0.10` and pins
+# `ssh-key =0.7.0-rc.13`; the sspi/IronRDP forks follow upstream sspi 0.24
+# onto picky rc.31, which takes the same stable rsa, so the graph holds one
+# rsa 0.10.
+#
+# 0.66 moved the optional algorithms behind features. The list below is
+# its default set minus `key-mldsa` and `kex-mlkem-nistp`, which is exactly
+# what 0.65.1 compiled: same kex / cipher / MAC / host-key preference
+# lists. `key-mldsa` would add two hybrid host-key algorithms to the
+# client's offer and, through feature unification, turn on
+# `ssh-key/mldsa*` for every ssh-key user in the server (the SSH CA
+# engine included). Keep this list identical in bv-engine-resource and
+# gui/src-tauri so the graph has one russh feature variant.
+russh = { version = "=0.66.1", optional = true, default-features = false, features = ["flate2", "aws-lc-rs", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 # Only a dev-dependency of russh-sftp names russh (SFTP runs over any
 # AsyncRead + AsyncWrite), so it does not constrain the pin above.
 russh-sftp = { version = "2.4", optional = true }

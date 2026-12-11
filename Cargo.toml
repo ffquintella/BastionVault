@@ -375,7 +375,7 @@ pkcs8 = { version = "0.10", features = ["pem", "alloc"] }
 # algorithm, `encryption` for armored OpenSSH private-key handling,
 # `ecdsa` so clients may submit NIST P-256/384/521 public keys to be
 # signed (the CA itself stays Ed25519). Later phases may add `rsa`.
-ssh-key = { version = "0.7.0-rc.11", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption"] } # caret on russh 0.65.1's `=0.7.0-rc.11` (one 0.7 per graph); off 0.6 for RUSTSEC-2026-0620
+ssh-key = { version = "0.7.0-rc.11", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption"] } # caret; resolves to russh 0.66.1's `=0.7.0-rc.13` (one 0.7 per graph); off 0.6 for RUSTSEC-2026-0620
 # 0.3 independently of `ssh-key`: the PQC tests only use its primitive
 # `string` / `uint32` / `uint64` encoders, which ssh-key 0.6 did not see.
 ssh-encoding = { version = "0.3", features = ["alloc"] }
@@ -773,27 +773,21 @@ debug = false
 # (RUSTSEC-2026-0118 NSEC3 proof unbounded loop, RUSTSEC-2026-0119
 # O(n^2) name compression CPU exhaustion). Every published sspi still
 # requires `hickory ^0.25`, so the advisories cannot be cleared by
-# version choice alone (re-checked against sspi 0.23.0, 2026-10-16: no
-# hickory 0.25.x carries either fix). The fork is the `sspi-v0.23.0` tag
+# version choice alone (re-checked against sspi 0.24.0, 2026-12-11: no
+# hickory 0.25.x carries either fix). The fork is the `sspi-v0.24.0` tag
 # plus exactly one commit porting `src/dns.rs` to the 0.26 resolver API
 # -- no pin deltas, no other code. Drop this patch once Devolutions
 # releases an sspi on hickory 0.26.
 #
 # hickory reaches us only through sspi's `dns_resolver` feature, which
-# IronRDP's `ironrdp-connector` enables for KDC discovery on the
+# the IronRDP fork's `ironrdp-connector` enables for KDC discovery on the
 # smartcard CredSSP path.
 #
-# The picky family is deliberately NOT patched any more. It used to be,
-# because picky rc.23 pinned `ed25519-dalek =3.0.0-pre.6` / `rsa
-# =0.10.0-rc.17` while russh 0.61.1 wanted `pre.7` / `rc.18`, and the
-# picky-asn1 types cross sspi's and ironrdp's public APIs so the whole
-# family had to resolve to one source. Published `picky 7.0.0-rc.26`
-# requires `ed25519-dalek ^3` and `rsa =0.10.0-rc.18`, which is the
-# same line russh 0.65.1 sits on, so the tree now resolves against the
-# *stable* ed25519-dalek 3.0.0 with no fork at all. See the russh
-# comment in `crates/bv-engine-files/Cargo.toml` for why 0.65.1 in
-# particular.
-sspi = { git = "https://github.com/ffquintella/sspi-rs", branch = "fix-deps-0.23" }
+# The picky family is not patched: sspi 0.24 and IronRDP master both pin
+# `picky =7.0.0-rc.31`, which takes the *stable* `rsa ^0.10` russh 0.66
+# needs, so the graph holds one rsa 0.10. See the russh comment in
+# `crates/bv-engine-files/Cargo.toml` for why 0.66.1 in particular.
+sspi = { git = "https://github.com/ffquintella/sspi-rs", branch = "fix-deps-0.24" }
 
 # hiqlite fork. It was created for the raft-client socket-leak fix: stock
 # hiqlite <= 0.15.0 leaks one ESTABLISHED TCP socket per openraft client
