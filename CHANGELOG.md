@@ -591,6 +591,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### Resource types: SQL types can opt in to MCP agent sessions
+
+- **The resource type editor now shows "MCP agent sessions" for a type with SQL enabled, such as Database, not only for SSH and Web** (T596)
+  -- Without it a SQL profile's "Allow MCP agent sessions" could not be saved: the server refused it with `mcp_session_profile_not_agent_enabled` and the type had no control to set `connect.agent_sessions_max`.
+
 #### Policies: Helper no longer proposes a wrong `list` denial
 
 - **The Helper on the Validate & test tab no longer generates `list` cases expecting `deny` on a path covered by a scope- or group-gated rule that grants `list`** (T589, S44)

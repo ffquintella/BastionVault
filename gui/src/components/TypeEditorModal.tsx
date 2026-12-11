@@ -253,7 +253,7 @@ export function TypeEditorModal({ typeDef, onSave, onClose }: {
             field, which only the Server type carries by default. Web opens
             the application in an isolated in-app window.
           </p>
-          {(protocols.includes("ssh") || protocols.includes("web")) && (
+          {(protocols.includes("ssh") || protocols.includes("web") || (isDatabaseType && sqlOn)) && (
             <div className="mt-3 pl-6" data-testid="agent-policy">
               <Select
                 label="MCP agent sessions"
@@ -270,7 +270,7 @@ export function TypeEditorModal({ typeDef, onSave, onClose }: {
                 ]}
               />
               <p className="text-xs text-[var(--color-text-muted)] mt-1">
-                Lets an MCP assistant run commands or fetch pages on resources of this type, but only through
+                Lets an MCP assistant run commands, SQL or fetch pages on resources of this type, but only through
                 a profile that also turns on <em>Allow MCP agent sessions</em>. Off by default. The server
                 enforces it.
               </p>

@@ -694,9 +694,12 @@ describe("Settings → Resource Types: MCP agent sessions", () => {
     return onSave;
   }
 
-  it("is hidden on a type with neither ssh nor web, and starts unset on one with ssh", () => {
-    renderEditor({ ...DEFAULT_RESOURCE_TYPES.database, connect: { protocols: ["sql"] } });
+  it("is hidden on a type with none of ssh, web or sql, shown for SQL, and starts unset on one with ssh", () => {
+    renderEditor({ ...DEFAULT_RESOURCE_TYPES.database, connect: { protocols: [] } });
     expect(screen.queryByTestId("agent-policy")).toBeNull();
+    document.body.innerHTML = "";
+    renderEditor({ ...DEFAULT_RESOURCE_TYPES.database, connect: { protocols: ["sql"] } });
+    expect(screen.getByLabelText("MCP agent sessions")).toHaveValue("");
     document.body.innerHTML = "";
     renderEditor(sshType);
     expect(screen.getByLabelText("MCP agent sessions")).toHaveValue("");
