@@ -142,9 +142,11 @@ describe("PolicyPicker", () => {
     await waitFor(() => expect(input()).toBeEnabled());
     expect(screen.getByTestId("policy-chip-made-up")).toHaveAttribute("data-status", "invalid");
     expect(screen.getByText(/Not an existing policy: made-up/)).toBeInTheDocument();
-    expect(save()).toBeDisabled();
+    // Validity reaches the host through an effect, one commit after the chip
+    // is flagged, so wait for it instead of asserting in the same tick.
+    await waitFor(() => expect(save()).toBeDisabled());
     await userEvent.click(screen.getByRole("button", { name: "Remove made-up" }));
-    expect(save()).toBeEnabled();
+    await waitFor(() => expect(save()).toBeEnabled());
   });
 
   it("says so when the list cannot be loaded and accepts no free text", async () => {
