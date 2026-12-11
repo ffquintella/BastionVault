@@ -179,13 +179,18 @@ impl server::Handler for Handler {
     /// Any key may be offered: the decision is made once the signature is
     /// proved, in `auth_publickey` or `auth_openssh_certificate` (russh asks
     /// this with a certificate's embedded key too).
-    async fn auth_publickey_offered(&mut self, _user: &str, _key: &PublicKey) -> Result<Auth, Self::Error> {
+    async fn auth_publickey_offered(
+        &mut self,
+        _user: &str,
+        _offer: server::PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
         Ok(Auth::Accept)
     }
 
-    async fn auth_publickey(&mut self, user: &str, key: &PublicKey) -> Result<Auth, Self::Error> {
+    async fn auth_publickey(&mut self, user: &str, key: server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
         self.record(format!("auth_publickey:{user}"));
-        let ok = self.config.authorized_keys.iter().any(|(u, k)| u == user && k.key_data() == key.key_data());
+        let ok =
+            self.config.authorized_keys.iter().any(|(u, k)| u == user && k.key_data() == key.public_key.key_data());
         Ok(if ok { Auth::Accept } else { Auth::reject() })
     }
 

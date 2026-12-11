@@ -373,7 +373,7 @@ mod idp_tests {
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
     async fn idp_ssh_identity_certificates_and_revocation_through_the_vault() {
         use base64::{engine::general_purpose::STANDARD as B64, Engine};
-        use ssh_key::{rand_core::OsRng, Algorithm, Certificate, PrivateKey};
+        use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr, Algorithm, Certificate, PrivateKey};
 
         use crate::{
             modules::idp::revoke::{
@@ -433,7 +433,8 @@ mod idp_tests {
             data(v2(ctx, &root, Operation::Write, &path, Some(json!({"roles": ["ops"]}))).await);
         }
 
-        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap().public_key().to_openssh().unwrap();
+        let key =
+            PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap().public_key().to_openssh().unwrap();
         let body = json!({"public_key": key});
         let sign = |env: &str| format!("idp/ssh/sign/{env}");
 

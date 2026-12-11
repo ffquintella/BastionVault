@@ -348,17 +348,20 @@ fips204 = { version = "0.5", default-features = false, features = ["default-rng"
 # crates are the trust root for machine logins: a `cargo update` must not be
 # able to slide a new verifier under us, so a verifier bump stays a reviewable
 # commit that moves these lines. (Upstream pins the same way — the two
-# verifiers each require `ferro-crypto =0.21.5`.) `Cargo.lock` is gitignored
+# verifiers each require `ferro-crypto =0.29.0`.) `Cargo.lock` is gitignored
 # here, so THIS is the pin — do not relax it to a caret. Cargo still verifies
-# the registry's SHA-256 on download.
-ferro-child-verify = { version = "=0.21.5", registry = "uox-ferrogate" }
+# the registry's SHA-256 on download. 0.21.7 is the first release on
+# `ed25519-dalek` 3; the 0.21.5 → 0.29.0 source diff only adds API (interop
+# signing, PKCS#8 export, key fingerprint, mTLS configs) and leaves the
+# child-token, SVID and composite verify paths unchanged.
+ferro-child-verify = { version = "=0.29.0", registry = "uox-ferrogate" }
 # Reference verifier for host SVIDs (direct-SVID `accept_svid` mode + CRL
 # enforcement via `verify_unrevoked`). Same SDK, same registry.
-ferro-svid-verify = { version = "=0.21.5", registry = "uox-ferrogate" }
+ferro-svid-verify = { version = "=0.29.0", registry = "uox-ferrogate" }
 # `ferro-crypto` (same SDK) provides the hybrid post-quantum TLS provider
 # (X25519MLKEM768) and SPKI-pinning verifier used by the `cmis_grpc` JWKS
 # source's PQ-TLS transport, plus the composite primitive.
-ferro-crypto = { version = "=0.21.5", registry = "uox-ferrogate" }
+ferro-crypto = { version = "=0.29.0", registry = "uox-ferrogate" }
 tower = { version = "0.5", features = ["util"] }
 # Phase 5.3: PKCS#8 (`PrivateKeyInfo`) emit/parse for ML-DSA private keys.
 # Already transitive in the dep tree via `der` / `x509-cert` / `rsa` / `p256`,
@@ -372,9 +375,9 @@ pkcs8 = { version = "0.10", features = ["pem", "alloc"] }
 # algorithm, `encryption` for armored OpenSSH private-key handling,
 # `ecdsa` so clients may submit NIST P-256/384/521 public keys to be
 # signed (the CA itself stays Ed25519). Later phases may add `rsa`.
-ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption"] }
+ssh-key = { version = "0.7.0-rc.11", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption"] } # caret on russh 0.65.1's `=0.7.0-rc.11` (one 0.7 per graph); off 0.6 for RUSTSEC-2026-0620
 # 0.3 independently of `ssh-key`: the PQC tests only use its primitive
-# `string` / `uint32` / `uint64` encoders, which ssh-key 0.6 does not see.
+# `string` / `uint32` / `uint64` encoders, which ssh-key 0.6 did not see.
 ssh-encoding = { version = "0.3", features = ["alloc"] }
 # Transit Secret Engine. Promotes ed25519-dalek + hkdf to direct deps;
 # both were already in the transitive tree (ed25519-dalek via ssh-key,
@@ -786,9 +789,9 @@ debug = false
 # picky-asn1 types cross sspi's and ironrdp's public APIs so the whole
 # family had to resolve to one source. Published `picky 7.0.0-rc.26`
 # requires `ed25519-dalek ^3` and `rsa =0.10.0-rc.18`, which is the
-# same line russh 0.62.7 sits on, so the tree now resolves against the
+# same line russh 0.65.1 sits on, so the tree now resolves against the
 # *stable* ed25519-dalek 3.0.0 with no fork at all. See the russh
-# comment in `crates/bv-engine-files/Cargo.toml` for why 0.62.7 in
+# comment in `crates/bv-engine-files/Cargo.toml` for why 0.65.1 in
 # particular.
 sspi = { git = "https://github.com/ffquintella/sspi-rs", branch = "fix-deps-0.23" }
 

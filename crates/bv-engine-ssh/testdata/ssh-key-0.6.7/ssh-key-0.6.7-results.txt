@@ -1,0 +1,22 @@
+openssh_ecdsa_p256.key key alg=ecdsa-sha2-nistp256 encrypted=false public=ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBCutVbU+i6N4Dji89uDWtGeVfmK1GOmc1MCPiZAy3qrrPrU6VEEz8cKWA3G5yAmEe5q57BghoaRAnHwoDGAj4Y4=
+openssh_ecdsa_p256.pub pub alg=ecdsa-sha2-nistp256 fp=SHA256:2WbZ8N20AibuogzCpZeDUw7SiJAhHM50oQZ4NbHbur4
+openssh_ecdsa_p384.key key alg=ecdsa-sha2-nistp384 encrypted=false public=ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBL7EXGZrDs2DMR7oUvrGZXSzk14EAE2pRCtw/BARBwkex6XfmTWeTqONTTNQ9Ig22aZn59kk0s79PuqTrV9bb7sL2UjNN+64NnnBebZYzQ6pSnTjkDjxHB+yc7qc/zHeUg==
+openssh_ecdsa_p384.pub pub alg=ecdsa-sha2-nistp384 fp=SHA256:Yikv5rkHlpagINUAXL5k1L8PI6tTFKFjwoRKmiDIemA
+openssh_ecdsa_p521.key key alg=ecdsa-sha2-nistp521 encrypted=false public=ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAChIWXqYo0gl0luze/PVIR21kWjmi88twrbWAnvAFlfaf/uknROtblzDh+WjO1YZtyO+XsEBbQhtISx50Fman3mFwAwz2Kjvf/yKb+28MiyV00UPcGs3+idHEw9HMDp3ItD8Edp2mpSDWRJOPVcukbuq/DLznWxX+UPQs+QeuVm9R9K4g==
+openssh_ecdsa_p521.pub pub alg=ecdsa-sha2-nistp521 fp=SHA256:yzsMJ3hmZSYzR6jHsW3R8V8N7f8soNgN2KZpaLD7TKM
+openssh_ed25519.key key alg=ssh-ed25519 encrypted=false public=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAS8ERhl8c3k7VoaZLB4PpLS6kvMF2/Azj0nV5fV2WyS
+openssh_ed25519.pub pub alg=ssh-ed25519 fp=SHA256:oecHjMC/AgnQ1SQFxRGi8VyJQlv/PztoYZsq0SN+YIs
+openssh_ed25519_encrypted.key key alg=ssh-ed25519 encrypted=true public=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHJrG/j2eHK+sAz0/TXg/+QjMxIhW64v+S7Jdp4u4Tb3
+openssh_ed25519_encrypted.pub pub alg=ssh-ed25519 fp=SHA256:a48Vzj4EbKZ/OHLk2M+w8Zz1jS135SnVSsqRitC+9N4
+openssh_rsa3072.key key alg=ssh-rsa encrypted=false public=ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCoWeeyoHPsz73xMn9aH695TOJdP4nsggMviQEdcHWB2fWW2e26plTCa7f8TNb3PxrSd0/mWKvEKDjVRMWBuqMJDN9HUTNFM1hBc2QXey67E91o+1P3kYJu9jPw03uAwAPZiHLH1T9jDXU0r2M97tfTzQSraoG7I+Tu64CjBd8ZpHIgZC8wG5rb//d7bKTmd4V4UV8nlnUTAJv+B1D/ZWCcZoCRse98QDGdbb9eMYtQBnxK0hBMnxjtaviJCNOVIeJwa3I7Xif144xZybPF1DiCz34NR1n5dCAP7rpiWAfoKggDsucD+crivU9l3g9UAQZgF4m+RYu6bKpnD6k+3n/bRkqGcqA9hVvoDgCGKnBkvGj6fZ2DAhjPd2gcCg1RbMU+SCIcIacWVazop/x5r36F8HtcUu0z4wmxeHCBc4Y7KcYjN+y207TeHVQW+EgUBgevj/3KmE6O65TVLUHTsy6sUqt0cN1DpemAXDUM0wO0ZAVHBvljkun/calWw57F8uk=
+openssh_rsa3072.pub pub alg=ssh-rsa fp=SHA256:xbJ+bdSyCRkcsF317JGWTxouN7F9t6NzVB71A5270e0
+openssh_signed_p256_by_generated_ca-cert.pub cert alg=ecdsa-sha2-nistp256 serial=77 key_id="openssh-signed" principals=["alice", "bob"] ca_fp=SHA256:s/Cbmv9ab2/Gu92LWN1UTR/yNBEM/FPtuRysXFwEGk4 validate_at=true
+sshkey06_ed25519_encrypted.key key alg=ssh-ed25519 encrypted=true public=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAS8ERhl8c3k7VoaZLB4PpLS6kvMF2/Azj0nV5fV2WyS
+sshkey06_generated_ca.key key alg=ssh-ed25519 encrypted=false public=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHERH4xEL+LHBbTL+CV1d1/wAIxl9c7vqsPK9tgi9Zyz
+sshkey06_generated_ca.pub pub alg=ssh-ed25519 fp=SHA256:s/Cbmv9ab2/Gu92LWN1UTR/yNBEM/FPtuRysXFwEGk4
+sshkey06_host_p384_by_generated_ca-cert.pub cert alg=ecdsa-sha2-nistp384 serial=3 key_id="vault-host-p384" principals=["host.example.com", "10.1.2.3"] ca_fp=SHA256:s/Cbmv9ab2/Gu92LWN1UTR/yNBEM/FPtuRysXFwEGk4 validate_at=true
+sshkey06_user_ed25519_by_generated_ca-cert.pub cert alg=ssh-ed25519 serial=81985529216486895 key_id="vault-alice-ed25519" principals=["alice", "bob"] ca_fp=SHA256:s/Cbmv9ab2/Gu92LWN1UTR/yNBEM/FPtuRysXFwEGk4 validate_at=true
+sshkey06_user_p256_by_generated_ca-cert.pub cert alg=ecdsa-sha2-nistp256 serial=2 key_id="vault-p256" principals=["alice"] ca_fp=SHA256:s/Cbmv9ab2/Gu92LWN1UTR/yNBEM/FPtuRysXFwEGk4 validate_at=true
+sshkey06_user_p256_by_imported_ca-cert.pub cert alg=ecdsa-sha2-nistp256 serial=18446744073709551615 key_id="" principals=["root"] ca_fp=SHA256:oecHjMC/AgnQ1SQFxRGi8VyJQlv/PztoYZsq0SN+YIs validate_at=true
+sshkey06_user_p521_by_generated_ca-cert.pub cert alg=ecdsa-sha2-nistp521 serial=4 key_id="vault-p521" principals=["carol"] ca_fp=SHA256:s/Cbmv9ab2/Gu92LWN1UTR/yNBEM/FPtuRysXFwEGk4 validate_at=true
+sshkey06_user_rsa3072_by_generated_ca-cert.pub cert alg=ssh-rsa serial=5 key_id="vault-rsa" principals=["dave"] ca_fp=SHA256:s/Cbmv9ab2/Gu92LWN1UTR/yNBEM/FPtuRysXFwEGk4 validate_at=true

@@ -446,14 +446,14 @@ mod tests {
 
     #[test]
     fn keys_must_be_unencrypted_openssh_keys_and_ssh_only() {
-        use ssh_key::{rand_core::OsRng, Algorithm, LineEnding, PrivateKey};
-        let k = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr, Algorithm, LineEnding, PrivateKey};
+        let k = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
         let plain = k.to_openssh(LineEnding::LF).unwrap().to_string();
         let m = brokered_material("ssh", &key(&plain)).unwrap();
         assert_eq!(m.kind, "ssh-key");
         assert_eq!(STANDARD.decode(m.material_b64.as_bytes()).unwrap(), plain.as_bytes());
 
-        let encrypted = k.encrypt(&mut OsRng, "passphrase").unwrap().to_openssh(LineEnding::LF).unwrap().to_string();
+        let encrypted = k.encrypt(&mut SysRng, "passphrase").unwrap().to_openssh(LineEnding::LF).unwrap().to_string();
         let e = brokered_material("ssh", &key(&encrypted)).unwrap_err();
         assert_eq!(refusal_reason(&e), reason::BAD_PROVIDER_OUTPUT);
         assert!(format!("{e}").contains("passphrase-protected"));

@@ -63,7 +63,7 @@ tokio = { version = "1.52", features = ["rt", "time", "net", "sync", "macros"] }
 # off-by-default `mcp_sessions_ssh` feature. Same pin and features as
 # bv-engine-files' `files_ssh_sync` (see the reasoning there), so enabling
 # it adds no crate and no feature variant to the graph.
-russh = { version = "=0.62.7", optional = true, default-features = true }
+russh = { version = "=0.65.1", optional = true, default-features = true }
 # The vault-side HTTPS client for `bv_resource_web_fetch`, behind the
 # off-by-default `mcp_sessions_web` feature (features/mcp-brokered-sessions.md
 # §6). Every crate here is already in the server graph, at these versions:

@@ -12,7 +12,7 @@ use std::{
 };
 
 use chrono::Duration;
-use ssh_key::{certificate::Builder, rand_core::OsRng, Algorithm, PrivateKey};
+use ssh_key::{certificate::Builder, getrandom::SysRng, rand_core::UnwrapErr, Algorithm, PrivateKey};
 
 use super::{store::SshConfigUpdate, *};
 use crate::{
@@ -100,7 +100,7 @@ struct FakeSigner {
 impl FakeSigner {
     fn new() -> Self {
         Self {
-            ca: PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap(),
+            ca: PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap(),
             mode: Mutex::new(Mode::Honest),
             calls: AtomicUsize::new(0),
             next_serial: AtomicU64::new(0x1000),
@@ -136,14 +136,15 @@ impl SshSigner for FakeSigner {
         let text = |k: &str| body[k].as_str().unwrap().to_string();
         let mut key = PublicKey::from_openssh(&text("public_key")).unwrap();
         if mode == Mode::OtherKey {
-            key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap().public_key().clone();
+            key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap().public_key().clone();
         }
         let mut ttl: u64 = text("ttl").trim_end_matches('s').parse().unwrap();
         if mode == Mode::LongerTtl {
             ttl += 3600;
         }
         let now = unix_secs(Utc::now());
-        let mut b = Builder::new_with_random_nonce(&mut OsRng, key.key_data().clone(), now - 30, now + ttl).unwrap();
+        let mut b = Builder::new_with_random_nonce(&mut UnwrapErr(SysRng), key.key_data().clone(), now - 30, now + ttl)
+            .unwrap();
         let serial = if mode == Mode::SerialZero { 0 } else { self.next_serial.fetch_add(1, Ordering::SeqCst) };
         b.serial(serial).unwrap();
         b.key_id(text("key_id")).unwrap();
@@ -279,7 +280,7 @@ async fn fixture() -> Fx {
 }
 
 fn client_key() -> String {
-    PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap().public_key().to_openssh().unwrap()
+    PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap().public_key().to_openssh().unwrap()
 }
 
 fn ask(entity_id: &str, environment: &str, public_key: &str) -> SignRequest {

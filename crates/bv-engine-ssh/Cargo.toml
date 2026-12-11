@@ -37,7 +37,7 @@ sha2 = "0.11"
 # uses. 0.2 got it by feature unification through `ssh-key` 0.6; 0.3 is a
 # separate crate in the graph, so it is named here.
 ssh-encoding = { version = "0.3", features = ["alloc"] }
-ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption"] }
+ssh-key = { version = "0.7.0-rc.11", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption"] }
 # Wipes the ML-DSA-65 CA seed held by `pqc::CaKeypair` on drop. Same crate
 # and version `bv_crypto` already uses; only the `ssh_pqc` build needs it.
 zeroize = { version = "1.8", features = ["zeroize_derive"], optional = true }

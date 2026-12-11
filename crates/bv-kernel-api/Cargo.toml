@@ -55,9 +55,9 @@ zeroize = "1.8.2"
 # bv-engine-rustion so the Rustion path and MCP agent sessions share one
 # minter (features/mcp-brokered-sessions.md §5.2). Same version and features
 # as bv-engine-rustion and bv-engine-ssh already compile, plus `getrandom`
-# for `rand_core::OsRng`, which those crates got only through another
-# dependency's features.
-ssh-key = { version = "0.6", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption", "getrandom"] }
+# for `ssh_key::getrandom::SysRng` (0.6's `rand_core::OsRng` until the 0.7
+# upgrade), which those crates got only through another dependency's features.
+ssh-key = { version = "0.7.0-rc.11", default-features = false, features = ["alloc", "ed25519", "ecdsa", "encryption", "getrandom"] }
 # `sync` for the change-epoch registry's `Notify` (see change_epochs.rs):
 # a long-polling watcher is woken by a mutating request rather than polling.
 tokio = { version = "1.52", features = ["rt", "time", "macros", "sync"] }

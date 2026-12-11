@@ -37,7 +37,8 @@ use rand::RngExt;
 use serde_json::{json, Map, Value};
 use ssh_key::{
     certificate::{Builder as CertBuilder, CertType},
-    rand_core::OsRng,
+    getrandom::SysRng,
+    rand_core::UnwrapErr,
     Algorithm, PrivateKey, PublicKey,
 };
 
@@ -297,14 +298,18 @@ impl SshBackendInner {
         // ── Serial: random u64 from OS RNG ─────────────────────────
         // `rand::rng()` (rand 0.10's TLS RNG) is used elsewhere in the
         // crate (`shamir.rs`, `exchange/preview.rs`, …); ssh-key's
-        // `OsRng` re-export is on a different `rand_core` major and
-        // can't share a trait import with us.
+        // RNG re-export (`getrandom::SysRng`) is only used for its own
+        // nonce below.
         let serial: u64 = rand::rng().random();
 
         // ── Build + sign ───────────────────────────────────────────
-        let mut builder =
-            CertBuilder::new_with_random_nonce(&mut OsRng, client_pk.key_data().clone(), valid_after, valid_before)
-                .map_err(|e| RvError::ErrString(format!("cert builder init failed: {e}")))?;
+        let mut builder = CertBuilder::new_with_random_nonce(
+            &mut UnwrapErr(SysRng),
+            client_pk.key_data().clone(),
+            valid_after,
+            valid_before,
+        )
+        .map_err(|e| RvError::ErrString(format!("cert builder init failed: {e}")))?;
 
         builder.serial(serial).map_err(|e| RvError::ErrString(format!("cert serial set failed: {e}")))?;
         builder.cert_type(cert_type).map_err(|e| RvError::ErrString(format!("cert type set failed: {e}")))?;

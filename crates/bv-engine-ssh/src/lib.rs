@@ -57,6 +57,8 @@ pub mod policy;
 #[cfg(feature = "ssh_pqc")]
 pub mod pqc;
 pub mod ssh_ca_audit_store;
+#[cfg(test)]
+mod ssh_key_compat_tests;
 pub mod ssh_sign_audit_store;
 
 const SSH_BACKEND_HELP: &str = r#"

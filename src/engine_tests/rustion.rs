@@ -245,15 +245,15 @@ mod connect_only_tests {
     /// passphrase channel, so it must never be forwarded or downgraded.
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
     async fn test_session_open_v2_brokers_stored_ssh_key() {
-        use ssh_key::{rand_core::OsRng, Algorithm, LineEnding, PrivateKey};
+        use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr, Algorithm, LineEnding, PrivateKey};
 
         let mut server = TestHttpServer::new("test_session_open_v2_ssh_key", true).await;
         let root = server.root_token.clone();
         server.token = root.clone();
 
-        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
         let plain = key.to_openssh(LineEnding::LF).unwrap().to_string();
-        let encrypted = key.encrypt(&mut OsRng, "pw").unwrap().to_openssh(LineEnding::LF).unwrap().to_string();
+        let encrypted = key.encrypt(&mut SysRng, "pw").unwrap().to_openssh(LineEnding::LF).unwrap().to_string();
 
         for (id, body) in [
             ("plain", serde_json::json!({ "private_key": plain, "username": "ops" })),

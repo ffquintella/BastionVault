@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use russh::client::{self, Config, Handler};
-use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg, PublicKey};
+use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 use serde::Serialize;
 use tauri::AppHandle;
@@ -660,7 +660,16 @@ pub(super) struct HostKeyHandler {
 // implementation read identically to the previous version.
 impl Handler for HostKeyHandler {
     type Error = russh::Error;
-    async fn check_server_key(&mut self, server_public_key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        // russh >= 0.63 passes a host certificate here only when the client
+        // advertises a certificate host-key algorithm
+        // (`Preferred::host_key_certificates`), which this client never does
+        // (`Config::default()`, empty list). The pin is a bare key's
+        // fingerprint and no CA is trusted, so a certificate is refused
+        // rather than judged by the key inside it.
+        let PublicKeyOrCertificate::PublicKey { key: server_public_key, .. } = server_key else {
+            return Ok(false);
+        };
         let fp = openssh_sha256_fingerprint(server_public_key);
         if let Ok(mut g) = self.observed.lock() {
             *g = fp.clone();
@@ -707,9 +716,14 @@ struct ProbeHandler {
 
 impl Handler for ProbeHandler {
     type Error = russh::Error;
-    async fn check_server_key(&mut self, server_public_key: &PublicKey) -> Result<bool, Self::Error> {
-        if let Ok(mut g) = self.observed.lock() {
-            *g = openssh_sha256_fingerprint(server_public_key);
+    async fn check_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        // Only a bare key is recorded: a certificate is never negotiated
+        // (see `HostKeyHandler::check_server_key`), and its embedded key is
+        // not what a pin names.
+        if let PublicKeyOrCertificate::PublicKey { key, .. } = server_key {
+            if let Ok(mut g) = self.observed.lock() {
+                *g = openssh_sha256_fingerprint(key);
+            }
         }
         Ok(false)
     }

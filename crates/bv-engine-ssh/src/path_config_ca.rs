@@ -27,7 +27,7 @@ use std::{collections::HashMap, sync::Arc};
 
 #[allow(unused_imports)]
 use serde_json::{json, Map, Value};
-use ssh_key::{rand_core::OsRng, Algorithm, LineEnding, PrivateKey};
+use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr, Algorithm, LineEnding, PrivateKey};
 
 use super::{
     policy::CaConfig,
@@ -204,7 +204,7 @@ impl SshBackendInner {
             // Phase 1: Ed25519 only. Future phases extend the
             // generation match so an `algorithm` field on the
             // request body picks RSA / ECDSA / ML-DSA.
-            PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+            PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)
                 .map_err(|e| RvError::ErrString(format!("CA keygen failed: {e}")))?
         };
 
@@ -306,7 +306,7 @@ mod tests {
         // pipeline that the write handler depends on actually works
         // for the algorithm we hard-code in Phase 1. Catches a build
         // that compiled `ssh-key` without the `ed25519` feature.
-        let pk = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let pk = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
         let pem = pk.to_openssh(LineEnding::LF).unwrap();
         let back = PrivateKey::from_openssh(pem.as_bytes()).unwrap();
         assert_eq!(back.algorithm(), Algorithm::Ed25519);
@@ -322,7 +322,7 @@ mod tests {
         // algorithm-string match — if a future patch broadens the
         // accepted set, this test fails loudly so the docstring above
         // gets updated alongside.
-        let pk = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        let pk = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
         assert_eq!(pk.algorithm().as_str(), "ssh-ed25519");
     }
 }

@@ -70,7 +70,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::client::{self, Config, Handler};
-use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg, PublicKey, PublicKeyBase64};
+use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg, PublicKey, PublicKeyBase64, PublicKeyOrCertificate};
 use russh_sftp::client::SftpSession;
 use tokio::io::AsyncWriteExt;
 
@@ -381,7 +381,17 @@ struct HostKeyHandler {
 // objects so the dynamic-dispatch friendly attribute isn't needed.
 impl Handler for HostKeyHandler {
     type Error = russh::Error;
-    async fn check_server_key(&mut self, server_public_key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        // russh >= 0.63 hands a host *certificate* here instead of a bare
+        // key only when the client advertises a certificate host-key
+        // algorithm (`Preferred::host_key_certificates`), which this client
+        // never does (`Config::default()`, empty list). The pin is a bare
+        // key's fingerprint and nothing here validates a CA, principals or
+        // validity, so a certificate is refused rather than judged by the
+        // key inside it.
+        let PublicKeyOrCertificate::PublicKey { key: server_public_key, .. } = server_key else {
+            return Ok(false);
+        };
         let fp = openssh_sha256_fingerprint(server_public_key);
         if let Ok(mut g) = self.observed.lock() {
             *g = fp.clone();

@@ -13,7 +13,7 @@ use bastion_vault::{
 };
 use go_defer::defer;
 use serde_json::{json, Map, Value};
-use ssh_key::{rand_core::OsRng, Algorithm, PrivateKey};
+use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr, Algorithm, PrivateKey};
 
 #[maybe_async::maybe_async]
 async fn write(core: &Core, token: &str, path: &str, body: Map<String, Value>) -> Option<Map<String, Value>> {
@@ -89,7 +89,7 @@ async fn test_ssh_phase1_end_to_end() {
     assert_eq!(role_back["default_user"].as_str().unwrap(), "alice");
 
     // Generate a client keypair and pull its public-key string.
-    let client_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let client_priv = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
     let client_pub_openssh = client_priv.public_key().to_openssh().unwrap();
 
     // Sign — request bob, force-command, ttl 5m (under role.ttl).
@@ -205,7 +205,7 @@ async fn test_ssh_sign_binds_certificate_to_target_host() {
     assert_eq!(role_back["require_target_host"].as_bool(), Some(true));
     assert_eq!(role_back["allowed_hosts"].as_str(), Some("srv01.example.com,*.lab.example.com"));
 
-    let client_priv = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+    let client_priv = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
     let pubkey = client_priv.public_key().to_openssh().unwrap();
 
     // Allowed host → principal is bound to it.

@@ -11,7 +11,7 @@ use std::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::{Duration, Utc};
 use serde_json::Value;
-use ssh_key::{rand_core::OsRng, Algorithm, PrivateKey, PublicKey};
+use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr, Algorithm, PrivateKey, PublicKey};
 
 use super::{
     feed::{check_fresh, verify_feed, DenyFeed, FeedError, FeedPublicKey, FeedSigner, FEED_FORMAT},
@@ -40,7 +40,7 @@ struct Fx {
 }
 
 fn ca_line() -> String {
-    PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap().public_key().to_openssh().unwrap()
+    PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap().public_key().to_openssh().unwrap()
 }
 
 fn now_secs() -> u64 {

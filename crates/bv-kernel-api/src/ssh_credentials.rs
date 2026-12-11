@@ -173,10 +173,10 @@ pub async fn mint_brokered_ssh_cert(
     ssh_role: &str,
     request: &BrokeredCertRequest<'_>,
 ) -> Result<MintedSshCert, RvError> {
-    use ssh_key::{rand_core::OsRng, Algorithm, LineEnding, PrivateKey};
+    use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr, Algorithm, LineEnding, PrivateKey};
 
     // Ephemeral client keypair — in-memory only, never persisted.
-    let private_key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+    let private_key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)
         .map_err(|e| bv_error_string!(&format!("generate ephemeral ssh keypair: {e}")))?;
     let public_openssh = private_key
         .public_key()
@@ -302,11 +302,12 @@ mod tests {
     /// signed, including a default extension nobody asked for.
     #[test]
     fn inspection_reads_options_extensions_and_validity_back() {
-        use ssh_key::{certificate::Builder, rand_core::OsRng, Algorithm, PrivateKey};
-        let ca = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
-        let user = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
+        use ssh_key::{certificate::Builder, getrandom::SysRng, rand_core::UnwrapErr, Algorithm, PrivateKey};
+        let ca = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
+        let user = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
         let mut builder =
-            Builder::new_with_random_nonce(&mut OsRng, user.public_key().key_data().clone(), 1_000, 1_060).unwrap();
+            Builder::new_with_random_nonce(&mut UnwrapErr(SysRng), user.public_key().key_data().clone(), 1_000, 1_060)
+                .unwrap();
         builder.serial(0xff).unwrap();
         builder.key_id("agent-role").unwrap();
         builder.valid_principal("ops").unwrap();

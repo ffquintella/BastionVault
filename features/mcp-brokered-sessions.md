@@ -816,8 +816,8 @@ stored key does not:**
 
 #### 5.3 Execution
 
-- **Library.** russh `=0.62.7`, the version the files engine pins
-  (`crates/bv-engine-files/Cargo.toml:48`), behind a new feature
+- **Library.** russh `=0.65.1`, the version the files engine pins
+  (`crates/bv-engine-files/Cargo.toml:40`), behind a new feature
   `mcp_sessions_ssh` on `bastion_vault`, `bvault-cli` and the GUI crate (on in
   the default features of `bastion_vault` and `bvault-cli` since 0.45; off in
   the GUI crate).

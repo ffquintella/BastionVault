@@ -34,7 +34,7 @@ use bv_mcp::untrusted::{CappedStreams, CaptureState};
 use bv_utils::destination_policy::CheckedTarget;
 use russh::{
     client::{self, Msg, Session},
-    keys::{Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey},
+    keys::{Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
     Channel, ChannelMsg, ChannelOpenFailure, Disconnect, Sig,
 };
 use tokio::{sync::watch, time::Instant};
@@ -223,7 +223,16 @@ struct Client {
 impl client::Handler for Client {
     type Error = russh::Error;
 
-    async fn check_server_key(&mut self, key: &PublicKey) -> Result<bool, Self::Error> {
+    async fn check_server_key(&mut self, server_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+        // A host certificate only reaches this check when the client
+        // advertises a certificate host-key algorithm
+        // (`Preferred::host_key_certificates`), which this client never does
+        // (its `Config` keeps the empty default). The pin is the bare key's
+        // digest and no CA is trusted here, so a certificate is refused
+        // rather than judged by the key inside it.
+        let PublicKeyOrCertificate::PublicKey { key, .. } = server_key else {
+            return Ok(false);
+        };
         let digest = key.fingerprint(HashAlg::Sha256).sha256().unwrap_or_default();
         if let Ok(mut seen) = self.observed.lock() {
             *seen = Some(sha256_fingerprint(&digest));
@@ -882,6 +891,35 @@ mod tests {
             events.iter().any(|e| e.starts_with("auth_cert:ops:options[force-command=id]:extensions[]")),
             "{events:?}"
         );
+    }
+
+    /// russh can hand `check_server_key` a host certificate. The pin names a
+    /// bare key and no CA is trusted, so a certificate is refused even over
+    /// the pinned key, and nothing is recorded as the observed key.
+    #[tokio::test]
+    async fn a_host_certificate_is_refused_even_over_the_pinned_key() {
+        use russh::client::Handler as _;
+        use russh::keys::ssh_key::certificate::CertType;
+
+        let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let pinned = host.public_key().fingerprint(HashAlg::Sha256).sha256().unwrap();
+        let observed = Arc::new(Mutex::new(None));
+        let mut handler = Client { pinned, observed: observed.clone() };
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let mut builder =
+            Builder::new_with_random_nonce(&mut rand::rng(), host.public_key().key_data().clone(), now - 5, now + 60)
+                .unwrap();
+        builder.cert_type(CertType::Host).unwrap();
+        builder.valid_principal("target").unwrap();
+        let cert = builder.sign(&ca).unwrap();
+
+        assert!(!handler.check_server_key(&PublicKeyOrCertificate::Certificate(cert)).await.unwrap());
+        assert!(observed.lock().unwrap().is_none());
+        // The bare pinned key is still accepted, and recorded.
+        assert!(handler.check_server_key(&host.public_key().clone().into()).await.unwrap());
+        assert_eq!(observed.lock().unwrap().as_deref(), Some(sha256_fingerprint(&pinned).as_str()));
     }
 
     /// At the deadline the command is sent `KILL`, the channel closed, and
