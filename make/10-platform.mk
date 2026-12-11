@@ -4,6 +4,16 @@
 
 .PHONY: 
 
+# ── Raise the open-file limit for every recipe (Unix).
+#
+# macOS defaults to `ulimit -n 256`; a parallel release build through sccache
+# exceeds it ("Too many open files (os error 24)"). Recipes run through a
+# shell wrapper that raises the soft limit first, so cargo, rustc and the
+# sccache server inherit it. Override the target with `make BV_NOFILE=<n> ...`.
+ifneq ($(OS),Windows_NT)
+SHELL := $(CURDIR)/scripts/nofile-shell.sh
+endif
+
 # ── Windows: force `openssl-sys`'s vendored build to use Strawberry
 # Perl instead of the MSYS perl that ships with Git for Windows.
 #
