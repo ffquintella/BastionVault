@@ -142,6 +142,21 @@ pub fn minting_operator(req: &Request) -> Result<McpOperatorRef, String> {
     Ok(McpOperatorRef { entity_id, username, mount_path, namespace })
 }
 
+/// Records the operator in the namespace the delegated call runs in.
+///
+/// An MCP token narrowed to a child namespace carries
+/// `McpBinding.operator.namespace` set to that child (the exchange does this
+/// so the operator's MFA ticket binds where the calls run), while the
+/// operator's own session stays bound where it signed in. Comparing the
+/// session's binding with the token's therefore refused every narrowed
+/// pairing with `Mismatch("operator's namespace")`. The request reaching
+/// the delegate route already passed namespace routing and the token's
+/// binding there, and the entity, mount and username are still compared at
+/// redemption, so the call's namespace is what the operator speaks in.
+pub fn bind_operator_to_call_namespace(operator: &mut McpOperatorRef, call_namespace: &str) {
+    operator.namespace = call_namespace.to_string();
+}
+
 pub struct DelegationStore {
     view: Arc<BarrierView>,
 }
@@ -230,6 +245,36 @@ mod tests {
             mount_path: "userpass/".into(),
             namespace: String::new(),
         }
+    }
+
+    /// Regression: a root-bound operator session delegating for an MCP token
+    /// narrowed to `dti/esi` (whose binding carries that namespace on the
+    /// operator) was refused with "operator's namespace" on every call.
+    #[test]
+    fn a_narrowed_token_redeems_a_delegation_minted_from_a_root_session() {
+        let now = Utc::now();
+        let mut expected = expect();
+        expected.operator.namespace = "dti/esi".into();
+        expected.namespace = "dti/esi".into();
+
+        let mut minting = operator();
+        assert_eq!(minting.namespace, "", "the operator's own session is root-bound");
+        let before = OperatorDelegation { operator: minting.clone(), namespace: "dti/esi".into(), ..record(now) };
+        assert!(matches!(
+            check_delegation(&before, &expected, now),
+            Err(DelegationError::Mismatch("operator's namespace"))
+        ));
+
+        bind_operator_to_call_namespace(&mut minting, "dti/esi");
+        let after = OperatorDelegation { operator: minting, namespace: "dti/esi".into(), ..record(now) };
+        assert!(check_delegation(&after, &expected, now).is_ok());
+
+        // The other bindings still hold: another operator is refused.
+        let mut stranger = operator();
+        stranger.entity_id = "e-2".into();
+        bind_operator_to_call_namespace(&mut stranger, "dti/esi");
+        let forged = OperatorDelegation { operator: stranger, namespace: "dti/esi".into(), ..record(now) };
+        assert!(matches!(check_delegation(&forged, &expected, now), Err(DelegationError::Mismatch("operator"))));
     }
 
     fn expect() -> DelegationExpect {

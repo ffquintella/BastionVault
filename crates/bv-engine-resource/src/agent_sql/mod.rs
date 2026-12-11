@@ -175,7 +175,7 @@ impl super::ResourceBackendInner {
         _backend: &dyn Backend,
         req: &mut Request,
     ) -> Result<Option<Response>, RvError> {
-        let operator = delegation::minting_operator(req)
+        let mut operator = delegation::minting_operator(req)
             .map_err(|m| crate::bv_error_response_status!(403, &format!("mcp_sql_delegation_refused: {m}")))?;
         let resource = crate::kernel_api::policy::canonical_resource(&body_text(req, "resource")?)?;
         let profile_id = body_text(req, "profile_id")?;
@@ -191,6 +191,7 @@ impl super::ResourceBackendInner {
             ));
         }
         let namespace = crate::connect_mfa::caller_namespace(self.core.as_ref(), req).await?;
+        delegation::bind_operator_to_call_namespace(&mut operator, &namespace);
         let expect = delegation::DelegationExpect { operator, namespace, resource, profile_id, mcp_call };
         let store = delegation::DelegationStore::new(self.core.as_ref());
         // Opportunistic hygiene; expiry is enforced at redemption anyway.

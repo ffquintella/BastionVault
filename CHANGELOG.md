@@ -596,6 +596,11 @@ EXAMPLE ENTRY:
 - **The resource type editor now shows "MCP agent sessions" for a type with SQL enabled, such as Database, not only for SSH and Web** (T596)
   -- Without it a SQL profile's "Allow MCP agent sessions" could not be saved: the server refused it with `mcp_session_profile_not_agent_enabled` and the type had no control to set `connect.agent_sessions_max`.
 
+#### MCP SQL: delegation works for a token narrowed to a child namespace
+
+- **`bv_resource_sql_query` no longer fails with `mcp_sql_delegation_refused: ... not issued for this operator's namespace` when the operator signed in at the root and paired into a child namespace such as `dti/esi`** (T597)
+  -- The delegate route now records the operator in the namespace the call runs in, as the pairing exchange already does for the token's binding. Entity, mount and username are still compared at redemption.
+
 #### Policies: Helper no longer proposes a wrong `list` denial
 
 - **The Helper on the Validate & test tab no longer generates `list` cases expecting `deny` on a path covered by a scope- or group-gated rule that grants `list`** (T589, S44)
