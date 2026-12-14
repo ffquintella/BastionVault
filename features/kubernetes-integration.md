@@ -21,6 +21,7 @@ The whole stack is pure-Rust + rustls; no OpenSSL, no `aws-lc-sys`. The CSI driv
 
 ## Current State
 
+- **Abandoned (2026-12-14, maintainer decision, T74).** This feature will not be built; the document is kept as the record of what was designed.
 - **No K8s integration exists in the repo.** No `kubernetes` auth backend, no CSI driver, no admission webhook.
 - **The auth-backend trait machinery is ready** ([src/modules/credential/](../src/modules/credential)). The existing `oidc` and `saml` modules are the closest analogues — token-bearing-credential verifiers that map external identity to a BastionVault entity. The K8s backend will follow the same pattern.
 - **The Tauri GUI ships in embedded mode** for desktop users; the K8s story is server-mode only. None of the GUI work changes.
