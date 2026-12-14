@@ -94,6 +94,14 @@ describe("a database resource", () => {
     expect(mockInvoke.mock.calls.map((c) => c[0])).not.toContain("resource_login_class");
   });
 
+  it("carries the per-resource Rustion policy, like every other type", async () => {
+    mockVault("database");
+    await openDetail();
+    await userEvent.click(await screen.findByRole("button", { name: "Connection" }));
+    expect(await screen.findByText("Rustion policy (resource)")).toBeInTheDocument();
+    expect(mockInvoke.mock.calls.map((c) => c[0])).toContain("rustion_policy_resource_read");
+  });
+
   it("does not report its sql profile as one from a newer version", async () => {
     mockVault("database", {
       database: { id: "database", label: "Database", color: "error", fields: [], connect: { protocols: ["ssh", "sql"] } },

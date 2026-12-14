@@ -1149,7 +1149,12 @@ export function ResourcesPage() {
                   toast={toast}
                 />
               )}
-              {typeSupportsConnect(typeDef) && (
+              {/* A database resource has no launchable Connect protocol, but the
+                  SQL browser resolves its transport from the same four Rustion
+                  policy tiers (`sql_resource.rs::effective_transport`), so it
+                  gets the same per-resource override as every other type. A
+                  profile's `sql.rustion` flag can only raise it. */}
+              {(typeSupportsConnect(typeDef) || isDatabase) && (
                 <>
                   {/* Phase 7.3 — per-resource Rustion policy override.
                       Gated to the resource owner on the API side. */}

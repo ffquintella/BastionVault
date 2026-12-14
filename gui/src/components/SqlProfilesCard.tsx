@@ -793,7 +793,8 @@ function SqlProfileEditor({
               </span>
               <span className="block text-xs text-[var(--color-text-muted)]">
                 SQL sessions for this profile go through a Rustion database relay and are refused when none is
-                available; the database password never reaches the SQL browser.
+                available; the database password never reaches the SQL browser. This only raises the
+                resource&rsquo;s Rustion policy (Connection tab, below): it can never relax it.
               </span>
             </span>
           </label>
