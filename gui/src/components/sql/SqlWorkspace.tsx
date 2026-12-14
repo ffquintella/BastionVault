@@ -53,6 +53,7 @@ import { SqlExportDialog } from "./SqlExportDialog";
 import { SqlInfoPanel } from "./SqlInfoPanel";
 import { SqlStepUpDialog } from "./SqlStepUpDialog";
 import { SqlObjectTree } from "./SqlObjectTree";
+import { PaneResizer, usePaneWidth } from "./PaneResizer";
 import { SqlResultGrid, type GridEditing, type RowOutcome } from "./SqlResultGrid";
 
 /** How often the session status (timers, transaction badge) is re-read. */
@@ -129,6 +130,9 @@ export default function SqlWorkspace({
   /** Own window only: a Disconnect button that closes the session. */
   onDisconnect?: () => void;
 }) {
+  const [editorH, setEditorH] = usePaneWidth("bv.sql.editorHeight", 260, 64, 1200);
+  const [leftW, setLeftW] = usePaneWidth("bv.sql.leftPaneWidth", 224, 140, 720);
+  const [rightW, setRightW] = usePaneWidth("bv.sql.rightPaneWidth", 256, 180, 720);
   const [status, setStatus] = useState<SqlSessionStatus | null>(null);
   const [statusAt, setStatusAt] = useState(() => Date.now());
   const [effective, setEffective] = useState<string[] | null>(null);
@@ -817,7 +821,7 @@ export default function SqlWorkspace({
         </div>
       )}
       <div className="flex min-h-0 flex-1">
-        <div className="w-56 shrink-0 border-r border-[var(--color-border)]">
+        <div style={{ width: leftW }} className="shrink-0 overflow-hidden border-r border-[var(--color-border)]">
           <SqlObjectTree
             token={token}
             disabled={!live}
@@ -827,6 +831,7 @@ export default function SqlWorkspace({
             onError={(m) => addLog("error", m)}
           />
         </div>
+        <PaneResizer label="Resize object tree" edge="right" width={leftW} onResize={setLeftW} />
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div role="tablist" aria-label="Editors" className="flex min-w-0 items-center gap-0.5 overflow-x-auto border-b border-[var(--color-border)] px-1 text-xs">
             {editors.map((e) => (
@@ -876,8 +881,10 @@ export default function SqlWorkspace({
               }
             }}
             placeholder="SELECT … — ⌘↵ / Ctrl+Enter runs the statement at the cursor"
-            className="h-[38%] min-h-24 w-full resize-y border-b border-[var(--color-border)] bg-[var(--color-surface)] p-2 font-mono text-xs outline-none"
+            style={{ height: editorH }}
+            className="w-full shrink-0 resize-none bg-[var(--color-surface)] p-2 font-mono text-xs outline-none"
           />
+          <PaneResizer label="Resize editor and results" edge="bottom" width={editorH} onResize={setEditorH} />
           <div role="tablist" aria-label="Output" className="flex min-w-0 items-center gap-0.5 overflow-x-auto border-b border-[var(--color-border)] px-1 text-xs">
             {/* Messages and History first: result tabs can overflow the strip. */}
             <button type="button" role="tab" aria-selected={bottom === "messages"} onClick={() => setBottom("messages")} className={`shrink-0 rounded-t px-2 py-0.5 ${bottom === "messages" ? "bg-[var(--color-surface)]" : ""}`}>
@@ -920,7 +927,8 @@ export default function SqlWorkspace({
             {bottom === "history" && <HistoryView record={history} error={historyError} onReload={loadHistory} />}
           </div>
         </div>
-        <div className="w-64 shrink-0 border-l border-[var(--color-border)]">
+        <PaneResizer label="Resize session panel" edge="left" width={rightW} onResize={setRightW} />
+        <div style={{ width: rightW }} className="shrink-0 overflow-hidden border-l border-[var(--color-border)]">
           <SqlInfoPanel status={status} effective={effective} readAt={statusAt} />
         </div>
       </div>
