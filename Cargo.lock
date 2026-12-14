@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "bastion-plugin-testkit"
-version = "0.41.7"
+version = "0.41.8"
 dependencies = [
  "base64 0.23.1",
  "serde_json",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "bv-auth-ferrogate"
-version = "0.41.8"
+version = "0.41.9"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "bv-core"
-version = "0.42.10"
+version = "0.42.11"
 dependencies = [
  "aes-gcm 0.11.1",
  "arc-swap",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "bv-engine-files"
-version = "0.41.6"
+version = "0.41.7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -1746,7 +1746,7 @@ dependencies = [
 
 [[package]]
 name = "bv-engine-idp"
-version = "0.41.1"
+version = "0.41.2"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "bv-engine-resource"
-version = "0.43.10"
+version = "0.43.11"
 dependencies = [
  "async-trait",
  "base32",
@@ -1936,7 +1936,7 @@ dependencies = [
 
 [[package]]
 name = "bv-engine-rustion"
-version = "0.41.12"
+version = "0.41.13"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "bv-engine-ssh"
-version = "0.41.6"
+version = "0.41.7"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "bv-kernel"
-version = "0.42.14"
+version = "0.42.15"
 dependencies = [
  "actix-rt",
  "arc-swap",
@@ -2171,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "bv-kernel-api"
-version = "0.42.7"
+version = "0.42.8"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "bv-mcp"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "bv_plugin_manifest"
-version = "0.41.4"
+version = "0.41.5"
 dependencies = [
  "bv_plugin_surface",
  "serde",
