@@ -943,4 +943,128 @@ mod integration_tests {
         assert_eq!(data.get("owned").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(data.get("entity_id").and_then(|v| v.as_str()), Some("root"));
     }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn test_file_folders_lifecycle() {
+        let (_bv, core, root_token) = new_unseal_test_bastion_vault("test_file_folders_lifecycle").await;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+
+        // A file created in a nested folder implies the ancestors.
+        let created = test_write_api(
+            &core,
+            &root_token,
+            "files/files",
+            true,
+            json!({ "name": "a.pem", "folder": "/infra/prod/", "content_base64": b64(b"x") }).as_object().cloned(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let id = created.data.unwrap()["id"].as_str().unwrap().to_string();
+
+        // An explicit empty folder survives with no files in it.
+        test_write_api(&core, &root_token, "files/folders", true, json!({ "path": "empty/leaf" }).as_object().cloned())
+            .await
+            .unwrap();
+
+        let list_folders = || async {
+            let mut req = crate::logical::Request::new("files/folders");
+            req.operation = crate::logical::Operation::Read;
+            req.client_token = root_token.clone();
+            let d = core.handle_request(&mut req).await.unwrap().unwrap().data.unwrap();
+            d["folders"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(list_folders().await, vec!["empty", "empty/leaf", "infra", "infra/prod"]);
+
+        // Path traversal is rejected.
+        assert!(test_write_api(
+            &core,
+            &root_token,
+            "files/folders",
+            false,
+            json!({ "path": "a/../b" }).as_object().cloned()
+        )
+        .await
+        .is_err());
+
+        // Deleting a folder that holds a file, or has subfolders, is refused.
+        let del = |p: &str, ok: bool| {
+            let body = json!({ "path": p }).as_object().cloned();
+            test_write_api(&core, &root_token, "files/folders/delete", ok, body)
+        };
+        assert!(del("infra/prod", false).await.is_err(), "non-empty folder must not be deleted");
+        assert!(del("empty", false).await.is_err(), "folder with subfolders must not be deleted");
+        del("empty/leaf", true).await.unwrap();
+        del("empty", true).await.unwrap();
+
+        // Renaming a folder carries the files with it.
+        let renamed = test_write_api(
+            &core,
+            &root_token,
+            "files/folders/rename",
+            true,
+            json!({ "old_path": "infra", "new_path": "ops/infra" }).as_object().cloned(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(renamed.data.unwrap()["moved_files"], json!(1));
+        let read_folder = || async {
+            let mut req = crate::logical::Request::new(format!("files/files/{id}"));
+            req.operation = crate::logical::Operation::Read;
+            req.client_token = root_token.clone();
+            let d = core.handle_request(&mut req).await.unwrap().unwrap().data.unwrap();
+            d["folder"].as_str().unwrap().to_string()
+        };
+        assert_eq!(read_folder().await, "ops/infra/prod");
+
+        // Moving into its own subtree is refused.
+        assert!(test_write_api(
+            &core,
+            &root_token,
+            "files/folders/rename",
+            false,
+            json!({ "old_path": "ops", "new_path": "ops/x" }).as_object().cloned(),
+        )
+        .await
+        .is_err());
+
+        // Metadata-only move to the root, content untouched.
+        test_write_api(
+            &core,
+            &root_token,
+            &format!("files/files/{id}/move"),
+            true,
+            json!({ "folder": "" }).as_object().cloned(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_folder().await, "");
+        let mut req = crate::logical::Request::new(format!("files/files/{id}/content"));
+        req.operation = crate::logical::Operation::Read;
+        req.client_token = root_token.clone();
+        let c = core.handle_request(&mut req).await.unwrap().unwrap().data.unwrap();
+        assert_eq!(c["content_base64"].as_str().unwrap(), b64(b"x"));
+
+        // A content update that omits `folder` keeps the folder.
+        test_write_api(
+            &core,
+            &root_token,
+            &format!("files/files/{id}/move"),
+            true,
+            json!({ "folder": "keep/me" }).as_object().cloned(),
+        )
+        .await
+        .unwrap();
+        test_write_api(
+            &core,
+            &root_token,
+            &format!("files/files/{id}"),
+            true,
+            json!({ "content_base64": b64(b"y") }).as_object().cloned(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_folder().await, "keep/me");
+    }
 }

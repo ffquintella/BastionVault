@@ -634,6 +634,7 @@ impl SqlTask {
         if let Err(e) = mcp_events::emit(self.ctx.as_ref(), &event, Some(&self.who)).await {
             log::warn!(target: "security", "connect.agent.sql.query could not be written to the audit log: {e}");
         }
+        crate::record_agent_connection(&self.who, &self.resource, &self.profile_id, "sql", &self.binding).await;
 
         for v in statements.iter_mut().chain(columns.iter_mut()) {
             sanitize_value(v);

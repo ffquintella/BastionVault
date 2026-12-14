@@ -1501,10 +1501,21 @@ export const createFile = (args: {
   name: string;
   contentBase64: string;
   resource?: string;
+  folder?: string;
   mimeType?: string;
   tags?: string[];
   notes?: string;
 }) => invoke<FileMeta>("create_file", args);
+export const moveFile = (id: string, folder: string) =>
+  invoke<void>("move_file", { id, folder });
+export const listFileFolders = () =>
+  invoke<string[]>("list_file_folders");
+export const createFileFolder = (path: string) =>
+  invoke<void>("create_file_folder", { path });
+export const renameFileFolder = (oldPath: string, newPath: string) =>
+  invoke<number>("rename_file_folder", { oldPath, newPath });
+export const deleteFileFolder = (path: string) =>
+  invoke<void>("delete_file_folder", { path });
 export const updateFileContent = (args: {
   id: string;
   contentBase64: string;

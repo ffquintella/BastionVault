@@ -1003,9 +1003,14 @@ export interface ResourceSecretData {
 export interface ResourceHistoryEntry {
   ts: string;
   user: string;
-  /** "create" | "update" | "delete" */
+  /** "create" | "update" | "delete" | "connect" | ... */
   op: string;
   changed_fields: string[];
+  /** `connect` entries only: connection profile id and protocol. */
+  profile?: string;
+  protocol?: string;
+  /** `connect` entries opened by an AI assistant (MCP): its client name. */
+  via?: string;
 }
 
 export interface ResourceHistoryResult {
@@ -1528,6 +1533,8 @@ export interface FileMeta {
   id: string;
   name: string;
   resource: string;
+  /** Slash-separated folder path; empty string = root. */
+  folder: string;
   mime_type: string;
   size_bytes: number;
   sha256: string;

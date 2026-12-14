@@ -535,6 +535,7 @@ impl WebSessionTask {
         if let Err(e) = mcp_events::emit(self.ctx.as_ref(), &event, Some(&self.who)).await {
             log::warn!(target: "security", "connect.agent.web.fetch could not be written to the audit log: {e}");
         }
+        crate::record_agent_connection(&self.who, &self.resource, &self.profile_id, "web", &self.binding).await;
 
         let mut data = Map::new();
         data.insert("session_id".into(), Value::String(self.session_id.clone()));

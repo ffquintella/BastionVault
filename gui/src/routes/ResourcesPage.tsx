@@ -4125,9 +4125,9 @@ function ResourceMetadataHistoryCard({
   }, [resourceName, toast]);
 
   return (
-    <Card title="Change history">
+    <Card title="Change and connection history">
       <p className="text-xs text-[var(--color-text-muted)] mb-3">
-        Records who made each change and which metadata fields were modified.
+        Records who made each change (and which metadata fields were modified) and who connected to this resource, with date and time.
         Before/after values are not retained here -- use the Secrets tab for
         per-secret version history with values.
       </p>

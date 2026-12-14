@@ -38,7 +38,14 @@ export function ResourceHistoryPanel({ entries, loading = false }: ResourceHisto
               <span className="font-medium">{e.user || "unknown"}</span>
               <span className="text-[var(--color-text-muted)]"> · {formatTimestamp(e.ts)}</span>
             </div>
-            {e.op !== "delete" && e.changed_fields.length > 0 && (
+            {e.op === "connect" && (
+              <div className="text-xs text-[var(--color-text-muted)] mt-1">
+                Connected{e.protocol ? ` via ${e.protocol.toUpperCase()}` : ""}
+                {e.profile ? ` (profile ${e.profile})` : ""}
+                {e.via ? ` through AI assistant ${e.via}` : ""}
+              </div>
+            )}
+            {e.op !== "delete" && e.op !== "connect" && e.changed_fields.length > 0 && (
               <div className="flex flex-wrap gap-1 mt-1">
                 {e.changed_fields.map((f) => (
                   <span
@@ -50,7 +57,7 @@ export function ResourceHistoryPanel({ entries, loading = false }: ResourceHisto
                 ))}
               </div>
             )}
-            {e.op !== "delete" && e.changed_fields.length === 0 && (
+            {e.op !== "delete" && e.op !== "connect" && e.changed_fields.length === 0 && (
               <div className="text-xs text-[var(--color-text-muted)] mt-1 italic">
                 No field-level changes recorded.
               </div>

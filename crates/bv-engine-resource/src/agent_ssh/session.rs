@@ -879,6 +879,7 @@ impl SessionTask {
         } else if let Err(e) = mcp_events::emit(self.ctx.as_ref(), &exec_event, Some(&self.who)).await {
             log::warn!(target: "security", "connect.agent.ssh.exec could not be written to the audit log: {e}");
         }
+        crate::record_agent_connection(&self.who, &self.resource, &self.profile_id, "ssh", &self.binding).await;
         if report.timed_out {
             self.emit_aborted(AbortCause::Timeout).await;
         }

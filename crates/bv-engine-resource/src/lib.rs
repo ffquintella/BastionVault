@@ -257,6 +257,18 @@ pub struct ResourceHistoryEntry {
     pub op: String,
     #[serde(default)]
     pub changed_fields: Vec<String>,
+    /// Connection profile id, set only on `connect` entries written by the
+    /// connection log. Absent on every other entry and on entries written
+    /// before the field existed, so old data reads unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Connection protocol (`ssh`, `rdp`, `sql`, ...), `connect` entries only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Set when an AI assistant (MCP) opened the session on the operator's
+    /// behalf: the assistant client's name. `user` is then the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// Per-version metadata for a resource secret.
@@ -430,6 +442,7 @@ impl ResourceBackend {
         let h_web_close = self.inner.clone();
         let h_clipboard_audit = self.inner.clone();
         let h_session_open = self.inner.clone();
+        let h_res_connections = self.inner.clone();
         let h_cfg_effective = self.inner.clone();
         let h_agent_ssh_exec = self.inner.clone();
         let h_agent_web_fetch = self.inner.clone();
@@ -475,6 +488,32 @@ impl ResourceBackend {
                         {op: Operation::Write, handler: h_res_search.handle_resource_search}
                     ],
                     help: "Search and paginate resource metadata."
+                },
+                {
+                    // Connection log: one history entry per session opened
+                    // against the resource, whatever its type or protocol.
+                    pattern: r"resources/(?P<name>[^/]+)/connections/?$",
+                    fields: {
+                        "name": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Resource name."
+                        },
+                        "profile_id": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "Connection profile id."
+                        },
+                        "protocol": {
+                            field_type: FieldType::Str,
+                            required: false,
+                            description: "Protocol of the session (ssh, rdp, sql, web, sftp, smb, ...)."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_res_connections.handle_resource_connection}
+                    ],
+                    help: "Record that the caller connected to a resource (shows in its history)."
                 },
                 {
                     // Change history for a single resource (timeline of who/when/what fields)
@@ -1571,6 +1610,45 @@ async fn put_history_entry(
     }
 }
 
+/// Record a session a paired AI assistant ran against a resource in its
+/// history: the operator who delegated it (falling back to the token's own
+/// user) and the assistant's name. Best-effort, like the audit event it sits
+/// next to: the call already ran, so a failed write is logged, not surfaced.
+#[maybe_async::maybe_async]
+pub(crate) async fn record_agent_connection(
+    req: &Request,
+    resource: &str,
+    profile_id: &str,
+    protocol: &str,
+    binding: &bv_logical::auth::McpBinding,
+) {
+    let bound =
+        |s: &str| Some(s.chars().filter(|c| !c.is_control()).take(128).collect::<String>()).filter(|s| !s.is_empty());
+    let hist = ResourceHistoryEntry {
+        ts: now_rfc3339(),
+        user: binding
+            .operator
+            .as_ref()
+            .map(|o| o.username.clone())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| caller_username(req)),
+        op: "connect".to_string(),
+        changed_fields: Vec::new(),
+        profile: bound(profile_id),
+        protocol: Some(protocol.to_string()),
+        via: bound(&binding.client_name),
+    };
+    let result = match serde_json::to_vec(&hist) {
+        Ok(value) => {
+            req.storage_put(&StorageEntry { key: format!("{HIST_PREFIX}{resource}/{}", hist_seq()), value }).await
+        }
+        Err(e) => Err(e.into()),
+    };
+    if let Err(e) = result {
+        log::warn!(target: "security", "resource-connect: MCP connection to `{resource}` was not recorded in its history: {e}");
+    }
+}
+
 /// `put` a value that carries secret material, then scrub this process's
 /// copy of the serialised bytes.
 #[maybe_async::maybe_async]
@@ -1641,6 +1719,7 @@ async fn apply_resource_import(
         user: user.to_string(),
         op: "transfer-in".to_string(),
         changed_fields,
+        ..Default::default()
     };
     put_history_entry(view, &name, (last_seq + 1).max(now_nanos()), &arrival).await?;
 
@@ -1923,7 +2002,7 @@ impl ResourceBackendInner {
             Some(e) => serde_json::from_slice(&e.value).ok(),
             None => None,
         };
-        let mut op = if previous.is_some() { "update" } else { "create" };
+        let op = if previous.is_some() { "update" } else { "create" };
         let mut changed_fields = diff_field_names(previous.as_ref(), &body);
 
         // The resource tier of the MCP opt-ins (`features/mcp-sql.md` §3): a
@@ -1948,29 +2027,19 @@ impl ResourceBackendInner {
                 .map_err(agent_refusal_error)?;
         }
 
-        // A write whose only diff is `recent_sessions` came from the
-        // GUI's session-recorder (`record_recent_session` in
-        // `commands/connect.rs`). That isn't a metadata edit — it's the
-        // operator opening a session — so we relabel it as a "connect"
-        // event with no field pill, and surface it on the security log
-        // so an operator tailing security.log sees connection activity
-        // without having to cross-reference operations.log.
+        // A write whose only diff is `recent_sessions` is the desktop app's
+        // session stamp, not a metadata edit. The connection itself is
+        // recorded by `resources/<name>/connections` (which covers every
+        // type, SQL included), so the stamp adds no history entry of its own.
         let is_connect = op == "update" && changed_fields.len() == 1 && changed_fields[0] == "recent_sessions";
         if is_connect {
-            op = "connect";
             changed_fields.clear();
-            log::info!(
-                target: "security",
-                "resource-connect: user={} resource={}",
-                caller_username(req),
-                name
-            );
         }
 
         // Only append a history entry if something actually changed -- the
         // GUI saves on every Save button click which may be a no-op.
         // (Always record the initial create, though, even if `body` is empty.)
-        let record_history = op == "create" || op == "connect" || !changed_fields.is_empty();
+        let record_history = op == "create" || !changed_fields.is_empty();
 
         // Write the new metadata.
         let data = serde_json::to_string(&body)?;
@@ -1983,6 +2052,7 @@ impl ResourceBackendInner {
                 user: caller_username(req),
                 op: op.to_string(),
                 changed_fields,
+                ..Default::default()
             };
             let hist_key = format!("{HIST_PREFIX}{name}/{}", hist_seq());
             let hist_entry = StorageEntry { key: hist_key, value: serde_json::to_string(&hist)?.into_bytes() };
@@ -2008,6 +2078,7 @@ impl ResourceBackendInner {
             user: caller_username(req),
             op: "delete".to_string(),
             changed_fields: Vec::new(),
+            ..Default::default()
         };
         let hist_key = format!("{HIST_PREFIX}{name}/{}", hist_seq());
         let hist_entry = StorageEntry { key: hist_key, value: serde_json::to_string(&hist)?.into_bytes() };
@@ -2169,6 +2240,7 @@ impl ResourceBackendInner {
             user: caller_username(req),
             op: "rename".to_string(),
             changed_fields: vec![format!("{old} -> {new}")],
+            ..Default::default()
         };
         req.storage_put(&StorageEntry {
             key: format!("{new_hist_prefix}{}", hist_seq()),
@@ -2332,6 +2404,48 @@ impl ResourceBackendInner {
             }
         }
         Ok(())
+    }
+
+    /// Record a connection to the resource in its history: who (the
+    /// authenticated caller, never a client-supplied name) and when. It does
+    /// not touch the resource record, so it works for every resource type
+    /// and cannot race a metadata edit.
+    pub async fn handle_resource_connection(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let raw = req.get_data("name")?.as_str().unwrap().to_string();
+        let name = resolve_resource_name(req, &raw).await?;
+        if req.storage_get(&format!("{META_PREFIX}{name}")).await?.is_none() {
+            return Err(bv_error_response_status!(404, &format!("resource `{name}` not found")));
+        }
+        let field = |k: &str| {
+            req.get_data(k)
+                .ok()
+                .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+        };
+        let hist = ResourceHistoryEntry {
+            ts: now_rfc3339(),
+            user: caller_username(req),
+            op: "connect".to_string(),
+            changed_fields: Vec::new(),
+            profile: field("profile_id"),
+            protocol: field("protocol"),
+            via: None,
+        };
+        log::info!(
+            target: "security",
+            "resource-connect: user={} resource={} protocol={}",
+            hist.user,
+            name,
+            hist.protocol.as_deref().unwrap_or("-")
+        );
+        let hist_key = format!("{HIST_PREFIX}{name}/{}", hist_seq());
+        let value = serde_json::to_string(&hist)?.into_bytes();
+        req.storage_put(&StorageEntry { key: hist_key, value }).await?;
+        Ok(None)
     }
 
     pub async fn handle_resource_history(

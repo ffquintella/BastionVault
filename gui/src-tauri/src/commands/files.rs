@@ -23,6 +23,9 @@ pub struct FileMeta {
     pub name: String,
     #[serde(default)]
     pub resource: String,
+    /// Slash-separated folder path; empty = root.
+    #[serde(default)]
+    pub folder: String,
     #[serde(default)]
     pub mime_type: String,
     #[serde(default)]
@@ -142,11 +145,15 @@ pub async fn create_file(
     name: String,
     content_base64: String,
     resource: Option<String>,
+    folder: Option<String>,
     mime_type: Option<String>,
     tags: Option<Vec<String>>,
     notes: Option<String>,
 ) -> CmdResult<FileMeta> {
     let mut body = Map::new();
+    if let Some(f) = folder {
+        body.insert("folder".into(), Value::String(f));
+    }
     body.insert("name".into(), Value::String(name));
     body.insert("content_base64".into(), Value::String(content_base64));
     if let Some(r) = resource {
@@ -202,6 +209,53 @@ pub async fn update_file_content(
     }
     let _ = make_request(&state, Operation::Write, format!("{FILES_MOUNT}files/{id}"), Some(body)).await?;
     read_file_meta(state, id).await
+}
+
+/// Move one file to another folder (empty string = root). Metadata only.
+#[tauri::command]
+pub async fn move_file(state: State<'_, AppState>, id: String, folder: String) -> CmdResult<()> {
+    let mut body = Map::new();
+    body.insert("folder".into(), Value::String(folder));
+    make_request(&state, Operation::Write, format!("{FILES_MOUNT}files/{id}/move"), Some(body)).await?;
+    Ok(())
+}
+
+/// Every folder (explicit and implied), sorted.
+#[tauri::command]
+pub async fn list_file_folders(state: State<'_, AppState>) -> CmdResult<Vec<String>> {
+    let resp = make_request(&state, Operation::Read, format!("{FILES_MOUNT}folders"), None).await?;
+    Ok(resp
+        .and_then(|r| r.data)
+        .and_then(|d| d.get("folders").cloned())
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()))
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn create_file_folder(state: State<'_, AppState>, path: String) -> CmdResult<()> {
+    let mut body = Map::new();
+    body.insert("path".into(), Value::String(path));
+    make_request(&state, Operation::Write, format!("{FILES_MOUNT}folders"), Some(body)).await?;
+    Ok(())
+}
+
+/// Rename/move a folder with its subtree. Returns how many files moved.
+#[tauri::command]
+pub async fn rename_file_folder(state: State<'_, AppState>, old_path: String, new_path: String) -> CmdResult<u64> {
+    let mut body = Map::new();
+    body.insert("old_path".into(), Value::String(old_path));
+    body.insert("new_path".into(), Value::String(new_path));
+    let resp = make_request(&state, Operation::Write, format!("{FILES_MOUNT}folders/rename"), Some(body)).await?;
+    Ok(resp.and_then(|r| r.data).and_then(|d| d.get("moved_files").and_then(|v| v.as_u64())).unwrap_or(0))
+}
+
+/// Delete an empty folder; the engine refuses non-empty ones.
+#[tauri::command]
+pub async fn delete_file_folder(state: State<'_, AppState>, path: String) -> CmdResult<()> {
+    let mut body = Map::new();
+    body.insert("path".into(), Value::String(path));
+    make_request(&state, Operation::Write, format!("{FILES_MOUNT}folders/delete"), Some(body)).await?;
+    Ok(())
 }
 
 #[tauri::command]

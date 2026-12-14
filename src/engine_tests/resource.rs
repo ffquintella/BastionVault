@@ -91,6 +91,53 @@ mod brokered_enforcement_tests {
         assert_eq!(st, 403, "relaxing a locked tier must be refused: {resp:?}");
     }
 }
+mod connection_log_tests {
+    use crate::test_utils::{new_unseal_test_bastion_vault, test_read_api, test_write_api};
+    use serde_json::json;
+
+    /// Every connection is recorded in the resource's history with the
+    /// authenticated caller and a timestamp, for a resource of any type, and
+    /// a client cannot choose the recorded user. An unknown resource is refused.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn test_connection_is_recorded_in_history() {
+        let (_bvault, core, root) = new_unseal_test_bastion_vault("test_connection_is_recorded_in_history").await;
+        let _ = test_write_api(
+            &core,
+            &root,
+            "resources/resources/db01",
+            true,
+            json!({ "name": "db01", "type": "database" }).as_object().cloned(),
+        )
+        .await;
+
+        for _ in 0..2 {
+            let _ = test_write_api(
+                &core,
+                &root,
+                "resources/resources/db01/connections",
+                true,
+                json!({ "profile_id": "p1", "protocol": "sql", "user": "mallory" }).as_object().cloned(),
+            )
+            .await;
+        }
+
+        let resp = test_read_api(&core, &root, "resources/resources/db01/history", true).await.unwrap().unwrap();
+        let entries = resp.data.unwrap()["entries"].as_array().cloned().unwrap();
+        let connects: Vec<_> = entries.iter().filter(|e| e["op"] == json!("connect")).collect();
+        assert_eq!(connects.len(), 2, "{entries:?}");
+        for c in connects {
+            assert_eq!(c["protocol"], json!("sql"));
+            assert_eq!(c["profile"], json!("p1"));
+            assert_ne!(c["user"], json!("mallory"), "the user comes from the token: {c:?}");
+            assert!(c["ts"].as_str().is_some_and(|t| !t.is_empty()));
+        }
+
+        let _ =
+            test_write_api(&core, &root, "resources/resources/nope/connections", false, json!({}).as_object().cloned())
+                .await;
+    }
+}
+
 mod rename_tests {
     use crate::test_utils::{new_unseal_test_bastion_vault, test_read_api, test_write_api};
     use serde_json::json;

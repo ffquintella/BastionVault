@@ -36,7 +36,7 @@ mod mod_test {
         },
         logical::Request,
         mcp_endpoint::{handle_jsonrpc, McpEndpoint, McpEndpointOutcome},
-        test_utils::{new_unseal_test_bastion_vault, test_mount_auth_api, test_write_api},
+        test_utils::{new_unseal_test_bastion_vault, test_mount_auth_api, test_read_api, test_write_api},
         BastionVault,
     };
 
@@ -291,6 +291,19 @@ mod mod_test {
         assert_eq!(body.sql, "SELECT note FROM orders");
         assert!(body.rows.text.contains("<redacted:credential>") && !body.rows.text.contains(PASSWORD));
         assert!(t.summary.credential_echo_redacted);
+
+        // The session is in the resource's history under the operator, not
+        // the assistant's token, and names the assistant that opened it.
+        let hist = test_read_api(rig.core.as_ref(), &rig.root, "resources/resources/orders-db/history", true)
+            .await
+            .unwrap()
+            .unwrap();
+        let entries = hist.data.unwrap()["entries"].as_array().cloned().unwrap();
+        let connects: Vec<_> = entries.iter().filter(|e| e["op"] == json!("connect")).collect();
+        assert_eq!(connects.len(), 1, "{entries:?}");
+        assert_eq!(connects[0]["user"], json!("felipe"));
+        assert_eq!(connects[0]["protocol"], json!("sql"));
+        assert!(connects[0]["via"].as_str().is_some_and(|v| !v.is_empty()), "{:?}", connects[0]);
 
         // A statement the operator holds no privilege for is refused by the
         // decision made on the operator principal.

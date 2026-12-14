@@ -102,6 +102,15 @@ pub(crate) const SYNC_PREFIX: &str = "sync/";
 pub(crate) const SYNC_STATE_PREFIX: &str = "sync-state/";
 pub(crate) const VMETA_PREFIX: &str = "vmeta/";
 pub(crate) const VBLOB_PREFIX: &str = "vblob/";
+/// Registry of explicitly created folders (so an empty folder survives).
+/// Key is `folder/<hex(path)>`; folders that only exist because a file
+/// names them are derived at list time and need no record.
+pub(crate) const FOLDER_PREFIX: &str = "folder/";
+
+/// Folder-path limits. Folders are an organisational label on a file, not
+/// a filesystem path, so the limits are about keeping the tree readable.
+const MAX_FOLDER_DEPTH: usize = 10;
+const MAX_FOLDER_SEGMENT_LEN: usize = 100;
 
 /// How many previous content versions to retain per file. On each
 /// write, the pre-write blob is snapshotted; when the retained-version
@@ -133,6 +142,10 @@ pub struct FileEntry {
     pub name: String,
     #[serde(default)]
     pub resource: String,
+    /// Slash-separated folder path (`"infra/prod"`); empty = root. Purely
+    /// organisational: ownership, sharing and ACLs stay per file.
+    #[serde(default)]
+    pub folder: String,
     #[serde(default)]
     pub mime_type: String,
     #[serde(default)]
@@ -150,6 +163,16 @@ pub struct FileEntry {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+}
+
+/// Record of an explicitly created folder.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FolderEntry {
+    pub path: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub created_by: String,
 }
 
 /// One sync target attached to a file. `kind` selects the transport;
@@ -359,6 +382,11 @@ impl FilesBackend {
         let h_version_read = self.inner.clone();
         let h_version_content = self.inner.clone();
         let h_version_restore = self.inner.clone();
+        let h_folder_list = self.inner.clone();
+        let h_folder_create = self.inner.clone();
+        let h_folder_rename = self.inner.clone();
+        let h_folder_delete = self.inner.clone();
+        let h_move = self.inner.clone();
         let h_noop1 = self.inner.clone();
         let h_noop2 = self.inner.clone();
 
@@ -376,6 +404,10 @@ impl FilesBackend {
                         "resource": {
                             field_type: FieldType::Str,
                             description: "Optional resource this file belongs to."
+                        },
+                        "folder": {
+                            field_type: FieldType::Str,
+                            description: "Folder path (slash-separated); empty = root."
                         },
                         "mime_type": {
                             field_type: FieldType::Str,
@@ -659,6 +691,76 @@ impl FilesBackend {
                     help: "Create, replace, or delete a sync target attached to a file."
                 },
                 {
+                    // Folders. `Read` lists every folder (registered +
+                    // implied by files); `Write` creates one. Literal
+                    // `rename` / `delete` paths avoid capturing a
+                    // slash-bearing folder path in the URL.
+                    pattern: "folders/?$",
+                    fields: {
+                        "path": {
+                            field_type: FieldType::Str,
+                            description: "Folder path (slash-separated)."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Read, handler: h_folder_list.handle_folder_list},
+                        {op: Operation::Write, handler: h_folder_create.handle_folder_create}
+                    ],
+                    help: "List folders, or create one (parents are created too)."
+                },
+                {
+                    pattern: "folders/rename$",
+                    fields: {
+                        "old_path": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Existing folder path."
+                        },
+                        "new_path": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "New folder path. Moves the whole subtree."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_folder_rename.handle_folder_rename}
+                    ],
+                    help: "Rename or move a folder together with its subfolders and files."
+                },
+                {
+                    pattern: "folders/delete$",
+                    fields: {
+                        "path": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Folder path to delete (must be empty)."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_folder_delete.handle_folder_delete}
+                    ],
+                    help: "Delete an empty folder."
+                },
+                {
+                    // Metadata-only move of one file between folders.
+                    pattern: r"files/(?P<id>[^/]+)/move$",
+                    fields: {
+                        "id": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "File id."
+                        },
+                        "folder": {
+                            field_type: FieldType::Str,
+                            description: "Destination folder; empty = root."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_move.handle_file_move}
+                    ],
+                    help: "Move a file to another folder without touching its content."
+                },
+                {
                     // CRUD on a single file (metadata + content). `PUT`
                     // / `POST` replaces both; `DELETE` drops metadata
                     // + bytes + history.
@@ -676,6 +778,10 @@ impl FilesBackend {
                         "resource": {
                             field_type: FieldType::Str,
                             description: "Resource this file belongs to."
+                        },
+                        "folder": {
+                            field_type: FieldType::Str,
+                            description: "Folder path (slash-separated); empty = root."
                         },
                         "mime_type": {
                             field_type: FieldType::Str,
@@ -796,12 +902,69 @@ fn diff_field_names(old: Option<&FileEntry>, new: &FileEntry) -> Vec<String> {
     }
     cmp!(name);
     cmp!(resource);
+    cmp!(folder);
     cmp!(mime_type);
     cmp!(tags);
     cmp!(notes);
     changed.sort();
     changed.dedup();
     changed
+}
+
+/// Validate and canonicalise a folder path: trims surrounding slashes and
+/// whitespace, rejects empty/`.`/`..` segments, control characters and
+/// backslashes, and bounds depth and segment length. Empty input is the
+/// root and returns `""`.
+fn normalize_folder(raw: &str) -> Result<String, RvError> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in trimmed.split('/') {
+        let seg = seg.trim();
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(bv_error_string!("invalid folder path: empty, '.' and '..' segments are not allowed"));
+        }
+        if seg.chars().any(|c| c.is_control() || c == '\\') {
+            return Err(bv_error_string!("invalid folder path: control characters and backslashes are not allowed"));
+        }
+        if seg.chars().count() > MAX_FOLDER_SEGMENT_LEN {
+            return Err(bv_error_string!("invalid folder path: a segment exceeds {MAX_FOLDER_SEGMENT_LEN} characters"));
+        }
+        segments.push(seg);
+    }
+    if segments.len() > MAX_FOLDER_DEPTH {
+        return Err(bv_error_string!("invalid folder path: deeper than {MAX_FOLDER_DEPTH} levels"));
+    }
+    Ok(segments.join("/"))
+}
+
+/// `path` plus every ancestor, shallowest first (`a/b/c` -> `a`, `a/b`, `a/b/c`).
+fn folder_with_ancestors(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut acc = String::new();
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        out.push(acc.clone());
+    }
+    out
+}
+
+/// True when `candidate` is `folder` itself or lives underneath it.
+fn folder_in_subtree(candidate: &str, folder: &str) -> bool {
+    candidate == folder
+        || (candidate.len() > folder.len()
+            && candidate.starts_with(folder)
+            && candidate.as_bytes()[folder.len()] == b'/')
+}
+
+fn folder_key(path: &str) -> String {
+    let hex: String = path.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("{FOLDER_PREFIX}{hex}")
 }
 
 /// Decode and length-check the caller's base64 content. Returns `Err`
@@ -1149,6 +1312,7 @@ impl FilesBackendInner {
             id: id.clone(),
             name: get_str(req, "name"),
             resource: get_str(req, "resource"),
+            folder: normalize_folder(&get_str(req, "folder"))?,
             mime_type: get_str(req, "mime_type"),
             size_bytes: bytes.len() as u64,
             sha256: sha256_hex(&bytes),
@@ -1267,6 +1431,12 @@ impl FilesBackendInner {
             id: id.clone(),
             name: merge_str(&get_str(req, "name"), previous.as_ref().map(|e| e.name.as_str())),
             resource: merge_str(&get_str(req, "resource"), previous.as_ref().map(|e| e.resource.as_str())),
+            // Omitted/empty keeps the current folder; moving to the root
+            // goes through `files/<id>/move`.
+            folder: merge_str(
+                &normalize_folder(&get_str(req, "folder"))?,
+                previous.as_ref().map(|e| e.folder.as_str()),
+            ),
             mime_type: merge_str(&get_str(req, "mime_type"), previous.as_ref().map(|e| e.mime_type.as_str())),
             size_bytes: bytes.len() as u64,
             sha256: sha256_hex(&bytes),
@@ -1864,6 +2034,7 @@ impl FilesBackendInner {
             id: previous.id.clone(),
             name: previous.name.clone(),
             resource: previous.resource.clone(),
+            folder: previous.folder.clone(),
             mime_type: if !info.mime_type.is_empty() { info.mime_type.clone() } else { previous.mime_type.clone() },
             size_bytes: info.size_bytes,
             sha256: info.sha256.clone(),
@@ -1889,6 +2060,202 @@ impl FilesBackendInner {
         data.insert("restored_version".into(), Value::from(version));
         data.insert("sha256".into(), Value::String(restored.sha256));
         Ok(Some(Response::data_response(Some(data))))
+    }
+
+    // ── Folders ───────────────────────────────────────────────────
+
+    /// Every folder: registered ones plus those implied by a file's
+    /// `folder` field, each with its ancestors. Sorted.
+    async fn collect_folders(&self, req: &mut Request) -> Result<std::collections::BTreeSet<String>, RvError> {
+        let mut all = std::collections::BTreeSet::new();
+        for k in req.storage_list(FOLDER_PREFIX).await? {
+            if let Some(se) = req.storage_get(&format!("{FOLDER_PREFIX}{k}")).await? {
+                if let Ok(f) = serde_json::from_slice::<FolderEntry>(&se.value) {
+                    all.extend(folder_with_ancestors(&f.path));
+                }
+            }
+        }
+        for id in req.storage_list(META_PREFIX).await? {
+            if let Some(entry) = self.load_entry(req, &id).await? {
+                all.extend(folder_with_ancestors(&entry.folder));
+            }
+        }
+        Ok(all)
+    }
+
+    pub async fn handle_folder_list(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let folders = self.collect_folders(req).await?;
+        let mut data = Map::new();
+        data.insert("folders".into(), Value::Array(folders.into_iter().map(Value::String).collect()));
+        Ok(Some(Response::data_response(Some(data))))
+    }
+
+    async fn register_folder(&self, req: &mut Request, path: &str, actor: &str) -> Result<(), RvError> {
+        let key = folder_key(path);
+        if req.storage_get(&key).await?.is_some() {
+            return Ok(());
+        }
+        let rec = FolderEntry { path: path.to_string(), created_at: now_rfc3339(), created_by: actor.to_string() };
+        req.storage_put(&StorageEntry { key, value: serde_json::to_vec(&rec)? }).await
+    }
+
+    pub async fn handle_folder_create(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let path = normalize_folder(&get_str(req, "path"))?;
+        if path.is_empty() {
+            return Err(bv_error_string!("path is required"));
+        }
+        let actor = crate::kernel_api::identity::caller_audit_actor(req);
+        for p in folder_with_ancestors(&path) {
+            self.register_folder(req, &p, &actor).await?;
+        }
+        let mut data = Map::new();
+        data.insert("path".into(), Value::String(path));
+        Ok(Some(Response::data_response(Some(data))))
+    }
+
+    pub async fn handle_folder_rename(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let old = normalize_folder(&get_str(req, "old_path"))?;
+        let new = normalize_folder(&get_str(req, "new_path"))?;
+        if old.is_empty() || new.is_empty() {
+            return Err(bv_error_string!("old_path and new_path are required"));
+        }
+        if old == new {
+            return Err(bv_error_string!("new_path is the same as old_path"));
+        }
+        if folder_in_subtree(&new, &old) {
+            return Err(bv_error_string!("a folder cannot be moved into itself"));
+        }
+        let existing = self.collect_folders(req).await?;
+        if !existing.contains(&old) {
+            return Err(bv_error_string!("folder {old} not found"));
+        }
+        if existing.contains(&new) {
+            return Err(bv_error_string!("folder {new} already exists"));
+        }
+        let remap = |p: &str| -> String { format!("{new}{}", &p[old.len()..]) };
+        let actor = crate::kernel_api::identity::caller_audit_actor(req);
+
+        // Registry: drop old records in the subtree, re-register under the new path.
+        for k in req.storage_list(FOLDER_PREFIX).await? {
+            let key = format!("{FOLDER_PREFIX}{k}");
+            let Some(se) = req.storage_get(&key).await? else { continue };
+            let Ok(rec) = serde_json::from_slice::<FolderEntry>(&se.value) else { continue };
+            if folder_in_subtree(&rec.path, &old) {
+                req.storage_delete(&key).await?;
+                let moved = FolderEntry { path: remap(&rec.path), ..rec };
+                req.storage_put(&StorageEntry { key: folder_key(&moved.path), value: serde_json::to_vec(&moved)? })
+                    .await?;
+            }
+        }
+        for p in folder_with_ancestors(&new) {
+            self.register_folder(req, &p, &actor).await?;
+        }
+
+        // Files in the subtree.
+        let mut moved_files = 0u64;
+        for id in req.storage_list(META_PREFIX).await? {
+            let Some(mut entry) = self.load_entry(req, &id).await? else { continue };
+            if !folder_in_subtree(&entry.folder, &old) {
+                continue;
+            }
+            let from = entry.folder.clone();
+            entry.folder = remap(&entry.folder);
+            entry.updated_at = now_rfc3339();
+            req.storage_put(&StorageEntry { key: format!("{META_PREFIX}{id}"), value: serde_json::to_vec(&entry)? })
+                .await?;
+            self.record_move(req, &id, &entry.name, &actor, &from, &entry.folder).await?;
+            moved_files += 1;
+        }
+
+        let mut data = Map::new();
+        data.insert("moved_files".into(), Value::from(moved_files));
+        Ok(Some(Response::data_response(Some(data))))
+    }
+
+    pub async fn handle_folder_delete(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let path = normalize_folder(&get_str(req, "path"))?;
+        if path.is_empty() {
+            return Err(bv_error_string!("path is required"));
+        }
+        let existing = self.collect_folders(req).await?;
+        if !existing.contains(&path) {
+            return Err(bv_error_string!("folder {path} not found"));
+        }
+        // Refuse rather than cascade: deleting a folder must never delete files.
+        if existing.iter().any(|f| f != &path && folder_in_subtree(f, &path)) {
+            return Err(bv_error_string!("folder {path} has subfolders; delete or move them first"));
+        }
+        for id in req.storage_list(META_PREFIX).await? {
+            if let Some(entry) = self.load_entry(req, &id).await? {
+                if entry.folder == path {
+                    return Err(bv_error_string!("folder {path} still contains files; move or delete them first"));
+                }
+            }
+        }
+        req.storage_delete(&folder_key(&path)).await?;
+        Ok(None)
+    }
+
+    pub async fn handle_file_move(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let id = get_str(req, "id");
+        let dest = normalize_folder(&get_str(req, "folder"))?;
+        let mut entry =
+            self.load_entry(req, &id).await?.ok_or_else(|| RvError::ErrString(format!("file {id} not found")))?;
+        if entry.folder != dest {
+            let from = entry.folder.clone();
+            entry.folder = dest.clone();
+            entry.updated_at = now_rfc3339();
+            req.storage_put(&StorageEntry { key: format!("{META_PREFIX}{id}"), value: serde_json::to_vec(&entry)? })
+                .await?;
+            let actor = crate::kernel_api::identity::caller_audit_actor(req);
+            self.record_move(req, &id, &entry.name, &actor, &from, &dest).await?;
+        }
+        let mut data = Map::new();
+        data.insert("id".into(), Value::String(id));
+        data.insert("folder".into(), Value::String(dest));
+        Ok(Some(Response::data_response(Some(data))))
+    }
+
+    /// Per-file history + admin audit record for a folder move.
+    async fn record_move(
+        &self,
+        req: &mut Request,
+        id: &str,
+        name: &str,
+        actor: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), RvError> {
+        let hist = FileHistoryEntry {
+            ts: now_rfc3339(),
+            user: caller_username(req),
+            op: "move".to_string(),
+            changed_fields: vec!["folder".to_string()],
+        };
+        let hist_key = format!("{HIST_PREFIX}{id}/{}", hist_seq());
+        req.storage_put(&StorageEntry { key: hist_key, value: serde_json::to_vec(&hist)? }).await?;
+        record_file_audit(&self.core.clone(), actor, "move", id, name, &format!("folder '{from}' -> '{to}'")).await;
+        Ok(())
     }
 
     pub async fn handle_noop(&self, _backend: &dyn Backend, _req: &mut Request) -> Result<Option<Response>, RvError> {
@@ -2140,6 +2507,39 @@ mod tests {
         let mut changed = diff_field_names(Some(&old), &new);
         changed.sort();
         assert_eq!(changed, vec!["name", "notes", "tags"]);
+    }
+
+    #[test]
+    fn normalize_folder_accepts_and_canonicalises() {
+        assert_eq!(normalize_folder("").unwrap(), "");
+        assert_eq!(normalize_folder(" / ").unwrap(), "");
+        assert_eq!(normalize_folder("/infra/prod/").unwrap(), "infra/prod");
+        assert_eq!(normalize_folder("a / b").unwrap(), "a/b");
+    }
+
+    #[test]
+    fn normalize_folder_rejects_bad_paths() {
+        for bad in ["a//b", "a/../b", "..", "a/./b", "a\\b", "a/\u{0007}b"] {
+            assert!(normalize_folder(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert!(normalize_folder(&"x/".repeat(MAX_FOLDER_DEPTH + 1)).is_err());
+        assert!(normalize_folder(&"y".repeat(MAX_FOLDER_SEGMENT_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn folder_subtree_and_ancestors() {
+        assert_eq!(folder_with_ancestors("a/b/c"), vec!["a", "a/b", "a/b/c"]);
+        assert!(folder_in_subtree("a/b", "a"));
+        assert!(folder_in_subtree("a", "a"));
+        assert!(!folder_in_subtree("ab", "a"), "prefix without separator is a sibling");
+        assert!(!folder_in_subtree("", "a"));
+    }
+
+    #[test]
+    fn diff_field_names_flags_folder_move() {
+        let old = FileEntry { folder: "a".into(), ..Default::default() };
+        let new = FileEntry { folder: "b".into(), ..Default::default() };
+        assert_eq!(diff_field_names(Some(&old), &new), vec!["folder"]);
     }
 
     #[test]

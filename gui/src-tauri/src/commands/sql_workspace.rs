@@ -187,6 +187,7 @@ pub async fn sql_session_open(
     } else {
         spawn_own_session_window(&app, &state, descriptor, &layout_prefs).await?
     };
+    super::connect::record_connection(&state, &resource, &profile, "sql").await;
     log::info!(
         target: "audit",
         "session.open: resource={resource} protocol=sql profile={profile} mount={mount} token={token} window={window_label}"

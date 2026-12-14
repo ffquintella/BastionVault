@@ -665,6 +665,7 @@ impl RdpTask {
         if let Err(e) = written {
             log::warn!(target: "security", "connect.agent.rdp.act could not be written to the audit log: {e}");
         }
+        crate::record_agent_connection(&self.who, &self.resource, &self.profile_id, "rdp", &self.binding).await;
 
         let mut data = Map::new();
         data.insert("session_id".into(), Value::String(self.session_id.clone()));

@@ -63,6 +63,16 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### Files: folders
+
+- **Organise files into folders: create, rename and delete folders, and move files between them, from the Files page** (T600, S14)
+  -- New `folder` field on a file (a slash path such as `infra/prod`, at most 10 levels; files stored before this stay at the root) and new routes `GET|POST files/folders`, `POST files/folders/rename`, `POST files/folders/delete` and `POST files/<id>/move` (metadata only: content, versions and sync targets are untouched). A folder exists while a file names it or after you create it; deleting is refused while it holds files or subfolders, so no file is ever deleted with a folder. Renaming moves the whole subtree. Folders are labels only: ownership, sharing and policies still apply per file (`files/files/<id>`), so a share does not expose a folder's other files, and a move is recorded in the file's history and the admin audit. The Files page gains a folder tree with counts, New Folder, Rename and Delete, a Move action, drag a row onto a folder, and a Folder field on upload and edit; a token that cannot list folders still sees the folders its files imply.
+
+#### Resource connection history
+
+- **Record every connection to a resource, whatever its type, in the resource's History tab with who connected and when** (T599, S2)
+  -- New `POST resources/resources/<name>/connections` (`profile_id`, `protocol`) appends a `connect` entry using the authenticated caller, never a client-supplied name; `connect` entries carry the optional new fields `profile` and `protocol`, absent on older entries. The desktop app calls it when an SSH, RDP, SFTP, SMB, web or SQL session opens (SQL sessions were not recorded before), and the History tab now reads "Change and connection history". The `recent_sessions` stamp no longer adds a history entry of its own, so a connection appears once. Sessions a paired AI assistant (MCP) runs through `bv_resource_ssh_exec`, `bv_resource_web_fetch`, `bv_resource_rdp_act` and `bv_resource_sql_query` are recorded too, as the operator who delegated them with the assistant's name in the new `via` field (one entry per call). A caller needs `update` on that path to be recorded; a refusal is logged and does not stop the session.
+
 #### MCP: RDP on desktop resources
 
 - **Add the MCP tool `bv_resource_rdp_act` and its route `POST resources/v2/connect/agent/rdp/act`: a paired AI assistant applies up to 16 confirmed input actions to a desktop resource and gets one PNG screenshot back, through the `rdp-agent` worker plugin, which receives the profile's password only for the address the vault checked** (T138, S111)

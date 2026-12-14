@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { Layout } from "../components/Layout";
 import {
   Button,
@@ -17,6 +17,13 @@ import * as api from "../lib/api";
 import { extractError } from "../lib/error";
 import { useNamespaceStore } from "../stores/namespaceStore";
 import { TargetPicker } from "../components/ui/TargetPicker";
+import {
+  FileFolderTree,
+  FILE_DRAG_TYPE,
+  folderAncestors,
+  folderLeaf,
+  inFolderSubtree,
+} from "../components/FileFolderTree";
 
 function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -47,6 +54,55 @@ export function FilesPage() {
   const [initialDropFile, setInitialDropFile] = useState<File | null>(null);
   const [pageDragOver, setPageDragOver] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<FileMeta | null>(null);
+  // Folder view. `null` = every file, `""` = files with no folder.
+  const [serverFolders, setServerFolders] = useState<string[]>([]);
+  const [currentFolder, setCurrentFolder] = useState<string | null>(null);
+  const [moving, setMoving] = useState<FileMeta | null>(null);
+  const [folderDialog, setFolderDialog] = useState<
+    "new" | "rename" | "delete" | null
+  >(null);
+
+  // Union of the server's list and what the loaded files imply, so the
+  // tree still works for a caller who may not list folders.
+  const folders = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of serverFolders) folderAncestors(f).forEach((p) => set.add(p));
+    for (const m of metas)
+      folderAncestors(m.folder ?? "").forEach((p) => set.add(p));
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [serverFolders, metas]);
+
+  const counts = useMemo(() => {
+    const c: Record<string, number> = {};
+    for (const m of metas) c[m.folder ?? ""] = (c[m.folder ?? ""] ?? 0) + 1;
+    return c;
+  }, [metas]);
+
+  const shownMetas = useMemo(
+    () =>
+      currentFolder === null
+        ? metas
+        : metas.filter((m) => (m.folder ?? "") === currentFolder),
+    [metas, currentFolder],
+  );
+
+  async function refreshFolders() {
+    try {
+      setServerFolders(await api.listFileFolders());
+    } catch {
+      /* not permitted: the tree falls back to the folders the files imply */
+    }
+  }
+
+  async function doMove(id: string, folder: string) {
+    try {
+      await api.moveFile(id, folder);
+      toast("success", folder ? `Moved to ${folder}` : "Moved to root");
+      await refresh();
+    } catch (e) {
+      toast("error", extractError(e));
+    }
+  }
 
   async function loadMetas(ids: string[]): Promise<FileMeta[]> {
     const loaded: FileMeta[] = [];
@@ -62,6 +118,7 @@ export function FilesPage() {
   }
 
   async function refresh() {
+    void refreshFolders();
     try {
       const result = await api.listFiles();
       setMetas(await loadMetas(result.ids));
@@ -149,15 +206,24 @@ export function FilesPage() {
       >
         <div className="flex items-center justify-between">
           <h1 className="text-2xl font-semibold">Files</h1>
-          <Button
-            size="sm"
-            onClick={() => {
-              setInitialDropFile(null);
-              setShowUpload(true);
-            }}
-          >
-            Upload File
-          </Button>
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => setFolderDialog("new")}
+            >
+              New Folder
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                setInitialDropFile(null);
+                setShowUpload(true);
+              }}
+            >
+              Upload File
+            </Button>
+          </div>
         </div>
 
         {pageDragOver && (
@@ -168,7 +234,49 @@ export function FilesPage() {
           </div>
         )}
 
-        <Card title={sharedOnly ? "Shared with me" : "All Files"}>
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-[16rem_minmax(0,1fr)]">
+        <Card title="Folders">
+          <FileFolderTree
+            folders={folders}
+            counts={counts}
+            total={metas.length}
+            current={currentFolder}
+            onSelect={setCurrentFolder}
+            onDropFile={(id, folder) => {
+              const m = metas.find((x) => x.id === id);
+              if (m && (m.folder ?? "") !== folder) void doMove(id, folder);
+            }}
+          />
+          {currentFolder && (
+            <div className="mt-3 flex gap-2 border-t border-[var(--color-border)] pt-3">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setFolderDialog("rename")}
+              >
+                Rename
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                onClick={() => setFolderDialog("delete")}
+              >
+                Delete
+              </Button>
+            </div>
+          )}
+        </Card>
+        <Card
+          title={
+            sharedOnly
+              ? "Shared with me"
+              : currentFolder === null
+                ? "All Files"
+                : currentFolder === ""
+                  ? "Root"
+                  : currentFolder
+          }
+        >
           {sharedOnly && (
             <p className="mb-3 text-xs text-[var(--color-text-muted)]">
               Listing every file did not succeed for this token — usually
@@ -181,8 +289,24 @@ export function FilesPage() {
               {
                 key: "name",
                 header: "Name",
-                render: (m) =>
-                  m.name ? m.name : <span className="opacity-60">{m.id}</span>,
+                render: (m) => (
+                  <span
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData(FILE_DRAG_TYPE, m.id);
+                      e.dataTransfer.effectAllowed = "move";
+                    }}
+                    title="Drag onto a folder to move"
+                    className="cursor-grab"
+                  >
+                    {m.name ? m.name : <span className="opacity-60">{m.id}</span>}
+                    {currentFolder === null && m.folder && (
+                      <span className="ml-2 text-xs text-[var(--color-text-muted)]">
+                        {m.folder}
+                      </span>
+                    )}
+                  </span>
+                ),
               },
               {
                 key: "mime_type",
@@ -225,6 +349,13 @@ export function FilesPage() {
                     <Button
                       size="sm"
                       variant="secondary"
+                      onClick={() => setMoving(m)}
+                    >
+                      Move
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
                       onClick={() => {
                         setDetailTab("sharing");
                         setSelected(m);
@@ -250,11 +381,16 @@ export function FilesPage() {
                 ),
               },
             ]}
-            data={metas}
+            data={shownMetas}
             rowKey={(m) => m.id}
-            emptyMessage="No files yet. Upload one to get started."
+            emptyMessage={
+              currentFolder === null
+                ? "No files yet. Upload one to get started."
+                : "This folder is empty."
+            }
           />
         </Card>
+        </div>
       </div>
 
       <UploadModal
@@ -269,6 +405,67 @@ export function FilesPage() {
           await refresh();
         }}
         initialFile={initialDropFile}
+        folders={folders}
+        defaultFolder={currentFolder ?? ""}
+      />
+
+      {moving && (
+        <MoveFileModal
+          meta={moving}
+          folders={folders}
+          onClose={() => setMoving(null)}
+          onMove={async (folder) => {
+            const m = moving;
+            setMoving(null);
+            await doMove(m.id, folder);
+          }}
+        />
+      )}
+
+      {(folderDialog === "new" || folderDialog === "rename") && (
+        <FolderNameModal
+          mode={folderDialog}
+          parent={currentFolder ?? ""}
+          onClose={() => setFolderDialog(null)}
+          onSubmit={async (path) => {
+            try {
+              if (folderDialog === "new") {
+                await api.createFileFolder(path);
+                toast("success", `Created ${path}`);
+              } else if (currentFolder) {
+                const n = await api.renameFileFolder(currentFolder, path);
+                toast("success", `Renamed (${n} file${n === 1 ? "" : "s"} moved)`);
+              }
+              setFolderDialog(null);
+              setCurrentFolder(path);
+              await refresh();
+            } catch (e) {
+              toast("error", extractError(e));
+            }
+          }}
+        />
+      )}
+
+      <ConfirmModal
+        open={folderDialog === "delete" && !!currentFolder}
+        onClose={() => setFolderDialog(null)}
+        title="Delete folder?"
+        message={`Folder "${currentFolder ?? ""}" will be removed. Only an empty folder can be deleted; its files are never deleted.`}
+        confirmLabel="Delete"
+        onConfirm={async () => {
+          if (!currentFolder) return;
+          try {
+            await api.deleteFileFolder(currentFolder);
+            toast("success", `Deleted ${currentFolder}`);
+            const parent = folderAncestors(currentFolder).slice(-2, -1)[0];
+            setCurrentFolder(parent ?? null);
+            await refresh();
+          } catch (e) {
+            toast("error", extractError(e));
+          } finally {
+            setFolderDialog(null);
+          }
+        }}
       />
 
       {selected && (
@@ -293,6 +490,7 @@ export function FilesPage() {
       {editing && (
         <EditMetaModal
           meta={editing}
+          folders={folders}
           onClose={() => setEditing(null)}
           onSaved={async () => {
             const id = editing.id;
@@ -334,13 +532,18 @@ function UploadModal({
   onClose,
   onCreated,
   initialFile,
+  folders,
+  defaultFolder,
 }: {
   open: boolean;
   onClose: () => void;
   onCreated: () => void;
   initialFile?: File | null;
+  folders: string[];
+  defaultFolder: string;
 }) {
   const { toast } = useToast();
+  const [folder, setFolder] = useState(defaultFolder);
   const [name, setName] = useState("");
   const [resource, setResource] = useState("");
   const [mimeType, setMimeType] = useState("");
@@ -360,6 +563,7 @@ function UploadModal({
 
   // Prefill from a drag-and-drop initiated outside the modal.
   useEffect(() => {
+    if (open) setFolder(defaultFolder);
     if (open && initialFile) {
       handleFileChoose(initialFile);
     } else if (!open) {
@@ -397,6 +601,7 @@ function UploadModal({
         name,
         contentBase64: toBase64(bytes),
         resource: resource || undefined,
+        folder: folder.trim() || undefined,
         mimeType: mimeType || undefined,
         notes: notes || undefined,
       });
@@ -473,6 +678,18 @@ function UploadModal({
           </div>
         </div>
         <Input label="Name" value={name} onChange={(e) => setName(e.target.value)} />
+        <Input
+          label="Folder (optional)"
+          list="files-folder-options"
+          placeholder="e.g. infra/prod"
+          value={folder}
+          onChange={(e) => setFolder(e.target.value)}
+        />
+        <datalist id="files-folder-options">
+          {folders.map((f) => (
+            <option key={f} value={f} />
+          ))}
+        </datalist>
         <div className="grid grid-cols-2 gap-3">
           <TargetPicker
             kind="resource"
@@ -698,6 +915,7 @@ function InfoTab({ meta, onEdit }: { meta: FileMeta; onEdit: () => void }) {
         </Button>
       </div>
       <Row k="id" v={meta.id} />
+      <Row k="folder" v={meta.folder} />
       <Row k="resource" v={meta.resource} />
       <Row k="mime_type" v={meta.mime_type} />
       <Row k="size" v={fmtBytes(meta.size_bytes)} />
@@ -919,14 +1137,17 @@ function AddSyncTargetModal({
 
 function EditMetaModal({
   meta,
+  folders,
   onClose,
   onSaved,
 }: {
   meta: FileMeta;
+  folders: string[];
   onClose: () => void;
   onSaved: () => void;
 }) {
   const { toast } = useToast();
+  const [folder, setFolder] = useState(meta.folder ?? "");
   const [name, setName] = useState(meta.name);
   const [resource, setResource] = useState(meta.resource);
   const [mimeType, setMimeType] = useState(meta.mime_type);
@@ -959,6 +1180,11 @@ function EditMetaModal({
         tags,
         notes: notes || undefined,
       });
+      // `update` keeps the folder when it is omitted, so a folder change
+      // (including back to the root) goes through the metadata-only move.
+      if (folder.trim() !== (meta.folder ?? "")) {
+        await api.moveFile(meta.id, folder.trim());
+      }
       toast("success", "Details updated");
       onSaved();
     } catch (e) {
@@ -991,6 +1217,18 @@ function EditMetaModal({
           value={name}
           onChange={(e) => setName(e.target.value)}
         />
+        <Input
+          label="Folder (optional)"
+          list="files-folder-options-edit"
+          placeholder="e.g. infra/prod"
+          value={folder}
+          onChange={(e) => setFolder(e.target.value)}
+        />
+        <datalist id="files-folder-options-edit">
+          {folders.map((f) => (
+            <option key={f} value={f} />
+          ))}
+        </datalist>
         <div className="grid grid-cols-2 gap-3">
           <TargetPicker
             kind="resource"
@@ -1015,6 +1253,126 @@ function EditMetaModal({
           onChange={(e) => setNotes(e.target.value)}
         />
       </div>
+    </Modal>
+  );
+}
+
+// ── Folder dialogs ────────────────────────────────────────────────
+
+function MoveFileModal({
+  meta,
+  folders,
+  onClose,
+  onMove,
+}: {
+  meta: FileMeta;
+  folders: string[];
+  onClose: () => void;
+  onMove: (folder: string) => void;
+}) {
+  const [dest, setDest] = useState(meta.folder ?? "");
+  return (
+    <Modal
+      open={true}
+      onClose={onClose}
+      title={`Move ${meta.name || meta.id}`}
+      size="sm"
+      actions={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            onClick={() => onMove(dest)}
+            disabled={dest === (meta.folder ?? "")}
+          >
+            Move
+          </Button>
+        </>
+      }
+    >
+      <label className="block text-sm font-medium text-[var(--color-text-muted)]">
+        Destination folder
+        <select
+          className="mt-1 w-full rounded-lg border border-[var(--color-border)] bg-[var(--color-bg)] px-3 py-2 text-sm"
+          value={dest}
+          onChange={(e) => setDest(e.target.value)}
+        >
+          <option value="">Root (no folder)</option>
+          {folders.map((f) => (
+            <option key={f} value={f}>
+              {f}
+            </option>
+          ))}
+        </select>
+      </label>
+    </Modal>
+  );
+}
+
+function FolderNameModal({
+  mode,
+  parent,
+  onClose,
+  onSubmit,
+}: {
+  mode: "new" | "rename";
+  /** Currently selected folder; "" when none / root. */
+  parent: string;
+  onClose: () => void;
+  onSubmit: (path: string) => void | Promise<void>;
+}) {
+  // New: a name (or a/b path) created under the selected folder.
+  // Rename: the full new path of the selected folder.
+  const [text, setText] = useState(mode === "rename" ? parent : "");
+  const [busy, setBusy] = useState(false);
+  const full =
+    mode === "new"
+      ? [parent, text.trim().replace(/^\/+|\/+$/g, "")].filter(Boolean).join("/")
+      : text.trim().replace(/^\/+|\/+$/g, "");
+  // A folder cannot be renamed onto itself or into its own subtree.
+  const invalid =
+    !full || (mode === "rename" && inFolderSubtree(full, parent));
+
+  async function go() {
+    setBusy(true);
+    try {
+      await onSubmit(full);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={true}
+      onClose={onClose}
+      title={mode === "new" ? "New folder" : `Rename ${folderLeaf(parent)}`}
+      size="sm"
+      actions={
+        <>
+          <Button variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button onClick={go} disabled={busy || invalid}>
+            {mode === "new" ? "Create" : "Rename"}
+          </Button>
+        </>
+      }
+    >
+      <Input
+        label={mode === "new" ? "Folder name" : "New path"}
+        value={text}
+        placeholder={mode === "new" ? "e.g. certificates" : undefined}
+        onChange={(e) => setText(e.target.value)}
+        hint={
+          mode === "new"
+            ? parent
+              ? `Created inside ${parent}. Use a/b to create nested folders.`
+              : "Created at the top level. Use a/b to create nested folders."
+            : "Changing the path moves the folder with its subfolders and files."
+        }
+      />
     </Modal>
   );
 }

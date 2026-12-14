@@ -3819,12 +3819,35 @@ pub(super) async fn record_recent_session(
         recent.truncate(RECENT_SESSIONS_CAP);
     }
     meta.insert("recent_sessions".into(), Value::Array(recent));
+    record_connection(
+        state,
+        resource_name,
+        profile.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+        protocol.as_str(),
+    )
+    .await;
     let path = format!("{RESOURCE_MOUNT}resources/{resource_name}");
     let _ = make_request(state, Operation::Write, path, Some(meta)).await.map_err(|e| {
         log::warn!("resource-connect: record_recent_session for `{resource_name}` failed: {e:?}");
         e
     });
     Ok(())
+}
+
+/// Record a connection in the resource's history (who + when, from the
+/// caller's token). Best-effort like `record_recent_session`: the session is
+/// already up, so a failed write is logged and not surfaced.
+pub(crate) async fn record_connection(
+    state: &State<'_, AppState>,
+    resource_name: &str,
+    profile_id: &str,
+    protocol: &str,
+) {
+    let body = serde_json::json!({ "profile_id": profile_id, "protocol": protocol });
+    let path = format!("{RESOURCE_MOUNT}resources/{resource_name}/connections");
+    if let Err(e) = make_request(state, Operation::Write, path, body.as_object().cloned()).await {
+        log::warn!("resource-connect: connection log for `{resource_name}` failed: {e:?}");
+    }
 }
 
 pub(crate) fn now_rfc3339() -> String {
