@@ -44,9 +44,19 @@ fn parse_pem(pem: &str) -> Result<Vec<CertificateDer<'static>>, DynamicError> {
     Ok(certs)
 }
 
+/// The `ring` provider. rustls deprecated `ring::default_provider` in 0.23.48
+/// because the ring backend has no post-quantum key exchange. That is accepted
+/// here on purpose: these connectors talk to operator-run database hosts, and
+/// the alternative provider (`aws_lc_rs`) is excluded from this crate to keep
+/// `aws-lc-sys` out of its dependency graph (see Cargo.toml).
+#[allow(deprecated)]
+fn ring_provider() -> CryptoProvider {
+    ring::default_provider()
+}
+
 /// The rustls client configuration for `policy`.
 pub fn client_config(policy: &TlsPolicy, system: RootSource) -> Result<Arc<ClientConfig>, DynamicError> {
-    let provider = Arc::new(ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| DynamicError::invalid("tls", e.to_string()))?;
