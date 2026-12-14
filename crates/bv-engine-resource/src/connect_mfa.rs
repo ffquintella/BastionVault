@@ -444,7 +444,7 @@ pub fn caller_principal(req: &Request) -> Result<(String, String), RvError> {
             "mfa_unavailable: this connection profile requires MFA re-validation, which is only \
              available to userpass principals (they are the only ones with a TOTP \
              key or security key on file). Connect with a userpass token, or clear \
-             `require_mfa` on the profile."
+             `require_mfa` and the `sql.step_up` capabilities on the profile."
         ));
     }
     Ok((mount.to_string(), username.to_lowercase()))
@@ -935,7 +935,8 @@ impl super::ResourceBackendInner {
                 403,
                 "mfa_unavailable: this connection profile requires MFA re-validation, but you have no \
                  second factor enrolled. Enrol a TOTP key or a security key on your \
-                 account, or ask an administrator to clear `require_mfa` on the profile."
+                 account, or ask an administrator to clear `require_mfa` and the \
+                 `sql.step_up` capabilities on the profile."
             ));
         }
         data.insert("methods".into(), methods);
