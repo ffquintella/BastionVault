@@ -229,6 +229,109 @@ pub struct SqlCredential {
     pub endpoint: String,
     pub username: String,
     pub password: Zeroizing<String>,
+    /// `"direct"` or `"rustion"` from an ABI 1.6 host; empty from an older
+    /// one (which only ever releases direct).
+    pub transport: String,
+    /// The Rustion SQL relay to dial instead of `endpoint` (ABI 1.6, T598).
+    /// Then `username` is the relay's ticket login and `password` the
+    /// single-use ticket; the database password never reaches the plugin.
+    pub relay: Option<SqlRelay>,
+}
+
+/// Where a relayed SQL session dials (features/sql-browser.md §6.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlRelay {
+    pub host: String,
+    pub port: u16,
+    /// How to authenticate the relay listener.
+    pub tls: SqlRelayTls,
+    pub session_id: String,
+    pub bastion_id: String,
+    pub bastion_name: String,
+    pub recording_id: String,
+    pub expires_at: String,
+}
+
+/// The relay listener's authentication. Never "encrypt only": the ticket
+/// is a bearer credential for the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SqlRelayTls {
+    /// Accept exactly this certificate (PEM), the instance's pinned leaf.
+    Pinned { cert_pem: String },
+    /// Verify the chain against the trust store and the name.
+    VerifyFull { server_name: String },
+}
+
+/// Read a `relay` block strictly: a host, a non-zero port and a known TLS
+/// form, or the whole release is refused (`bad_reply`).
+fn parse_sql_relay(v: &Value) -> Result<SqlRelay, HostCallError> {
+    let bad = |m: &str| HostCallError::local("bad_reply", m);
+    let text = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+    let host = text("host");
+    let port = v.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p != 0);
+    let (Some(port), false) = (port, host.is_empty()) else {
+        return Err(bad("the relay names no listener"));
+    };
+    let tls = v.get("tls").ok_or_else(|| bad("the relay names no TLS"))?;
+    let tls = match tls.get("mode").and_then(Value::as_str) {
+        Some("pinned") => match tls.get("cert_pem").and_then(Value::as_str) {
+            Some(pem) if pem.contains("-----BEGIN CERTIFICATE-----") => SqlRelayTls::Pinned { cert_pem: pem.into() },
+            _ => return Err(bad("the relay's pinned certificate is missing")),
+        },
+        Some("verify-full") => match tls.get("server_name").and_then(Value::as_str) {
+            Some(n) if !n.is_empty() => SqlRelayTls::VerifyFull { server_name: n.into() },
+            _ => return Err(bad("the relay's TLS server name is missing")),
+        },
+        _ => return Err(bad("the relay's TLS mode is unknown")),
+    };
+    Ok(SqlRelay {
+        host,
+        port,
+        tls,
+        session_id: text("session_id"),
+        bastion_id: text("bastion_id"),
+        bastion_name: text("bastion_name"),
+        recording_id: text("recording_id"),
+        expires_at: text("expires_at"),
+    })
+}
+
+/// Read a `resource_sql_credential` reply. The password (or ticket) is moved
+/// out, and every other string of the reply is wiped. A `rustion` reply
+/// without a well-formed `relay` block is refused, never dialled direct.
+pub fn parse_sql_credential(mut v: Value) -> Result<SqlCredential, HostCallError> {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).unwrap_or_default();
+    let transport = text(&v, "transport");
+    let relay = match (transport.as_str(), v.get("relay")) {
+        ("rustion", Some(r)) => parse_sql_relay(r).map(Some),
+        ("rustion", None) => Err(HostCallError::local("bad_reply", "a relayed release names no relay")),
+        ("" | "direct", None) => Ok(None),
+        _ => Err(HostCallError::local("bad_reply", "unknown transport in the release")),
+    };
+    let cred = match (relay, v.get_mut("password").map(Value::take)) {
+        (Ok(relay), Some(Value::String(p))) => Ok(SqlCredential {
+            resource: text(&v, "resource"),
+            profile: text(&v, "profile"),
+            secret_id: text(&v, "secret_id"),
+            endpoint: text(&v, "endpoint"),
+            username: text(&v, "username"),
+            password: Zeroizing::new(p),
+            transport,
+            relay,
+        }),
+        (Err(e), Some(mut p)) => {
+            scrub(&mut p);
+            Err(e)
+        }
+        (Err(e), None) => Err(e),
+        (Ok(_), Some(mut other)) => {
+            scrub(&mut other);
+            Err(HostCallError::local("bad_reply", "release has no password"))
+        }
+        (Ok(_), None) => Err(HostCallError::local("bad_reply", "release has no password")),
+    };
+    scrub(&mut v);
+    cred
 }
 
 impl std::fmt::Debug for SqlCredential {
@@ -240,6 +343,8 @@ impl std::fmt::Debug for SqlCredential {
             .field("endpoint", &self.endpoint)
             .field("username", &self.username)
             .field("password", &"<redacted>")
+            .field("transport", &self.transport)
+            .field("relay", &self.relay)
             .finish()
     }
 }
@@ -362,28 +467,28 @@ impl ProcessHost {
         profile: &str,
         session_ref: &str,
     ) -> Result<SqlCredential, HostCallError> {
-        let mut v = self.call(
+        let v = self.call(
             "resource_sql_credential",
             json!({"resource": resource, "profile": profile, "session_ref": session_ref}),
         )?;
-        let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string).unwrap_or_default();
-        let cred = match v.get_mut("password").map(Value::take) {
-            Some(Value::String(p)) => Ok(SqlCredential {
-                resource: text(&v, "resource"),
-                profile: text(&v, "profile"),
-                secret_id: text(&v, "secret_id"),
-                endpoint: text(&v, "endpoint"),
-                username: text(&v, "username"),
-                password: Zeroizing::new(p),
-            }),
-            Some(mut other) => {
-                scrub(&mut other);
-                Err(HostCallError::local("bad_reply", "release has no password"))
-            }
-            None => Err(HostCallError::local("bad_reply", "release has no password")),
-        };
-        scrub(&mut v);
-        cred
+        parse_sql_credential(v)
+    }
+
+    /// [`Self::resource_sql_credential`] naming the database the session
+    /// opens (ABI 1.6): the host seals it for a Rustion relay session, whose
+    /// bastion opens the upstream itself.
+    pub fn resource_sql_credential_for_catalog(
+        &self,
+        resource: &str,
+        profile: &str,
+        session_ref: &str,
+        catalog: &str,
+    ) -> Result<SqlCredential, HostCallError> {
+        let v = self.call(
+            "resource_sql_credential",
+            json!({"resource": resource, "profile": profile, "session_ref": session_ref, "catalog": catalog}),
+        )?;
+        parse_sql_credential(v)
     }
 
     /// Burn a connect-MFA ticket for `(resource, profile)` (`sql_gate`).

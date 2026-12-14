@@ -318,3 +318,47 @@ fn the_objects_parameter_is_strict() {
     assert_eq!(parse_objects_param(&enough).unwrap().len(), MAX_PRIVILEGE_OBJECTS);
     assert!((MAX_PRIVILEGE_OBJECTS + 2) * SqlCapability::ALL.len() <= crate::kernel_api::policy::SQL_MAX_CHECKS);
 }
+
+/// `sql.rustion` (T598): absent is today's behaviour (read-old), the two
+/// flags parse strictly, and a profile that requires Rustion may not turn
+/// recording off.
+#[test]
+fn the_rustion_block_parses_strictly_and_never_unrecords_a_relay() {
+    let old = parse_sql_profile(&profile(minimal_sql()), SqlEngine::Postgresql).unwrap();
+    assert_eq!(old.rustion, SqlRustion::default(), "a profile saved before the block is direct, unrecorded");
+    assert!(!old.rustion.via_rustion());
+
+    let with = |rustion: Value| {
+        let mut sql = minimal_sql();
+        sql["rustion"] = rustion;
+        parse_sql_profile(&profile(sql), SqlEngine::Postgresql)
+    };
+    assert_eq!(with(Value::Null).unwrap().rustion, SqlRustion::default());
+    assert_eq!(with(json!({})).unwrap().rustion, SqlRustion::default());
+    let required = with(json!({"required": true, "record": true})).unwrap().rustion;
+    assert_eq!(required, SqlRustion { required: true, record: true });
+    assert!(required.via_rustion());
+    // Recording only exists on Rustion: a recorded profile goes through it.
+    let recorded = with(json!({"record": true})).unwrap().rustion;
+    assert_eq!(recorded, SqlRustion { required: false, record: true });
+    assert!(recorded.via_rustion(), "a recorded profile is never dialled direct");
+
+    for bad in [
+        json!({"required": true}),
+        json!({"required": true, "record": false}),
+        json!({"required": "yes"}),
+        json!({"record": 1}),
+        json!({"required": true, "record": true, "bastions": ["b1"]}),
+        json!(true),
+        json!(["required"]),
+    ] {
+        assert_eq!(code(with(bad.clone())), reason::INVALID_PROFILE, "{bad}");
+    }
+
+    // The plugin's view carries the block (write-new is the GUI's; the
+    // server only reads and reports it).
+    let p = with(json!({"required": true, "record": true})).unwrap();
+    let ep = SqlEndpoint { host: "db1".into(), port: 5432 };
+    assert_eq!(profile_view(&p, &ep)["rustion"], json!({"required": true, "record": true}));
+    assert_eq!(profile_view(&old, &ep)["rustion"], json!({"required": false, "record": false}));
+}

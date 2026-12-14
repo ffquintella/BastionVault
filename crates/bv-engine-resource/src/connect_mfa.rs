@@ -1350,6 +1350,7 @@ mod tests {
             require_mfa: false,
             step_up: vec![SqlCapability::Drop, SqlCapability::Script],
             credential_source: crate::sql_profile::SqlCredentialSource::Secret { secret_id: "s".into() },
+            rustion: Default::default(),
         };
         assert!(require_step_up(&profile, "sql_drop").is_ok());
         assert!(require_step_up(&profile, "sql_drop,sql_script").is_ok());

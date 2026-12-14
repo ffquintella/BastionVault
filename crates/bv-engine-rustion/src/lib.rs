@@ -211,6 +211,7 @@ fn tier_doc_to_map(
     m
 }
 pub mod session;
+pub mod sql_relay;
 pub mod store;
 pub mod webhook_verify;
 
@@ -352,6 +353,7 @@ impl RustionBackend {
         let h_master_rotate = self.inner.clone();
         let h_session_open = self.inner.clone();
         let h_session_open_v2 = self.inner.clone();
+        let h_sql_relay_status = self.inner.clone();
         let h_deployment_id = self.inner.clone();
         let h_session_renew = self.inner.clone();
         let h_session_kill = self.inner.clone();
@@ -783,6 +785,15 @@ impl RustionBackend {
                         {op: Operation::Write, handler: h_session_open_v2.handle_session_open_v2}
                     ],
                     help: "Connect-only Rustion session open. Enforces a `connect` capability on the resource and resolves secret-kind credentials server-side so the caller never needs read access to the credential."
+                },
+                {
+                    // GET rustion/v2/sql-relay/status — which bastions relay
+                    // SQL sessions, per engine (features/sql-browser.md §6.6).
+                    pattern: r"v2/sql-relay/status$",
+                    operations: [
+                        {op: Operation::Read, handler: h_sql_relay_status.handle_sql_relay_status}
+                    ],
+                    help: "Per enrolled bastion: whether it is routable and which engines its database relay advertises (`sql_relay` v1), read fresh from /v1/authorities/self. Informational: a SQL open re-reads the capability."
                 },
                 {
                     // GET rustion/recordings — list known recordings.
@@ -1432,6 +1443,18 @@ impl RustionBackendInner {
 
     // ─── Health ─────────────────────────────────────────────────────
 
+    /// `GET rustion/v2/sql-relay/status` ([`sql_relay::status`]).
+    pub async fn handle_sql_relay_status(
+        &self,
+        _b: &dyn Backend,
+        _req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let store = self.resolve_store()?;
+        let master_store = self.resolve_master_store()?;
+        let status = sql_relay::status(&store, &master_store).await?;
+        Ok(Some(Response::data_response(status.as_object().cloned())))
+    }
+
     pub async fn handle_health_all(&self, _b: &dyn Backend, _req: &mut Request) -> Result<Option<Response>, RvError> {
         let store = self.resolve_store()?;
         let ids = store.list_target_ids().await?;
@@ -1874,16 +1897,10 @@ impl RustionBackendInner {
         // `random` group and audit can attribute the choice to the group.
         let mut resolved_bastion_group: Option<String> = None;
         let mut group_shuffle = false;
-        if !effective.bastions.is_empty() {
-            effective_bastions = Some(effective.bastions.clone());
-        } else if let Some(ref group_name) = effective.bastion_group {
-            if let Some(grp) = policy_store.get_group(group_name).await? {
-                if !grp.members.is_empty() {
-                    effective_bastions = Some(grp.members.clone());
-                    resolved_bastion_group = Some(grp.name.clone());
-                    group_shuffle = matches!(grp.selection, policy::Selection::Random);
-                }
-            }
+        if let Some((list, group, shuffle)) = sql_relay::policy_bastions(&policy_store, &effective).await? {
+            effective_bastions = Some(list);
+            resolved_bastion_group = group;
+            group_shuffle = shuffle;
         }
 
         // rustion-required: refuse to open if no bastion is reachable.
@@ -1949,6 +1966,7 @@ impl RustionBackendInner {
             bastion_shuffle: group_shuffle,
             exec_command: exec.clone(),
             rdp_agent_binding: form.rdp_agent_binding().map(str::to_string),
+            sql_relay: None,
         };
 
         // Operator context from the calling token's metadata. Source-IP

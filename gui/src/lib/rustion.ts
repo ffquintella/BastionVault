@@ -168,6 +168,27 @@ export const rustionTargetRefreshListeners = (id: string) =>
 export const rustionTargetHealthAll = () =>
   invoke<RustionTargetHealth[]>("rustion_target_health_all");
 
+/** One Rustion instance's SQL-relay standing (`GET rustion/v2/sql-relay/status`). */
+export interface RustionSqlRelayBastion {
+  bastion_id: string;
+  bastion_name: string;
+  enabled: boolean;
+  routable: boolean;
+  sql_relay: boolean;
+  /** Engines this instance advertises a relay for. */
+  engines: string[];
+  reason: string | null;
+}
+
+export interface RustionSqlRelayStatus {
+  /** Engines the vault can relay: postgresql, mysql, mariadb, mssql. */
+  engines: string[];
+  bastions: RustionSqlRelayBastion[];
+}
+
+export const rustionSqlRelayStatus = () =>
+  invoke<RustionSqlRelayStatus>("rustion_sql_relay_status");
+
 /** Pass `id` for a single-target test; omit to force a full sweep. */
 export const rustionTargetProbe = (id?: string) =>
   invoke<RustionTargetProbeResult>("rustion_target_probe", { id: id ?? null });

@@ -116,6 +116,76 @@ pub struct SessionOpenRequest {
     /// Never set together with `exec_command`.
     #[serde(default)]
     pub rdp_agent_binding: Option<String>,
+
+    /// `Some(upstream)` for a SQL relay open (`features/sql-browser.md`
+    /// §6.6, T598): the envelope seals the upstream's database and TLS in
+    /// `credential.extra`, only bastions that advertise `sql_relay` for
+    /// `target_protocol` are tried, and the open is refused unless the
+    /// bastion echoes the engine as its `protocol`. Never set from a request
+    /// body: only the vault's own SQL host builds one ([`crate::sql_relay`]).
+    #[serde(skip)]
+    pub sql_relay: Option<envelope::SqlRelayExtra>,
+}
+
+/// How the SQL client authenticates the bastion's database listener. The
+/// ticket is a bearer credential for one session, so the listener is never
+/// dialled unauthenticated.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum SqlRelayTls {
+    /// The target record pins the instance's TLS leaf
+    /// (`tls_pinned_cert_pem`), which the relay contract says the database
+    /// listener reuses: the client accepts exactly that certificate.
+    Pinned { cert_pem: String },
+    /// No pin on record: the chain is verified against the client's trust
+    /// store and the name against `server_name`.
+    VerifyFull { server_name: String },
+}
+
+/// Where the vault's SQL plugin dials to present a SQL relay ticket.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SqlDial {
+    pub host: String,
+    pub port: u16,
+    pub tls: SqlRelayTls,
+}
+
+/// The relay contract's ticket login name: the client presents the ticket
+/// as the password of this fixed user.
+pub const SQL_RELAY_TICKET_USER: &str = "bv-ticket";
+
+/// Whether an `/v1/authorities/self` body advertises the SQL relay for
+/// `engine`: an explicit `sql_relay: {"v": 1, "engines": [...]}` naming it.
+/// Anything else (no object, another version, the engine missing, a bare
+/// `"sql_relay"` string in `capabilities` without the object) is "not
+/// supported", never inferred.
+pub fn advertises_sql_relay(body: &serde_json::Value, engine: &str) -> bool {
+    let Some(relay) = body.get("sql_relay").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    relay.get("v").and_then(serde_json::Value::as_u64) == Some(1)
+        && relay
+            .get("engines")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|engines| engines.iter().any(|e| e.as_str() == Some(engine)))
+}
+
+/// The engines an `/v1/authorities/self` body advertises for the SQL relay
+/// (empty when it does not advertise contract v1).
+pub fn sql_relay_engines(body: &serde_json::Value) -> Vec<String> {
+    envelope::SQL_RELAY_ENGINES.iter().filter(|e| advertises_sql_relay(body, e)).map(|e| e.to_string()).collect()
+}
+
+/// The TLS a SQL client requires at a bastion's database listener, from the
+/// target record: its pinned instance certificate, else full verification
+/// of `dial_host`.
+pub fn sql_relay_tls(target: &RustionTarget, dial_host: &str) -> SqlRelayTls {
+    let pem = target.tls_pinned_cert_pem.trim();
+    if pem.is_empty() {
+        SqlRelayTls::VerifyFull { server_name: dial_host.trim_start_matches('[').trim_end_matches(']').to_string() }
+    } else {
+        SqlRelayTls::Pinned { cert_pem: pem.to_string() }
+    }
 }
 
 /// Where the vault's RDP worker dials to present an agent RDP ticket: the
@@ -185,6 +255,9 @@ pub struct SessionOpenResponse {
     /// For an agent RDP open: where the worker dials and which TLS leaf it
     /// requires there.
     pub rdp_dial: Option<RdpDial>,
+    /// For a SQL relay open: the bastion's database listener and how to
+    /// authenticate it.
+    pub sql_dial: Option<SqlDial>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -227,6 +300,19 @@ pub enum SessionOpenError {
         if *killed { "ended" } else { "left to expire (the kill was refused)" }
     )]
     RdpAgentKindNotEchoed { bastion_name: String, session_id: String, killed: bool },
+    /// SQL relay: no candidate could take one — none advertises `sql_relay`
+    /// for the engine on `GET /v1/authorities/self`, or answered the
+    /// capability read. Nothing was posted.
+    #[error("no candidate bastion can relay a SQL session for this engine — see `attempts`")]
+    SqlRelayUnavailable { attempts: Vec<AttemptOutcome> },
+    /// SQL relay: the bastion opened a session but did not echo the engine as
+    /// its `protocol`. The session was ended with a `kill` envelope; its
+    /// ticket is never handed out.
+    #[error(
+        "bastion `{bastion_name}` answered the SQL relay open with protocol `{echoed}`; session {session_id} was {}",
+        if *killed { "ended" } else { "left to expire (the kill was refused)" }
+    )]
+    SqlRelayProtocolNotEchoed { bastion_name: String, session_id: String, echoed: String, killed: bool },
     /// The envelope would exceed the bastion's cap, or the exec form breaks
     /// one of its open rules; nothing was posted.
     #[error("{0}")]
@@ -408,6 +494,7 @@ pub(crate) async fn open_on_candidates(
     let mut tried_ids: Vec<String> = Vec::new();
     let exec = request.exec_command.as_deref();
     let rdp_agent = request.rdp_agent_binding.is_some();
+    let sql_relay = request.sql_relay.is_some();
     let mut posted = false;
 
     for target in candidates {
@@ -472,6 +559,26 @@ pub(crate) async fn open_on_candidates(
                 }
                 Err(e) => {
                     attempts.push(attempt(format!("rdp_agent_capability_unreadable: {e}")));
+                    continue;
+                }
+            }
+        }
+        // SQL relay: only a bastion that advertises the relay for this
+        // engine is posted to. An older Rustion has no `sql_relay` object
+        // and is skipped, never guessed at.
+        if sql_relay {
+            match fetch_capabilities(&client, target, authority).await {
+                Ok(body) if advertises_sql_relay(&body, &request.target_protocol) => {}
+                Ok(_) => {
+                    attempts.push(attempt(format!(
+                        "sql_relay_unsupported: the bastion does not advertise `sql_relay` v1 for `{}` on \
+                         /v1/authorities/self (a Rustion with the database relay enabled is required)",
+                        request.target_protocol
+                    )));
+                    continue;
+                }
+                Err(e) => {
+                    attempts.push(attempt(format!("sql_relay_capability_unreadable: {e}")));
                     continue;
                 }
             }
@@ -584,6 +691,52 @@ pub(crate) async fn open_on_candidates(
                     killed,
                 });
             };
+            let sql_dial = if !sql_relay {
+                None
+            } else if body.protocol == request.target_protocol {
+                // The relay contract: `host`/`port` are the bastion's
+                // database listener for this engine; an unspecified host
+                // falls back to the control-plane endpoint's host.
+                let (host, port) = listener_coords("", 0, &target.endpoint, &body.host, body.port);
+                if port == 0 || host.trim().is_empty() {
+                    let killed =
+                        kill_session_on(target, master, authority, operator, &body.session_id, &built.correlation_id)
+                            .await
+                            .is_ok();
+                    return Err(SessionOpenError::SqlRelayProtocolNotEchoed {
+                        bastion_name: target.name.clone(),
+                        session_id: body.session_id,
+                        echoed: format!("{} (no listener named)", body.protocol),
+                        killed,
+                    });
+                }
+                let tls = sql_relay_tls(target, &host);
+                Some(SqlDial { host, port, tls })
+            } else {
+                // A bastion that does not speak the relay answered with
+                // another protocol: end the session, never hand out its
+                // ticket, and try no other candidate.
+                let killed =
+                    kill_session_on(target, master, authority, operator, &body.session_id, &built.correlation_id)
+                        .await
+                        .map_err(|e| {
+                            log::warn!(
+                                target: "security",
+                                "rustion: SQL relay open on `{}` echoed protocol `{}` and the kill of session {} \
+                                 failed: {e}",
+                                target.name,
+                                body.protocol,
+                                body.session_id
+                            )
+                        })
+                        .is_ok();
+                return Err(SessionOpenError::SqlRelayProtocolNotEchoed {
+                    bastion_name: target.name.clone(),
+                    session_id: body.session_id,
+                    echoed: body.protocol,
+                    killed,
+                });
+            };
 
             return Ok(SessionOpenResponse {
                 session_id: body.session_id,
@@ -601,6 +754,7 @@ pub(crate) async fn open_on_candidates(
                 kind: body.kind,
                 exec_dial,
                 rdp_dial,
+                sql_dial,
             });
         }
 
@@ -618,6 +772,9 @@ pub(crate) async fn open_on_candidates(
     }
     if rdp_agent && !posted {
         return Err(SessionOpenError::RdpAgentUnavailable { attempts });
+    }
+    if sql_relay && !posted {
+        return Err(SessionOpenError::SqlRelayUnavailable { attempts });
     }
     Err(SessionOpenError::AllRejected { attempts })
 }
@@ -663,7 +820,7 @@ async fn fetch_exec_capability(
 /// The bastion's `/v1/authorities/self` body, read fresh for every exec or
 /// agent RDP open.
 #[maybe_async::maybe_async]
-async fn fetch_capabilities(
+pub(crate) async fn fetch_capabilities(
     client: &reqwest::Client,
     target: &RustionTarget,
     authority: &str,
@@ -768,6 +925,7 @@ fn build_open_envelope(
             } else {
                 None
             },
+            sql: request.sql_relay.clone(),
         },
         request.ttl_secs,
         request.max_renewals,
@@ -1208,6 +1366,7 @@ mod exec_tests {
             bastion_shuffle: false,
             exec_command: exec.map(str::to_string),
             rdp_agent_binding: None,
+            sql_relay: None,
         }
     }
 
@@ -1359,6 +1518,7 @@ mod exec_tests {
             credential_kind: "rdp-password".into(),
             credential_username: "CORP\\svc".into(),
             rdp_agent_binding: Some(envelope::rdp_agent_binding("ar_1", "win-01", "p_rdp")),
+            sql_relay: None,
             ..request(None, b"pw")
         }
     }
@@ -1467,6 +1627,133 @@ mod exec_tests {
         t.endpoint = "rustion.example:9443".into();
         assert_eq!(rdp_dial_coords(&t, "::"), ("rustion.example".into(), 3390), "the stored port, never the echo's");
         assert_eq!(rdp_dial_coords(&t, "10.1.1.1"), ("10.1.1.1".into(), 3390));
+    }
+
+    // ── SQL relay (T598) ────────────────────────────────────────────────
+
+    fn sql_request(engine: &str) -> SessionOpenRequest {
+        SessionOpenRequest {
+            target_host: "db1.internal".into(),
+            target_port: 5432,
+            target_protocol: engine.into(),
+            target_hostkey_pin: None,
+            credential_kind: "password".into(),
+            credential_username: "svc_ro".into(),
+            sql_relay: Some(envelope::SqlRelayExtra {
+                database: Some("netrisk".into()),
+                tls_mode: "verify-full".into(),
+                ..Default::default()
+            }),
+            ..request(None, b"db-pw")
+        }
+    }
+
+    fn sql_bastion(authority: Value, echoed: &str) -> Script {
+        let (status, mut body) = opened(None);
+        body["protocol"] = json!(echoed);
+        body["host"] = json!("db-relay.internal");
+        body["port"] = json!(15432);
+        Script { authority, open: (status, body) }
+    }
+
+    fn relay_v1(engines: &[&str]) -> Value {
+        json!({ "name": "bv", "capabilities": ["ssh_exec"], "sql_relay": { "v": 1, "engines": engines } })
+    }
+
+    async fn run_sql(mock: &MockBastion, req: &SessionOpenRequest) -> Result<SessionOpenResponse, SessionOpenError> {
+        let master = BvrgMasterSigningKey::generate().unwrap();
+        let kp = MlKem768Provider.generate_keypair().unwrap();
+        let t = target(mock, kp.public_key(), PIN);
+        open_on_candidates(&[t], "random-pool", &master, "bv", &operator(), req).await
+    }
+
+    /// A SQL relay open needs the `sql_relay` v1 capability for its engine
+    /// and the engine echoed as `protocol`; it comes back with the database
+    /// listener and the instance's pinned certificate to authenticate it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sql_relay_open_needs_the_capability_and_returns_a_pinned_listener() {
+        let mock = MockBastion::start(sql_bastion(relay_v1(&["postgresql", "mysql"]), "postgresql")).await;
+        let opened = run_sql(&mock, &sql_request("postgresql")).await.unwrap();
+        assert_eq!(opened.kind, None);
+        assert_eq!(opened.ticket, "tkt-secret");
+        assert_eq!(
+            opened.sql_dial,
+            Some(SqlDial {
+                host: "db-relay.internal".into(),
+                port: 15432,
+                tls: SqlRelayTls::Pinned { cert_pem: mock.cert_pem.trim().to_string() },
+            })
+        );
+        assert_eq!(mock.requests(), vec!["GET /v1/authorities/self", "POST /v1/sessions"]);
+    }
+
+    /// No `sql_relay` object, another version, the engine missing, or only a
+    /// bare capability string: never posted to, and the open is the explicit
+    /// "unavailable" (no fallback to direct is possible from here).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bastion_without_the_sql_relay_for_the_engine_is_never_posted_to() {
+        for authority in [
+            json!({ "name": "bv", "capabilities": ["ssh_exec", "rdp_agent"] }),
+            json!({ "name": "bv", "capabilities": ["sql_relay"] }),
+            json!({ "name": "bv", "sql_relay": { "v": 2, "engines": ["postgresql"] } }),
+            relay_v1(&["mysql", "mariadb", "mssql"]),
+        ] {
+            let mock = MockBastion::start(sql_bastion(authority.clone(), "postgresql")).await;
+            match run_sql(&mock, &sql_request("postgresql")).await {
+                Err(SessionOpenError::SqlRelayUnavailable { attempts }) => {
+                    assert!(attempts[0].outcome.starts_with("sql_relay_unsupported:"), "{attempts:?}")
+                }
+                other => panic!("expected SqlRelayUnavailable for {authority}, got {:?}", other.map(|r| r.session_id)),
+            }
+            assert_eq!(mock.requests(), vec!["GET /v1/authorities/self"], "nothing was posted for {authority}");
+        }
+    }
+
+    /// A `201` that does not echo the engine (a bastion that opened some
+    /// other session) is killed; its ticket never leaves this function.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sql_relay_open_not_echoed_is_killed() {
+        for echoed in ["ssh", "mysql", ""] {
+            let mock = MockBastion::start(sql_bastion(relay_v1(&["postgresql"]), echoed)).await;
+            match run_sql(&mock, &sql_request("postgresql")).await {
+                Err(e @ SessionOpenError::SqlRelayProtocolNotEchoed { killed: true, .. }) => {
+                    assert!(!e.to_string().contains("tkt-secret"), "{e}")
+                }
+                other => panic!("expected SqlRelayProtocolNotEchoed, got {:?}", other.map(|r| r.session_id)),
+            }
+            assert_eq!(
+                mock.requests(),
+                vec!["GET /v1/authorities/self", "POST /v1/sessions", "DELETE /v1/sessions/s-1"]
+            );
+        }
+    }
+
+    #[test]
+    fn the_sql_relay_capability_and_listener_tls_are_read_strictly() {
+        let body = relay_v1(&["postgresql", "mssql", "oracle"]);
+        assert!(advertises_sql_relay(&body, "postgresql"));
+        assert!(!advertises_sql_relay(&body, "mysql"));
+        assert_eq!(sql_relay_engines(&body), vec!["postgresql".to_string(), "mssql".to_string()], "never oracle");
+        for bad in [
+            json!({}),
+            json!({ "sql_relay": true }),
+            json!({ "sql_relay": { "engines": ["postgresql"] } }),
+            json!({ "sql_relay": { "v": "1", "engines": ["postgresql"] } }),
+            json!({ "sql_relay": { "v": 1, "engines": "postgresql" } }),
+            json!({ "capabilities": ["sql_relay"] }),
+        ] {
+            assert!(!advertises_sql_relay(&bad, "postgresql"), "{bad}");
+        }
+        let unpinned = target_at(9443, "", &[0u8; 4], PIN);
+        assert_eq!(
+            sql_relay_tls(&unpinned, "[::1]"),
+            SqlRelayTls::VerifyFull { server_name: "::1".into() },
+            "no pin on record: full verification, never encryption-only"
+        );
+        let pinned = target_at(9443, "  -----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n", &[0u8; 4], PIN);
+        assert!(
+            matches!(sql_relay_tls(&pinned, "h"), SqlRelayTls::Pinned { cert_pem } if cert_pem.starts_with("-----BEGIN"))
+        );
     }
 
     #[test]

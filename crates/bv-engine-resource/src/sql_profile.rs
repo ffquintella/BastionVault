@@ -362,6 +362,29 @@ pub enum SqlCredentialSource {
     Dynamic { mount: String, role: String },
 }
 
+/// The profile's `sql.rustion` block (features/sql-browser.md §6.6, T598):
+/// whether its SQL sessions must go through a Rustion database relay and be
+/// recorded there. Absent is `{required: false, record: false}`, today's
+/// behaviour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SqlRustion {
+    /// The profile raises its effective transport to `rustion-required`
+    /// (most-restrictive-wins with the four policy tiers: it can never relax
+    /// one).
+    pub required: bool,
+    /// The session must be recorded. Recording happens on Rustion, so a
+    /// recorded profile also goes through the relay and is never dialled
+    /// direct.
+    pub record: bool,
+}
+
+impl SqlRustion {
+    /// Does this profile route its SQL sessions through Rustion?
+    pub const fn via_rustion(self) -> bool {
+        self.required || self.record
+    }
+}
+
 /// A strictly parsed `sql` connection profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlProfile {
@@ -379,13 +402,15 @@ pub struct SqlProfile {
     /// Capabilities whose use needs a fresh ticket (Phase 5, T126).
     pub step_up: Vec<SqlCapability>,
     pub credential_source: SqlCredentialSource,
+    /// `sql.rustion`: the Rustion relay and recording requirement.
+    pub rustion: SqlRustion,
 }
 
 // `agent_access` is the MCP profile tier (`agent_access.rs`), read and vetted
 // there; the parser only admits it (features/mcp-sql.md §3).
 const PROFILE_KEYS: [&str; 9] =
     ["id", "name", "label", "is_default", "protocol", "target", "sql", "credential_source", "agent_access"];
-const SQL_BLOCK_KEYS: [&str; 6] = ["catalog", "instance", "tls", "ceiling", "require_mfa", "step_up"];
+const SQL_BLOCK_KEYS: [&str; 7] = ["catalog", "instance", "tls", "ceiling", "require_mfa", "step_up", "rustion"];
 
 fn truncate(s: &str) -> String {
     s.chars().take(64).collect()
@@ -489,6 +514,29 @@ fn ca_pem_text(o: &Map<String, Value>) -> Result<Option<String>, SqlRefusal> {
     }
 }
 
+/// `sql.rustion`: absent or `null` is both off; otherwise an object of
+/// `required` and `record` booleans and nothing else. A profile that requires
+/// Rustion may not turn recording off: a session through the relay is always
+/// recorded, so `{required: true, record: false}` would promise something the
+/// server never does and is refused rather than silently corrected.
+fn parse_rustion(v: Option<&Value>) -> Result<SqlRustion, SqlRefusal> {
+    let o = match v {
+        None | Some(Value::Null) => return Ok(SqlRustion::default()),
+        Some(Value::Object(o)) => o,
+        Some(_) => return Err(SqlRefusal::invalid_profile("`sql.rustion` must be an object")),
+    };
+    only_keys(o, &["required", "record"], "`sql.rustion`")?;
+    let required = opt_bool(o, "required", "`sql.rustion`")?.unwrap_or(false);
+    let record = opt_bool(o, "record", "`sql.rustion`")?.unwrap_or(false);
+    if required && !record {
+        return Err(SqlRefusal::invalid_profile(
+            "`sql.rustion.record` cannot be false when `required` is true: sessions through Rustion are always \
+             recorded",
+        ));
+    }
+    Ok(SqlRustion { required, record })
+}
+
 fn parse_credential_source(v: Option<&Value>) -> Result<SqlCredentialSource, SqlRefusal> {
     let o = v
         .and_then(Value::as_object)
@@ -585,6 +633,7 @@ pub fn parse_sql_profile(profile: &Value, engine: SqlEngine) -> Result<SqlProfil
         None | Some(Value::Null) => Vec::new(),
         Some(v) => capability_list(v, "`sql.step_up`")?,
     };
+    let rustion = parse_rustion(sql.get("rustion"))?;
     let credential_source = parse_credential_source(o.get("credential_source"))?;
     Ok(SqlProfile {
         id,
@@ -598,6 +647,7 @@ pub fn parse_sql_profile(profile: &Value, engine: SqlEngine) -> Result<SqlProfil
         require_mfa,
         step_up,
         credential_source,
+        rustion,
     })
 }
 
@@ -699,6 +749,10 @@ pub fn profile_view(profile: &SqlProfile, endpoint: &SqlEndpoint) -> Value {
         "require_mfa": profile.require_mfa,
         "step_up": caps(&profile.step_up),
         "credential_source": credential_source,
+        "rustion": {
+            "required": profile.rustion.required,
+            "record": profile.rustion.record,
+        },
     })
 }
 

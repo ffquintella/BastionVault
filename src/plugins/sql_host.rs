@@ -51,6 +51,8 @@ pub const RELEASE_EVENT: &str = "resource-credential-release";
 const MAX_PROFILE_LEN: usize = 128;
 const MAX_SESSION_REF_LEN: usize = 128;
 const MAX_TICKET_LEN: usize = 256;
+/// Longest catalog a relayed release seals (the profile parser's own bound).
+const MAX_CATALOG_LEN: usize = crate::kernel_api::policy::SQL_MAX_NAME_LEN;
 
 fn err(code: &str, detail: impl std::fmt::Display) -> String {
     format!("{code}: {detail}")
@@ -70,6 +72,8 @@ pub use crate::modules::resource::sql_profile::SqlEndpoint;
 pub struct SqlReleaseMaterial {
     /// The profile's stored `protocol`.
     pub protocol: String,
+    /// The resource's engine (`postgresql`, `mysql`, …).
+    pub engine: String,
     /// The endpoint the plugin will dial, resolved from the profile.
     pub endpoint: SqlEndpoint,
     /// The effective Connect transport and the tier that set it.
@@ -84,6 +88,100 @@ pub struct SqlReleaseMaterial {
     /// The profile's `sql.require_mfa`: the release then needs a ticket
     /// redeemed for this profile by the same invocation.
     pub require_mfa: bool,
+    /// What a Rustion relay open needs besides the login (§6.6, T598).
+    pub relay: SqlRelayUpstream,
+}
+
+/// The profile's upstream as a Rustion relay dials it, and the keys of the
+/// four policy tiers. Nothing secret.
+#[derive(Debug, Clone, Default)]
+pub struct SqlRelayUpstream {
+    /// The resource's stored name, which the policy tiers are keyed by.
+    pub resource_name: String,
+    pub resource_type: String,
+    pub asset_group_ids: Vec<String>,
+    /// The profile's `catalog`; the plugin's own choice wins when it names one.
+    pub database: Option<String>,
+    pub instance: Option<String>,
+    pub tls_mode: String,
+    pub tls_server_name: Option<String>,
+    pub tls_ca_pem: Option<String>,
+}
+
+/// A Rustion SQL relay session the host opened for one release (§6.6): where
+/// the plugin dials, how it authenticates the listener, and the single-use
+/// ticket it presents as the password of [`SQL_RELAY_TICKET_USER`].
+pub struct SqlRelayTicket {
+    pub session_id: String,
+    pub bastion_id: String,
+    pub bastion_name: String,
+    pub recording_id: String,
+    pub expires_at: String,
+    pub host: String,
+    pub port: u16,
+    /// `{"mode": "pinned", "cert_pem"}` or `{"mode": "verify-full", "server_name"}`.
+    pub tls: Value,
+    pub ticket: Zeroizing<String>,
+}
+
+/// The relay contract's fixed login of a ticket.
+pub const SQL_RELAY_TICKET_USER: &str = "bv-ticket";
+
+/// What a [`SqlRelayOpener`] returns: the session, or why there is none.
+pub type RelayFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<SqlRelayTicket, ReleaseRefusal>> + Send + 'a>>;
+
+/// The Rustion half of a relayed release. Production installs
+/// [`super::sql_resource::RustionSqlRelay`] at assembly; a host without one
+/// uses [`UnavailableSqlRelay`], which refuses (never "direct").
+pub trait SqlRelayOpener: Send + Sync {
+    /// Open a relay session for `material`, already authorized by the caller
+    /// checks and release rules. `catalog` is the database the plugin opens.
+    fn open_relay<'a>(
+        &'a self,
+        core: &'a dyn VaultCtx,
+        caller: &'a Request,
+        material: &'a SqlReleaseMaterial,
+        catalog: Option<&'a str>,
+    ) -> RelayFuture<'a>;
+}
+
+/// The relay seam's default: no Rustion relay on this server.
+pub struct UnavailableSqlRelay;
+
+impl SqlRelayOpener for UnavailableSqlRelay {
+    fn open_relay<'a>(
+        &'a self,
+        _: &'a dyn VaultCtx,
+        _: &'a Request,
+        _: &'a SqlReleaseMaterial,
+        _: Option<&'a str>,
+    ) -> RelayFuture<'a> {
+        Box::pin(async {
+            Err(ReleaseRefusal::RustionRelay {
+                code: "rustion_sql_unavailable",
+                detail: "this server has no Rustion SQL relay".into(),
+            })
+        })
+    }
+}
+
+static SQL_RELAY: OnceLock<Arc<dyn SqlRelayOpener>> = OnceLock::new();
+
+/// Install the Rustion relay opener. First call wins.
+pub fn set_sql_relay_opener(opener: Arc<dyn SqlRelayOpener>) {
+    let _ = SQL_RELAY.set(opener);
+}
+
+fn sql_relay_opener() -> Arc<dyn SqlRelayOpener> {
+    SQL_RELAY.get().cloned().unwrap_or_else(|| Arc::new(UnavailableSqlRelay))
+}
+
+/// Does this plugin understand a relayed release (ABI 1.6, T598)? An older
+/// one keeps the 1.4 reply and is refused `rustion_required`.
+pub fn speaks_sql_relay(manifest: &PluginManifest) -> bool {
+    super::manifest::parse_abi(&manifest.abi_version)
+        .is_ok_and(|(_, minor)| minor >= bv_plugin_manifest::SQL_RELAY_MIN_ABI_MINOR)
 }
 
 /// The resource engine's half of `resource_sql_target` and
@@ -152,8 +250,13 @@ fn sql_resource_source() -> Arc<dyn SqlResourceSource> {
 pub enum ReleaseRefusal {
     /// Rule 3: the profile's protocol is not `sql`.
     ProfileNotSql,
-    /// Rule 4: the effective transport is `rustion-required`.
+    /// Rule 4: the effective transport is `rustion-required` and the plugin
+    /// predates the relay (ABI < 1.6).
     RustionRequired { source: String },
+    /// Rule 4, relay path: the Rustion SQL relay cannot take the session
+    /// (`rustion_sql_unavailable`, `rustion_sql_rejected`,
+    /// `rustion_sql_failed`, `transport_policy`). Never dialled direct.
+    RustionRelay { code: &'static str, detail: String },
     /// Rule 4: a transport this host does not know (fail closed).
     TransportUnknown,
     /// Rule 5: the secret names no endpoint it may be sent to.
@@ -172,6 +275,7 @@ impl ReleaseRefusal {
         match self {
             ReleaseRefusal::ProfileNotSql => "profile_not_sql",
             ReleaseRefusal::RustionRequired { .. } => "rustion_required",
+            ReleaseRefusal::RustionRelay { code, .. } => code,
             ReleaseRefusal::TransportUnknown => "transport_unknown",
             ReleaseRefusal::EndpointUnbound => "endpoint_unbound",
             ReleaseRefusal::EndpointInvalid => "endpoint_invalid",
@@ -183,8 +287,12 @@ impl ReleaseRefusal {
     fn message(&self) -> String {
         match self {
             ReleaseRefusal::ProfileNotSql => "the connection profile is not a `sql` profile".into(),
-            ReleaseRefusal::RustionRequired { source } => {
-                format!("the resource's Connect transport is `rustion-required` (set by {source}); SQL sessions are refused")
+            ReleaseRefusal::RustionRequired { source } => format!(
+                "the resource's Connect transport is `rustion-required` (set by {source}); this SQL plugin cannot use \
+                 the Rustion SQL relay (it needs plugin ABI 1.6), so its sessions are refused"
+            ),
+            ReleaseRefusal::RustionRelay { detail, .. } => {
+                format!("the session must go through Rustion and the relay could not take it: {detail}; nothing was dialled")
             }
             ReleaseRefusal::TransportUnknown => "the resource's Connect transport is not recognised".into(),
             ReleaseRefusal::EndpointUnbound => {
@@ -212,19 +320,46 @@ pub fn bound_endpoints(value: Option<&Value>) -> Result<Vec<SqlEndpoint>, Releas
     })
 }
 
+/// How a release that passed the rules reaches the database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseRoute {
+    /// The plugin dials the database with the released login (`direct`,
+    /// `rustion-preferred`: exactly the pre-T598 behaviour).
+    Direct,
+    /// `rustion-required` and a plugin that speaks the relay: the host opens
+    /// a Rustion session and the plugin gets a ticket, never the login.
+    RustionRelay,
+}
+
 /// Rules 3–5 over the material. Pure, so the testkit can mirror it.
-pub fn check_release(m: &SqlReleaseMaterial) -> Result<(), ReleaseRefusal> {
+/// `speaks_relay` is [`speaks_sql_relay`] of the calling plugin. The binding
+/// (rule 5) holds on both routes: on the relay the bastion dials the
+/// profile's endpoint with the sealed credential.
+pub fn check_release(m: &SqlReleaseMaterial, speaks_relay: bool) -> Result<ReleaseRoute, ReleaseRefusal> {
     if m.protocol != "sql" {
         return Err(ReleaseRefusal::ProfileNotSql);
     }
-    match m.transport.as_str() {
-        "direct" | "rustion-preferred" => {}
-        "rustion-required" => return Err(ReleaseRefusal::RustionRequired { source: m.transport_source.clone() }),
+    let route = match m.transport.as_str() {
+        "direct" | "rustion-preferred" => ReleaseRoute::Direct,
+        "rustion-required" if !speaks_relay => {
+            return Err(ReleaseRefusal::RustionRequired { source: m.transport_source.clone() })
+        }
+        "rustion-required" if !bv_engine_rustion::envelope::is_sql_relay_engine(&m.engine) => {
+            return Err(ReleaseRefusal::RustionRelay {
+                code: "rustion_sql_unavailable",
+                detail: format!(
+                    "the Rustion SQL relay does not support the `{}` engine (it relays postgresql, mysql, mariadb \
+                     and mssql)",
+                    m.engine
+                ),
+            })
+        }
+        "rustion-required" => ReleaseRoute::RustionRelay,
         _ => return Err(ReleaseRefusal::TransportUnknown),
-    }
+    };
     let bound = bound_endpoints(m.sql_endpoint.as_ref())?;
     if bound.iter().any(|b| b.matches(&m.endpoint)) {
-        Ok(())
+        Ok(route)
     } else {
         Err(ReleaseRefusal::EndpointMismatch)
     }
@@ -251,6 +386,10 @@ struct CredentialParams {
     resource: String,
     profile: String,
     session_ref: String,
+    /// The database the plugin opens, sealed for a relayed session (ABI
+    /// 1.6). Ignored on the direct route, where the plugin names it itself.
+    #[serde(default)]
+    catalog: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -420,7 +559,8 @@ pub async fn handle(
         "resource_sql_target" => sql_target(manifest, core, params, caller, sql_resource_source().as_ref()).await,
         "resource_sql_authorize" => sql_authorize(manifest, core, params, caller).await,
         "resource_sql_credential" => {
-            sql_credential(manifest, core, params, caller, sql_resource_source().as_ref()).await
+            sql_credential(manifest, core, params, caller, sql_resource_source().as_ref(), sql_relay_opener().as_ref())
+                .await
         }
         "connect_ticket_redeem" => ticket_redeem(manifest, core, params, caller).await,
         _ => Err("unknown_method".to_string()),
@@ -473,6 +613,7 @@ async fn sql_credential(
     params: &Value,
     caller: Option<&InvocationCaller>,
     source: &dyn SqlResourceSource,
+    relay: &dyn SqlRelayOpener,
 ) -> Result<Value, String> {
     if !manifest.capabilities.requests_resource_credentials(ResourceCredentialKind::Sql) {
         return Err(codes::FORBIDDEN.to_string());
@@ -480,7 +621,7 @@ async fn sql_credential(
     let caller = caller.ok_or_else(|| codes::NO_INVOCATION.to_string())?;
     let core = core.ok_or_else(|| codes::NO_CORE.to_string())?;
     let mut audit = ReleaseAudit::new(manifest, params);
-    let result = release(manifest, core, params, caller, source, &mut audit).await;
+    let result = release(manifest, core, params, caller, source, relay, &mut audit).await;
     audit.emit(core.as_ref(), caller, &result).await;
     result
 }
@@ -491,6 +632,7 @@ async fn release(
     params: &Value,
     caller: &InvocationCaller,
     source: &dyn SqlResourceSource,
+    relay: &dyn SqlRelayOpener,
     audit: &mut ReleaseAudit,
 ) -> Result<Value, String> {
     let kind = SqlGrantKind::ResourceCredentials;
@@ -501,6 +643,9 @@ async fn release(
     let resource = resource_name(&p.resource)?;
     bounded_text("profile", &p.profile, MAX_PROFILE_LEN)?;
     bounded_text("session_ref", &p.session_ref, MAX_SESSION_REF_LEN)?;
+    if let Some(catalog) = &p.catalog {
+        bounded_text("catalog", catalog, MAX_CATALOG_LEN)?;
+    }
     let req = caller.request();
     let gate = policy_gate(core.as_ref())?;
     require_any_sql_privilege(gate.as_ref(), req, &manifest.name, &resource, "resource_sql_credential").await?;
@@ -514,22 +659,66 @@ async fn release(
         audit.reason = r.reason().to_string();
         err(codes::REFUSED, format!("{}: {}", r.reason(), r.message()))
     };
-    check_release(&material).map_err(|r| refuse(r, audit))?;
+    let speaks_relay = speaks_sql_relay(manifest);
+    let route = check_release(&material, speaks_relay).map_err(|r| refuse(r, audit))?;
+    audit.transport = match route {
+        ReleaseRoute::Direct => "direct",
+        ReleaseRoute::RustionRelay => "rustion",
+    };
     // Last, so a refusal the operator can fix (binding, transport) does not
-    // spend the redemption.
+    // spend the redemption. On the relay route it is spent before the
+    // bastion is asked: no session is opened for an unverified caller.
     if material.require_mfa && !caller.take_mfa_redemption(&ns, &resource, &p.profile) {
         return Err(refuse(ReleaseRefusal::MfaRequired, audit));
+    }
+    let mut reply = Map::new();
+    reply.insert("resource".into(), json!(resource));
+    reply.insert("profile".into(), json!(p.profile));
+    if route == ReleaseRoute::RustionRelay {
+        // The login goes into the sealed envelope and nowhere else; the
+        // material (and its zeroizing password) is dropped right after.
+        let ticket = relay
+            .open_relay(core.as_ref(), req, &material, p.catalog.as_deref())
+            .await
+            .map_err(|r| refuse(r, audit))?;
+        let SqlReleaseMaterial { endpoint, secret_id, .. } = material;
+        audit.bastion_id = ticket.bastion_id.clone();
+        audit.rustion_session_id = ticket.session_id.clone();
+        audit.recording_id = ticket.recording_id.clone();
+        let SqlRelayTicket { session_id, bastion_id, bastion_name, recording_id, expires_at, host, port, tls, ticket } =
+            ticket;
+        reply.insert("secret_id".into(), json!(secret_id));
+        reply.insert("endpoint".into(), json!(endpoint.to_string()));
+        reply.insert("username".into(), json!(SQL_RELAY_TICKET_USER));
+        // Moved, as the password is on the direct route.
+        reply.insert("password".into(), Value::String(String::from(ticket.as_str())));
+        reply.insert("transport".into(), json!("rustion"));
+        reply.insert(
+            "relay".into(),
+            json!({
+                "host": host,
+                "port": port,
+                "tls": tls,
+                "session_id": session_id,
+                "bastion_id": bastion_id,
+                "bastion_name": bastion_name,
+                "recording_id": recording_id,
+                "expires_at": expires_at,
+            }),
+        );
+        return Ok(Value::Object(reply));
     }
     // Moved, not copied: the reply is the credential's only other home, and
     // the writer zeroizes it once sent.
     let SqlReleaseMaterial { username, password, endpoint, secret_id, .. } = material;
-    let mut reply = Map::new();
-    reply.insert("resource".into(), json!(resource));
-    reply.insert("profile".into(), json!(p.profile));
     reply.insert("secret_id".into(), json!(secret_id));
     reply.insert("endpoint".into(), json!(endpoint.to_string()));
     reply.insert("username".into(), json!(username));
     reply.insert("password".into(), Value::String(String::from(password.as_str())));
+    // A 1.6 plugin is told the route; an older one keeps the 1.4 reply.
+    if speaks_relay {
+        reply.insert("transport".into(), json!("direct"));
+    }
     Ok(Value::Object(reply))
 }
 
@@ -616,6 +805,12 @@ struct ReleaseAudit {
     session_ref: String,
     secret_id: String,
     reason: String,
+    /// `direct` or `rustion` once the route is decided; empty before.
+    transport: &'static str,
+    /// The relay session's join keys (never the ticket).
+    bastion_id: String,
+    rustion_session_id: String,
+    recording_id: String,
 }
 
 impl ReleaseAudit {
@@ -634,6 +829,10 @@ impl ReleaseAudit {
             session_ref: s("session_ref"),
             secret_id: String::new(),
             reason: String::new(),
+            transport: "",
+            bastion_id: String::new(),
+            rustion_session_id: String::new(),
+            recording_id: String::new(),
         }
     }
 
@@ -644,6 +843,14 @@ impl ReleaseAudit {
         d.insert("profile".into(), json!(self.profile));
         d.insert("session_ref".into(), json!(self.session_ref));
         d.insert("secret_id".into(), json!(self.secret_id));
+        if !self.transport.is_empty() {
+            d.insert("transport".into(), json!(self.transport));
+        }
+        if !self.rustion_session_id.is_empty() {
+            d.insert("bastion_id".into(), json!(self.bastion_id));
+            d.insert("rustion_session_id".into(), json!(self.rustion_session_id));
+            d.insert("recording_id".into(), json!(self.recording_id));
+        }
         match result {
             Ok(_) => {
                 d.insert("outcome".into(), json!("released"));

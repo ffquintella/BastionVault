@@ -8,6 +8,7 @@
 
 import { newProfileId } from "./connectionProfiles";
 import { SQL_CAPABILITIES, isSqlCapability, type SqlCapability } from "./sqlPrivileges";
+import type { RustionSqlRelayStatus } from "./rustion";
 
 // `sql` profiles stay outside `ConnectionProfile` / `readProfiles`: the
 // launcher, the palette and the session code know four protocols and must
@@ -79,6 +80,22 @@ export interface SqlProfileForm {
   credential: SqlCredential;
   /** The MCP profile tier (features/mcp-sql.md §3): `agent_access = "allow"`. */
   agentAccess: boolean;
+  /** `sql.rustion.required`: sessions go through a Rustion relay and are refused when none is available. */
+  rustionRequired: boolean;
+  /** `sql.rustion.record`: sessions are recorded on Rustion (which also routes them through it). */
+  recordSession: boolean;
+}
+
+/** What a profile's Rustion flags mean together: recording only exists on
+ *  Rustion, so `record` alone also routes the session through it, and a
+ *  required profile is always recorded. */
+export function sqlProfileRustion(f: Pick<SqlProfileForm, "rustionRequired" | "recordSession">): {
+  required: boolean;
+  record: boolean;
+  viaRustion: boolean;
+} {
+  const required = f.rustionRequired;
+  return { required, record: required || f.recordSession, viaRustion: required || f.recordSession };
 }
 
 /** The step-up list a new profile starts with (features/sql-browser.md §8.3):
@@ -111,10 +128,14 @@ export function blankSqlProfile(secretId = ""): SqlProfileForm {
     stepUp: [],
     credential: { kind: "secret", secretId },
     agentAccess: false,
+    rustionRequired: false,
+    recordSession: false,
   };
 }
 
 // ── validation (mirrors the strict parser) ──────────────────────────────
+
+const RUSTION_RECORD_PROBLEM = "A profile that requires Rustion is always recorded: record cannot be off";
 
 const CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 
@@ -221,6 +242,7 @@ export function validateSqlProfile(f: SqlProfileForm, engine: SqlEngineId): stri
   if (f.ceiling.length === 0) out.push("The ceiling must name at least one capability: what this login can do at the database");
   if (new Set(f.ceiling).size !== f.ceiling.length) out.push("The ceiling names a capability twice");
   if (new Set(f.stepUp).size !== f.stepUp.length) out.push("Step-up names a capability twice");
+  if (f.rustionRequired && !f.recordSession) out.push(RUSTION_RECORD_PROBLEM);
 
   if (f.credential.kind === "secret") {
     add(validateSegment(f.credential.secretId, "The credential secret"));
@@ -255,6 +277,10 @@ export function serializeSqlProfile(f: SqlProfileForm): Record<string, unknown> 
   sql.ceiling = SQL_CAPABILITIES.filter((c) => f.ceiling.includes(c));
   sql.require_mfa = f.requireMfa;
   if (f.stepUp.length > 0) sql.step_up = SQL_CAPABILITIES.filter((c) => f.stepUp.includes(c));
+  // Written only when set: an older server's strict parser refuses the key.
+  // `record` is forced on when Rustion is required (the server refuses the other).
+  const rustion = sqlProfileRustion(f);
+  if (rustion.viaRustion) sql.rustion = { required: rustion.required, record: rustion.record };
 
   const credential_source =
     f.credential.kind === "secret"
@@ -274,7 +300,7 @@ export function serializeSqlProfile(f: SqlProfileForm): Record<string, unknown> 
 // ── read shape (strict, like the backend) ───────────────────────────────
 
 const PROFILE_KEYS = ["id", "name", "label", "is_default", "protocol", "target", "sql", "credential_source", "agent_access"];
-const SQL_BLOCK_KEYS = ["catalog", "instance", "tls", "ceiling", "require_mfa", "step_up"];
+const SQL_BLOCK_KEYS = ["catalog", "instance", "tls", "ceiling", "require_mfa", "step_up", "rustion"];
 
 export interface SqlProfileRead {
   /** The form to edit; best effort when `problems` is not empty. */
@@ -394,6 +420,24 @@ export function readSqlProfile(raw: unknown, engine: SqlEngineId): SqlProfileRea
     // Anything but an absent or false value gates the profile on the server,
     // so a non-boolean reads as "on" here as well.
     form.requireMfa = !(mfa === undefined || mfa === null || mfa === false);
+
+    const rustion = sql["rustion"];
+    if (rustion !== undefined && rustion !== null) {
+      if (!isObject(rustion)) problems.push("`sql.rustion` must be an object");
+      else {
+        unknownKeys(rustion, ["required", "record"], "`sql.rustion`");
+        const flag = (key: "required" | "record"): boolean => {
+          const v = rustion[key];
+          if (v === undefined || v === null) return false;
+          if (typeof v === "boolean") return v;
+          problems.push(`\`sql.rustion.${key}\` must be a boolean`);
+          return false;
+        };
+        form.rustionRequired = flag("required");
+        form.recordSession = flag("record");
+        if (form.rustionRequired && !form.recordSession) problems.push(RUSTION_RECORD_PROBLEM);
+      }
+    }
   }
 
   const cs = raw["credential_source"];
@@ -416,6 +460,25 @@ export function readSqlProfile(raw: unknown, engine: SqlEngineId): SqlProfileRea
   // lengths, tls.ca_pem with disable, instance on a non-SQL-Server engine).
   if (problems.length === 0) problems.push(...validateSqlProfile(form, engine));
   return { form, problems };
+}
+
+// ── Rustion relay availability ──────────────────────────────────────────
+
+/**
+ * How many Rustion instances can relay this engine right now: enabled,
+ * routable, advertising the SQL relay and naming the engine. `checked` is
+ * false when no status was read, so the caller can tell "none" from "unknown".
+ * Oracle is never relayable; the status simply never lists it.
+ */
+export function relayCapableFor(
+  status: RustionSqlRelayStatus | null | undefined,
+  engine: string,
+): { capable: number; checked: boolean } {
+  if (!status) return { capable: 0, checked: false };
+  const capable = status.bastions.filter(
+    (b) => b.enabled && b.routable && b.sql_relay && b.engines.includes(engine),
+  ).length;
+  return { capable, checked: true };
 }
 
 // ── endpoint ────────────────────────────────────────────────────────────

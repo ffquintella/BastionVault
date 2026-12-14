@@ -620,9 +620,16 @@ pub const HOST_ABI_MAJOR: u32 = 1;
 /// notifications (`bv.notify_*`, `notification_channels`); `3` credential
 /// providers (`caller` block, entity storage, `credential_provider`); `4`
 /// (0.45.9) the SQL browser substrate (sql-browser §9.2); `5` dynamic
-/// secrets (`secret/dynamic`, `engine_type`, `dynamic_*`). Older hosts
-/// refuse a newer minor via [`check_abi_compatibility`].
-pub const HOST_ABI_MINOR: u32 = 5;
+/// secrets (`secret/dynamic`, `engine_type`, `dynamic_*`); `6` the Rustion
+/// SQL relay reply of `resource_sql_credential` (sql-browser §6.6, T598).
+/// Older hosts refuse a newer minor via [`check_abi_compatibility`].
+pub const HOST_ABI_MINOR: u32 = 6;
+
+/// The first plugin ABI minor whose `resource_sql_credential` reply may
+/// carry a Rustion relay ticket (`transport: "rustion"` and a `relay`
+/// block) instead of the database password. An older SQL plugin keeps
+/// today's reply and is refused `rustion_required` on such a profile.
+pub const SQL_RELAY_MIN_ABI_MINOR: u32 = 6;
 
 /// Phase 5.4 — parse `"major.minor"` from a manifest. Returns
 /// `Err(_)` for any non-numeric or missing component so a typo'd
@@ -1179,25 +1186,30 @@ mod tests {
         m
     }
 
-    /// Minor 4 is the SQL substrate shipped in 0.45.9; dynamic secrets are 5.
+    /// Minor 4 is the SQL substrate shipped in 0.45.9; dynamic secrets are 5;
+    /// the Rustion SQL relay reply is 6.
     #[test]
-    fn host_abi_minor_is_five() {
-        assert_eq!(HOST_ABI_MINOR, 5);
+    fn host_abi_minor_is_six() {
+        assert_eq!(HOST_ABI_MINOR, 6);
+        assert_eq!(SQL_RELAY_MIN_ABI_MINOR, 6);
+        assert!(check_abi_compatibility("1.6").is_ok());
         assert!(check_abi_compatibility("1.5").is_ok());
         assert!(check_abi_compatibility("1.4").is_ok());
         assert!(check_abi_compatibility("1.3").is_ok());
         assert!(check_abi_compatibility("1.0").is_ok());
-        assert!(check_abi_compatibility("1.6").unwrap_err().contains("minor 6"));
+        assert!(check_abi_compatibility("1.7").unwrap_err().contains("minor 7"));
     }
 
-    /// The SQL substrate keys stay at minor 4 under a minor-5 host: a 1.4
-    /// plugin is not asked to move.
+    /// The SQL substrate keys stay at minor 4 under a minor-6 host: a 1.4
+    /// plugin is not asked to move; a 1.6 one (the relay reply) validates.
     #[test]
-    fn sql_substrate_still_validates_at_1_4_and_1_5() {
+    fn sql_substrate_still_validates_at_1_4_through_1_6() {
         let mut m = sql_manifest();
         m.validate().unwrap();
-        m.abi_version = "1.5".into();
-        m.validate().unwrap();
+        for minor in ["1.5", "1.6"] {
+            m.abi_version = minor.into();
+            m.validate().unwrap();
+        }
     }
 
     #[test]

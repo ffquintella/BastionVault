@@ -450,3 +450,140 @@ describe("the default SQL profile", () => {
     expect(screen.queryByRole("button", { name: "Set default" })).not.toBeInTheDocument();
   });
 });
+
+describe("the Rustion relay options", () => {
+  const rustionProfile = (rustion: Record<string, unknown>) => ({
+    ...STORED_SQL,
+    id: "p_rustion",
+    name: "Via Rustion",
+    sql: { ...STORED_SQL.sql, rustion },
+  });
+  const bastion = (over: Record<string, unknown> = {}) => ({
+    bastion_id: "b1",
+    bastion_name: "bastion-1",
+    enabled: true,
+    routable: true,
+    sql_relay: true,
+    engines: ["postgresql"],
+    reason: null,
+    ...over,
+  });
+  const relayStatus = (bastions: unknown[]) => ({
+    engines: ["postgresql", "mysql", "mariadb", "mssql"],
+    bastions,
+  });
+  const relayCalls = () => mockInvoke.mock.calls.filter(([c]) => c === "rustion_sql_relay_status");
+
+  it("shows no chip, note or status call for a profile that stays direct", async () => {
+    bridge({ rustion_sql_relay_status: () => Promise.resolve(relayStatus([])) });
+    mount();
+    expect(screen.queryByText("Rustion required")).not.toBeInTheDocument();
+    expect(screen.queryByText("Recorded")).not.toBeInTheDocument();
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("resource_sql_privileges", expect.anything()));
+    expect(relayCalls()).toHaveLength(0);
+    expect(screen.queryByTestId("rustion-relay-note")).not.toBeInTheDocument();
+  });
+
+  it("chips a required profile as Rustion required and Recorded", async () => {
+    bridge({ rustion_sql_relay_status: () => Promise.resolve(relayStatus([bastion()])) });
+    mount(resource({ connection_profiles: [rustionProfile({ required: true, record: true })] }));
+    expect(screen.getByText("Rustion required")).toBeInTheDocument();
+    expect(screen.getByText("Recorded")).toBeInTheDocument();
+    await waitFor(() => expect(relayCalls()).toHaveLength(1));
+  });
+
+  it("chips a record-only profile too, since recording routes it through Rustion", () => {
+    bridge({ rustion_sql_relay_status: () => Promise.resolve(relayStatus([bastion()])) });
+    mount(resource({ connection_profiles: [rustionProfile({ required: false, record: true })] }));
+    expect(screen.getByText("Rustion required")).toBeInTheDocument();
+    expect(screen.getByText("Recorded")).toBeInTheDocument();
+  });
+
+  it("warns that Oracle cannot be relayed", async () => {
+    bridge({ rustion_sql_relay_status: () => Promise.resolve(relayStatus([bastion()])) });
+    mount(resource({ engine: "oracle", connection_profiles: [rustionProfile({ required: true, record: true })] }));
+    expect(await screen.findByTestId("rustion-relay-note")).toHaveTextContent(
+      "The Rustion SQL relay does not support Oracle: sessions on this profile will be refused.",
+    );
+  });
+
+  it("warns when no healthy instance advertises the relay for the engine", async () => {
+    bridge({
+      rustion_sql_relay_status: () =>
+        Promise.resolve(
+          relayStatus([
+            bastion({ enabled: false }),
+            bastion({ bastion_id: "b2", routable: false }),
+            bastion({ bastion_id: "b3", sql_relay: false }),
+            bastion({ bastion_id: "b4", engines: ["mssql"] }),
+          ]),
+        ),
+    });
+    mount(resource({ connection_profiles: [rustionProfile({ required: true, record: true })] }));
+    const note = await screen.findByTestId("rustion-relay-note");
+    expect(note).toHaveTextContent(/No enabled, healthy Rustion instance advertises the SQL relay for postgresql/);
+    expect(note).toHaveTextContent("never dialled direct");
+    expect(relayCalls()).toHaveLength(1);
+  });
+
+  it("stays quiet when an instance can relay the engine", async () => {
+    bridge({ rustion_sql_relay_status: () => Promise.resolve(relayStatus([bastion()])) });
+    mount(resource({ connection_profiles: [rustionProfile({ required: true, record: true })] }));
+    await waitFor(() => expect(relayCalls()).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByTestId("rustion-relay-note")).not.toBeInTheDocument();
+  });
+
+  it("says availability could not be checked when the status cannot be read", async () => {
+    bridge({ rustion_sql_relay_status: () => Promise.reject(new Error("permission denied")) });
+    mount(resource({ connection_profiles: [rustionProfile({ required: true, record: true })] }));
+    const note = await screen.findByTestId("rustion-relay-note");
+    expect(note).toHaveTextContent("Rustion relay availability could not be checked.");
+    expect(note).not.toHaveAttribute("role", "alert");
+  });
+
+  it("records every session once Rustion is required, and writes exactly that", async () => {
+    bridge({ rustion_sql_relay_status: () => Promise.resolve(relayStatus([bastion()])) });
+    const user = userEvent.setup();
+    const { onUpdated } = mount();
+    await user.click(screen.getByRole("button", { name: /add sql profile/i }));
+
+    const record = screen.getByLabelText(/record session/i) as HTMLInputElement;
+    expect(record).toBeEnabled();
+    expect(record).not.toBeChecked();
+    expect(screen.getByText(/Recording happens on Rustion, so a recorded profile also goes through the relay\./)).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText(/require rustion/i));
+    expect(record).toBeChecked();
+    expect(record).toBeDisabled();
+    expect(screen.getByText("Sessions through Rustion are always recorded.")).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText("Secret"), "svc_ro");
+    await user.click(screen.getByRole("button", { name: /save profile/i }));
+    await waitFor(() => expect(onUpdated).toHaveBeenCalled());
+    const profiles = written()["connection_profiles"] as Record<string, unknown>[];
+    const sql = profiles.find((p) => p["name"] === "Read-only" && p["id"] !== "p_ro")!["sql"] as Record<string, unknown>;
+    expect(sql["rustion"]).toEqual({ required: true, record: true });
+  });
+
+  it("writes no rustion block when neither box is ticked", async () => {
+    const user = userEvent.setup();
+    const { onUpdated } = mount();
+    await user.click(screen.getByRole("button", { name: /add sql profile/i }));
+    await user.type(screen.getByLabelText("Secret"), "svc_ro");
+    await user.click(screen.getByRole("button", { name: /save profile/i }));
+    await waitFor(() => expect(onUpdated).toHaveBeenCalled());
+    const profiles = written()["connection_profiles"] as Record<string, unknown>[];
+    for (const p of profiles.filter((x) => x["protocol"] === "sql")) {
+      expect("rustion" in (p["sql"] as Record<string, unknown>)).toBe(false);
+    }
+  });
+
+  it("warns in the editor when the engine is Oracle and the profile is recorded", async () => {
+    const user = userEvent.setup();
+    mount(resource({ engine: "oracle" }));
+    await user.click(screen.getByRole("button", { name: /add sql profile/i }));
+    await user.click(screen.getByLabelText(/record session/i));
+    expect(screen.getByTestId("sql-profile-editor")).toHaveTextContent("does not support Oracle");
+  });
+});

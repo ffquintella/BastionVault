@@ -43,6 +43,7 @@ fn params_for(method: &str) -> Value {
 
 struct FakeSource {
     protocol: &'static str,
+    engine: &'static str,
     transport: &'static str,
     sql_endpoint: Option<Value>,
     require_mfa: bool,
@@ -52,6 +53,7 @@ impl FakeSource {
     fn bound() -> Self {
         Self {
             protocol: "sql",
+            engine: "postgresql",
             transport: "direct",
             sql_endpoint: Some(json!("db1.example.net:5432")),
             require_mfa: false,
@@ -73,6 +75,7 @@ impl SqlResourceSource for FakeSource {
         Box::pin(async move {
             Ok(SqlReleaseMaterial {
                 protocol: self.protocol.into(),
+                engine: self.engine.into(),
                 endpoint: SqlEndpoint::parse("DB1.example.net:5432").unwrap(),
                 transport: self.transport.into(),
                 transport_source: "resource tier".into(),
@@ -81,6 +84,7 @@ impl SqlResourceSource for FakeSource {
                 username: "svc_netrisk_ro".into(),
                 password: Zeroizing::new(PASSWORD.to_string()),
                 require_mfa: self.require_mfa,
+                relay: relay_upstream(),
             })
         })
     }
@@ -104,9 +108,20 @@ fn endpoints_parse_strictly() {
     }
 }
 
+fn relay_upstream() -> SqlRelayUpstream {
+    SqlRelayUpstream {
+        resource_name: "netrisk-db".into(),
+        resource_type: "database".into(),
+        database: Some("netrisk".into()),
+        tls_mode: "verify-full".into(),
+        ..Default::default()
+    }
+}
+
 fn material(protocol: &str, transport: &str, bound: Option<Value>) -> SqlReleaseMaterial {
     SqlReleaseMaterial {
         protocol: protocol.into(),
+        engine: "postgresql".into(),
         endpoint: SqlEndpoint::parse("db1.example.net:5432").unwrap(),
         transport: transport.into(),
         transport_source: "asset group prod".into(),
@@ -115,6 +130,7 @@ fn material(protocol: &str, transport: &str, bound: Option<Value>) -> SqlRelease
         username: "u".into(),
         password: Zeroizing::new("p".into()),
         require_mfa: false,
+        relay: relay_upstream(),
     }
 }
 
@@ -122,28 +138,41 @@ fn material(protocol: &str, transport: &str, bound: Option<Value>) -> SqlRelease
 #[test]
 fn release_rules_refuse_each_violation() {
     use ReleaseRefusal::*;
+    const DIRECT: Result<ReleaseRoute, ReleaseRefusal> = Ok(ReleaseRoute::Direct);
     let ep = Some(json!("db1.example.net:5432"));
-    assert_eq!(check_release(&material("sql", "direct", ep.clone())), Ok(()));
-    assert_eq!(check_release(&material("sql", "rustion-preferred", ep.clone())), Ok(()));
-    assert_eq!(check_release(&material("SQL", "direct", ep.clone())), Err(ProfileNotSql));
-    assert_eq!(check_release(&material("ssh", "direct", ep.clone())), Err(ProfileNotSql));
+    assert_eq!(check_release(&material("sql", "direct", ep.clone()), false), DIRECT);
+    assert_eq!(check_release(&material("sql", "rustion-preferred", ep.clone()), false), DIRECT);
+    assert_eq!(check_release(&material("SQL", "direct", ep.clone()), false), Err(ProfileNotSql));
+    assert_eq!(check_release(&material("ssh", "direct", ep.clone()), false), Err(ProfileNotSql));
     assert_eq!(
-        check_release(&material("sql", "rustion-required", ep.clone())),
+        check_release(&material("sql", "rustion-required", ep.clone()), false),
         Err(RustionRequired { source: "asset group prod".into() })
     );
-    assert_eq!(check_release(&material("sql", "rustion", ep.clone())), Err(TransportUnknown));
-    assert_eq!(check_release(&material("sql", "", ep)), Err(TransportUnknown));
+    assert_eq!(check_release(&material("sql", "rustion", ep.clone()), false), Err(TransportUnknown));
+    assert_eq!(check_release(&material("sql", "", ep), false), Err(TransportUnknown));
     for unbound in [None, Some(Value::Null), Some(json!([]))] {
-        assert_eq!(check_release(&material("sql", "direct", unbound.clone())), Err(EndpointUnbound), "{unbound:?}");
+        assert_eq!(
+            check_release(&material("sql", "direct", unbound.clone()), false),
+            Err(EndpointUnbound),
+            "{unbound:?}"
+        );
     }
     for invalid in [json!(5432), json!({"host": "db1"}), json!(["db1.example.net:5432", "nope"]), json!("db1")] {
-        assert_eq!(check_release(&material("sql", "direct", Some(invalid.clone()))), Err(EndpointInvalid), "{invalid}");
+        assert_eq!(
+            check_release(&material("sql", "direct", Some(invalid.clone())), false),
+            Err(EndpointInvalid),
+            "{invalid}"
+        );
     }
     for other in [json!("db1.example.net:5433"), json!("db2.example.net:5432"), json!(["evil.example:5432"])] {
-        assert_eq!(check_release(&material("sql", "direct", Some(other.clone()))), Err(EndpointMismatch), "{other}");
+        assert_eq!(
+            check_release(&material("sql", "direct", Some(other.clone())), false),
+            Err(EndpointMismatch),
+            "{other}"
+        );
     }
     let list = json!(["db0.example.net:5432", "DB1.EXAMPLE.NET:5432"]);
-    assert_eq!(check_release(&material("sql", "direct", Some(list))), Ok(()));
+    assert_eq!(check_release(&material("sql", "direct", Some(list)), false), DIRECT);
 }
 
 #[test]
@@ -291,7 +320,8 @@ async fn the_seam_is_explicit_and_the_vault_installs_the_engine() {
     let e = sql_target(&m, Some(&core), &p, Some(&c), &UnavailableSqlSource).await.unwrap_err();
     assert_eq!(code(&e), codes::NOT_AVAILABLE, "{e}");
     let p = params_for("resource_sql_credential");
-    let e = sql_credential(&m, Some(&core), &p, Some(&c), &UnavailableSqlSource).await.unwrap_err();
+    let e =
+        sql_credential(&m, Some(&core), &p, Some(&c), &UnavailableSqlSource, &UnavailableSqlRelay).await.unwrap_err();
     assert_eq!(code(&e), codes::NOT_AVAILABLE, "{e}");
     for method in ["resource_sql_target", "resource_sql_credential"] {
         let e = handle(&m, Some(&core), method, &params_for(method), Some(&c)).await.unwrap_err();
@@ -314,25 +344,25 @@ async fn an_mfa_gated_profile_releases_only_after_a_redemption_in_the_invocation
     let gated = FakeSource { require_mfa: true, ..FakeSource::bound() };
     let c = caller(&["sql-reader"]);
 
-    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &gated).await.unwrap_err();
+    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &gated, &UnavailableSqlRelay).await.unwrap_err();
     assert_eq!(e.split(": ").nth(1), Some("mfa_required"), "{e}");
 
     c.record_mfa_redemption("", "netrisk-db", "other-profile");
-    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &gated).await.unwrap_err();
+    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &gated, &UnavailableSqlRelay).await.unwrap_err();
     assert!(e.contains("mfa_required"), "a ticket for another profile does not count: {e}");
 
     c.record_mfa_redemption("", "netrisk-db", "ro");
     let unbound = FakeSource { sql_endpoint: None, ..FakeSource { require_mfa: true, ..FakeSource::bound() } };
-    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &unbound).await.unwrap_err();
+    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &unbound, &UnavailableSqlRelay).await.unwrap_err();
     assert!(e.contains("endpoint_unbound"), "{e}");
-    let ok = sql_credential(&m, Some(&vault), &p, Some(&c), &gated).await.unwrap();
+    let ok = sql_credential(&m, Some(&vault), &p, Some(&c), &gated, &UnavailableSqlRelay).await.unwrap();
     assert_eq!(ok["password"], PASSWORD, "the binding refusal did not spend the redemption");
-    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &gated).await.unwrap_err();
+    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &gated, &UnavailableSqlRelay).await.unwrap_err();
     assert!(e.contains("mfa_required"), "one redemption, one release: {e}");
 
     let other = caller(&["sql-reader"]);
     other.record_mfa_redemption("", "netrisk-db", "ro");
-    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &gated).await.unwrap_err();
+    let e = sql_credential(&m, Some(&vault), &p, Some(&c), &gated, &UnavailableSqlRelay).await.unwrap_err();
     assert!(e.contains("mfa_required"), "another invocation's redemption does not count: {e}");
 }
 
@@ -369,7 +399,7 @@ async fn credential_release_refusals_and_the_release_audit() {
         (FakeSource { transport: "rustion-required", ..FakeSource::bound() }, "rustion_required"),
     ];
     for (source, reason) in refusals {
-        let e = sql_credential(&m, Some(&vault), &p, Some(&reader), &source).await.unwrap_err();
+        let e = sql_credential(&m, Some(&vault), &p, Some(&reader), &source, &UnavailableSqlRelay).await.unwrap_err();
         assert_eq!(code(&e), codes::REFUSED, "{reason}: {e}");
         assert!(e.contains(reason), "{reason}: {e}");
         assert!(!e.contains(PASSWORD));
@@ -377,7 +407,9 @@ async fn credential_release_refusals_and_the_release_audit() {
 
     // A caller holding no SQL capability is refused before the material is read.
     let nobody = caller(&["default"]);
-    let e = sql_credential(&m, Some(&vault), &p, Some(&nobody), &FakeSource::bound()).await.unwrap_err();
+    let e = sql_credential(&m, Some(&vault), &p, Some(&nobody), &FakeSource::bound(), &UnavailableSqlRelay)
+        .await
+        .unwrap_err();
     assert_eq!(code(&e), codes::NO_SQL_PRIVILEGE, "{e}");
 
     // Malformed parameters.
@@ -388,11 +420,14 @@ async fn credential_release_refusals_and_the_release_audit() {
         json!({"resource": "netrisk-db", "profile": "", "session_ref": "s"}),
         json!({"resource": "netrisk-db", "profile": "ro", "session_ref": "s\n"}),
     ] {
-        let e = sql_credential(&m, Some(&vault), &bad, Some(&reader), &FakeSource::bound()).await.unwrap_err();
+        let e = sql_credential(&m, Some(&vault), &bad, Some(&reader), &FakeSource::bound(), &UnavailableSqlRelay)
+            .await
+            .unwrap_err();
         assert_eq!(code(&e), codes::BAD_REQUEST, "{bad}: {e}");
     }
 
-    let ok = sql_credential(&m, Some(&vault), &p, Some(&reader), &FakeSource::bound()).await.unwrap();
+    let ok =
+        sql_credential(&m, Some(&vault), &p, Some(&reader), &FakeSource::bound(), &UnavailableSqlRelay).await.unwrap();
     assert_eq!(ok["username"], "svc_netrisk_ro");
     assert_eq!(ok["password"], PASSWORD);
     assert_eq!(ok["endpoint"], "db1.example.net:5432");
@@ -510,4 +545,205 @@ async fn an_agent_invocation_redeems_only_its_own_nonce_once() {
     let ungated = InvocationCaller::for_agent_call(&caller_req(&["sql-reader"], "ent-ana"), None).unwrap();
     let e = handle(&m, Some(&vault), "connect_ticket_redeem", &p, Some(&ungated)).await.unwrap_err();
     assert_eq!(code(&e), codes::REFUSED, "{e}");
+}
+
+// ── the Rustion SQL relay (T598) ────────────────────────────────────────
+
+const RELAY_TICKET: &str = "tkt_0123456789abcdef0123456789abcdef";
+
+/// A relay opener that records what it was handed and answers as told.
+struct FakeRelay {
+    calls: std::sync::atomic::AtomicUsize,
+    /// (username, password, catalog) of the last open: the sealing side is
+    /// the only one that may see the login.
+    saw: std::sync::Mutex<Option<(String, String, Option<String>)>>,
+    refuse: Option<(&'static str, &'static str)>,
+}
+
+impl FakeRelay {
+    fn granting() -> Self {
+        Self { calls: Default::default(), saw: Default::default(), refuse: None }
+    }
+    fn refusing(code: &'static str, detail: &'static str) -> Self {
+        Self { refuse: Some((code, detail)), ..Self::granting() }
+    }
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl SqlRelayOpener for FakeRelay {
+    fn open_relay<'a>(
+        &'a self,
+        _: &'a dyn VaultCtx,
+        _: &'a Request,
+        m: &'a SqlReleaseMaterial,
+        catalog: Option<&'a str>,
+    ) -> RelayFuture<'a> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        *self.saw.lock().unwrap() = Some((m.username.clone(), m.password.to_string(), catalog.map(str::to_string)));
+        Box::pin(async move {
+            if let Some((code, detail)) = self.refuse {
+                return Err(ReleaseRefusal::RustionRelay { code, detail: detail.into() });
+            }
+            Ok(SqlRelayTicket {
+                session_id: "rs-1".into(),
+                bastion_id: "rt_1".into(),
+                bastion_name: "bastion-1".into(),
+                recording_id: "rec_1".into(),
+                expires_at: "2026-12-14T20:00:00Z".into(),
+                host: "db-relay.internal".into(),
+                port: 15432,
+                tls: json!({"mode": "verify-full", "server_name": "db-relay.internal"}),
+                ticket: Zeroizing::new(RELAY_TICKET.into()),
+            })
+        })
+    }
+}
+
+fn relay_manifest() -> PluginManifest {
+    let mut m = sql_manifest();
+    m.abi_version = "1.6".into();
+    m
+}
+
+#[test]
+fn only_an_abi_1_6_plugin_speaks_the_relay() {
+    let mut m = sql_manifest();
+    for (abi, speaks) in [("1.4", false), ("1.5", false), ("1.6", true), ("1.9", true), ("x", false), ("2", false)] {
+        m.abi_version = abi.into();
+        assert_eq!(speaks_sql_relay(&m), speaks, "{abi}");
+    }
+}
+
+/// Rule 4 after T598: `rustion-required` routes to the relay only for a
+/// plugin that speaks it and an engine the relay serves; the binding still
+/// holds on the relay route, and nothing else changes for the other routes.
+#[test]
+fn rustion_required_routes_to_the_relay_only_when_it_can_and_never_direct() {
+    use ReleaseRefusal::*;
+    let ep = Some(json!("db1.example.net:5432"));
+    let required = material("sql", "rustion-required", ep.clone());
+    assert_eq!(check_release(&required, true), Ok(ReleaseRoute::RustionRelay));
+    // Regression: a pre-1.6 plugin is still refused exactly as before.
+    assert_eq!(check_release(&required, false), Err(RustionRequired { source: "asset group prod".into() }));
+    for engine in ["oracle", "sqlite", ""] {
+        let m = SqlReleaseMaterial { engine: engine.into(), ..material("sql", "rustion-required", ep.clone()) };
+        match check_release(&m, true) {
+            Err(RustionRelay { code, detail }) => {
+                assert_eq!(code, "rustion_sql_unavailable", "{engine}");
+                assert!(detail.contains("does not support"), "{detail}");
+            }
+            other => panic!("{engine}: expected the relay refusal, got {other:?}"),
+        }
+    }
+    assert_eq!(check_release(&material("sql", "rustion-required", None), true), Err(EndpointUnbound));
+    let elsewhere = material("sql", "rustion-required", Some(json!("evil.example:5432")));
+    assert_eq!(check_release(&elsewhere, true), Err(EndpointMismatch));
+    for direct in ["direct", "rustion-preferred"] {
+        assert_eq!(check_release(&material("sql", direct, ep.clone()), true), Ok(ReleaseRoute::Direct), "{direct}");
+    }
+    assert_eq!(check_release(&material("sql", "rustion", ep), true), Err(TransportUnknown));
+}
+
+/// The relayed release: the plugin gets the relay listener and the ticket
+/// under the fixed login, never the database password; the opener (the
+/// sealing side) is the only one handed the login; the audit names the
+/// route and the bastion session, never the ticket or the password.
+#[tokio::test]
+async fn a_relayed_release_hands_the_plugin_a_ticket_and_never_the_password() {
+    let (_bv, core, root) = new_unseal_test_bastion_vault("sql_host_relay").await;
+    reader_policy(&core, &root).await;
+    let log_path = std::env::temp_dir().join(format!(
+        "bv-sql-relay-{}.log",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    test_write_api(
+        core.as_ref(),
+        &root,
+        "sys/audit/primary",
+        true,
+        json!({"type": "file", "options": {"file_path": log_path.display().to_string()}}).as_object().cloned(),
+    )
+    .await
+    .unwrap();
+    let vault: Arc<dyn VaultCtx> = core.clone();
+    let m = relay_manifest();
+    grant_all(&vault, &m).await;
+    let reader = caller(&["sql-reader"]);
+    let required = FakeSource { transport: "rustion-required", ..FakeSource::bound() };
+    let p = json!({"resource": "netrisk-db", "profile": "ro", "session_ref": "s-1", "catalog": "reports"});
+
+    let relay = FakeRelay::granting();
+    let ok = sql_credential(&m, Some(&vault), &p, Some(&reader), &required, &relay).await.unwrap();
+    assert_eq!(relay.calls(), 1);
+    let saw = relay.saw.lock().unwrap().clone().unwrap();
+    assert_eq!(saw, ("svc_netrisk_ro".into(), PASSWORD.into(), Some("reports".into())));
+    assert_eq!(ok["transport"], "rustion");
+    assert_eq!(ok["username"], SQL_RELAY_TICKET_USER);
+    assert_eq!(ok["password"], RELAY_TICKET);
+    assert_eq!(ok["endpoint"], "db1.example.net:5432", "the endpoint the credential was released for");
+    assert_eq!(ok["relay"]["host"], "db-relay.internal");
+    assert_eq!(ok["relay"]["port"], 15432);
+    assert_eq!(ok["relay"]["tls"]["mode"], "verify-full");
+    assert_eq!(ok["relay"]["session_id"], "rs-1");
+    assert_eq!(ok["relay"]["recording_id"], "rec_1");
+    let shown = ok.to_string();
+    assert!(!shown.contains(PASSWORD), "the database password reached the plugin: {shown}");
+
+    // A 1.6 plugin on a direct profile is told the route.
+    let direct = sql_credential(&m, Some(&vault), &p, Some(&reader), &FakeSource::bound(), &relay).await.unwrap();
+    assert_eq!((direct["transport"].as_str(), direct["password"].as_str()), (Some("direct"), Some(PASSWORD)));
+    assert_eq!(relay.calls(), 1, "a direct profile never opens a relay session");
+
+    let log = tokio::fs::read_to_string(&log_path).await.unwrap();
+    assert!(!log.contains(PASSWORD) && !log.contains(RELAY_TICKET), "a secret reached the audit log");
+    let relayed = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|e| e["request"]["path"] == RELEASE_EVENT && e["request"]["data"]["transport"] == "rustion")
+        .expect("a relayed release entry");
+    let d = &relayed["request"]["data"];
+    assert_eq!(d["outcome"], "released");
+    assert_eq!((d["bastion_id"].as_str(), d["rustion_session_id"].as_str()), (Some("rt_1"), Some("rs-1")));
+    assert_eq!(d["recording_id"], "rec_1");
+    let _ = std::fs::remove_file(&log_path);
+}
+
+/// No capable relay, a bastion that refuses, an unsupported engine, or a
+/// plugin that predates the relay: refused with an explicit code, nothing in
+/// the reply, and never the password (no silent fallback to direct).
+#[tokio::test]
+async fn a_relay_that_cannot_take_the_session_refuses_and_never_falls_back() {
+    let (_bv, core, root) = new_unseal_test_bastion_vault("sql_host_relay_refusals").await;
+    reader_policy(&core, &root).await;
+    let vault: Arc<dyn VaultCtx> = core.clone();
+    let reader = caller(&["sql-reader"]);
+    let p = params_for("resource_sql_credential");
+    let required = FakeSource { transport: "rustion-required", ..FakeSource::bound() };
+
+    let m = relay_manifest();
+    grant_all(&vault, &m).await;
+    let e = sql_credential(&m, Some(&vault), &p, Some(&reader), &required, &UnavailableSqlRelay).await.unwrap_err();
+    assert_eq!(e.split(": ").nth(1), Some("rustion_sql_unavailable"), "{e}");
+    assert!(!e.contains(PASSWORD), "{e}");
+    let rejecting = FakeRelay::refusing("rustion_sql_rejected", "bastion_rejected: b: http 400");
+    let e = sql_credential(&m, Some(&vault), &p, Some(&reader), &required, &rejecting).await.unwrap_err();
+    assert_eq!(e.split(": ").nth(1), Some("rustion_sql_rejected"), "{e}");
+
+    let oracle = FakeSource { engine: "oracle", ..FakeSource { transport: "rustion-required", ..FakeSource::bound() } };
+    let relay = FakeRelay::granting();
+    let e = sql_credential(&m, Some(&vault), &p, Some(&reader), &oracle, &relay).await.unwrap_err();
+    assert_eq!(e.split(": ").nth(1), Some("rustion_sql_unavailable"), "{e}");
+    assert_eq!(relay.calls(), 0, "an unsupported engine never reaches the bastion");
+
+    // Regression: an ABI 1.4 plugin is refused `rustion_required` even when
+    // a relay would take the session; it never sees a ticket.
+    let old = sql_manifest();
+    grant_all(&vault, &old).await;
+    let e = sql_credential(&old, Some(&vault), &p, Some(&reader), &required, &relay).await.unwrap_err();
+    assert_eq!(e.split(": ").nth(1), Some("rustion_required"), "{e}");
+    assert_eq!(relay.calls(), 0);
+    let direct = sql_credential(&old, Some(&vault), &p, Some(&reader), &FakeSource::bound(), &relay).await.unwrap();
+    assert!(direct.get("transport").is_none() && direct.get("relay").is_none(), "the 1.4 reply is unchanged");
 }

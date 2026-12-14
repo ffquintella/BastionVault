@@ -5,9 +5,12 @@
 the tree, not yet run end to end; Phase 6 (T127) closed by the maintainer with
 review gates open; Phase 7 (T128) in the tree with deviations awaiting the
 maintainer; Phase 8 (T129) in the tree with a hand-written session layer
-awaiting a second reviewer; Phase 9 (T130) blocked.** Proposed
+awaiting a second reviewer; Phase 9 (T130) blocked; Phase 10 (T598, SQL
+sessions through Rustion with recording, §6.6) is in progress: the vault side
+and the plugin are in the tree, and nothing has run against a real Rustion
+database relay.** Proposed
 2026-10-13. Tracked as ROADMAP
-T124–T130 under M5 (see *Tracking*). Written against the tree at 0.44.31; every
+T124–T130 and T598 under M5 (see *Tracking*). Written against the tree at 0.44.31; every
 "today" statement below was verified by reading the code on that date and
 carries a file reference.
 
@@ -191,6 +194,14 @@ Oracle AI Database 26ai Free test over TCPS under `make test-dbms`, not with
 `make test-release`, a fuzz campaign, a registered plugin or a second
 review of the session layer; its decisions and limits are in *Phase 8,
 Oracle*.
+Phase 10 (T598) is in progress: a profile can require or record its session
+through a Rustion bastion (`sql.rustion`), the host opens a Rustion SQL relay
+session for a plugin that declares ABI 1.6 and hands it the relay address and a
+single-use ticket in place of the database password, and the GUI, the
+`rustion/v2/sql-relay/status` route and the audit carry the new state (§6.6).
+The vault side is verified against a mock bastion and mock relay openers; **no
+Rustion database relay exists yet, so no session has been relayed end to end**,
+and the contract in §6.6 is what the Rustion repository has to implement.
 The Phase table maps each phase to its ROADMAP task.
 
 | Phase | Task | Status |
@@ -205,6 +216,7 @@ The Phase table maps each phase to its ROADMAP task.
 | Phase 7 — Microsoft SQL Server | T128 | Complete (unit and live SQL Server 2022 tests pass; `make test-release`, fuzzing and a registered-plugin run not done; deviations await the maintainer) |
 | Phase 8 — Oracle Database | T129 | Complete (unit and live Oracle 26ai Free tests over TCPS pass; `make test-release`, fuzzing, a registered-plugin run and a second review of the session layer not done; 23ai or later only) |
 | Phase 9 — dynamic database credentials | T130 | Blocked by T62 |
+| Phase 10 — SQL sessions through Rustion, with recording | T598 | In progress (vault side, plugin ABI 1.6, plugin and GUI in the tree; tested against a mock bastion and mock relay openers; blocked on the Rustion database relay for live verification) |
 
 ### Context this feature builds on (verified 2026-10-13)
 
@@ -304,7 +316,10 @@ The Phase table maps each phase to its ROADMAP task.
 - **Policy tiers can force databases through a bastion**
   (`connect.transport = rustion-required` on the `database` type is the worked
   example in [rustion-integration.md:333](rustion-integration.md)). Rustion's
-  target protocols are SSH and RDP only.
+  brokered target protocols were SSH and RDP only when this spec was written;
+  the SQL relay of §6.6 (T598) adds PostgreSQL, MySQL, MariaDB and SQL Server
+  as a fourth kind of session, and the policy can now be satisfied for a
+  database profile instead of refusing it.
 - **The Session Workspace has pane kinds `ssh | rdp | replay`**
   ([gui/src/lib/sessionLayout.ts:27](../gui/src/lib/sessionLayout.ts:27)).
   Session windows load `session.html` with a pinned command set and no vault
@@ -370,8 +385,12 @@ The Phase table maps each phase to its ROADMAP task.
   vault). This is a different product with five wire protocols to intercept.
 - **Non-relational and file databases**: MongoDB, Redis, Elasticsearch and
   SQLite stay inventory-only.
-- **Rustion-brokered database connections.** Rustion has no database transport.
-  A resource whose effective transport is `rustion-required` is refused (§6.6).
+- **Rustion-brokered connections for Oracle and for native clients.** A SQL
+  session through Rustion (§6.6, T598) covers PostgreSQL, MySQL, MariaDB and
+  SQL Server from the browser's own plugin. Oracle through Rustion is refused
+  (`rustion_sql_unavailable`), and `psql`, DBeaver or SSMS connecting to a
+  Rustion listener themselves stay out of scope with the other native-client
+  proxying.
 - **Approvals / four-eyes for write statements**, **dynamic data masking** and
   **row-level filtering** (*Future work*).
 - **Kerberos / Windows integrated authentication** and **client-certificate
@@ -724,7 +743,8 @@ existing `connection_profiles` array:
     "tls": { "mode": "verify-full", "server_name": null, "ca_pem": null },  // verify-full | verify-ca | require | disable
     "ceiling": ["sql_select"],                                  // what this login CAN do at the database
     "require_mfa": false,
-    "step_up": ["sql_drop", "sql_admin", "sql_export", "sql_script"]       // Phase 5
+    "step_up": ["sql_drop", "sql_admin", "sql_export", "sql_script"],      // Phase 5
+    "rustion": { "required": false, "record": false }                       // Phase 10 (T598), optional, §6.6
   },
   "credential_source": { "kind": "secret", "secret_id": "svc_netrisk_ro" } // Phase 9: { "kind": "dynamic", "mount": "db-mysql/", "role": "netrisk-ro" }
 }
@@ -743,6 +763,16 @@ truth:
 
 The probe's output is advisory and shown on the Connection tab. It does not
 replace the operator's statement.
+
+`sql.rustion` (T598) is optional and parsed strictly like the rest of `sql`:
+exactly the keys `required` and `record`, both booleans. Absent means both
+`false`, which is today's behaviour, so every existing profile reads
+unchanged and nothing is migrated. `required: true` with `record: false` is
+refused (`422 invalid_profile`): a session that must go through the bastion
+and is not recorded has no reason to. `record: true` on its own is valid and
+also routes through Rustion, because recording exists only there; a recorded
+profile is never dialled direct. Either flag raises the profile's effective
+transport to `rustion-required` with `transport_source: "profile"` (§6.6).
 
 #### 5.2 Which profile serves a session
 
@@ -816,7 +846,9 @@ releases the credential only if all of the following hold:
    `resources/resources/<resource>/sql/server`;
 3. the profile belongs to the resource, has `protocol: "sql"`, and parses
    strictly;
-4. the effective Connect transport policy is not `rustion-required` (§6.6);
+4. the effective Connect transport policy is not `rustion-required`, or it is
+   and the plugin declares ABI 1.6 and the engine can be relayed, in which case
+   the release is a Rustion relay ticket and not the password (§6.6);
 5. **endpoint binding**: the stored secret names the endpoint it may be sent
    to, in a reserved key `sql_endpoint` (`"host:port"` or a list), and the
    profile's resolved endpoint is in it. For dynamic profiles, the role's
@@ -962,15 +994,145 @@ Phase 0 confirms how plugin requests are routed between leader and followers.
 #### 6.6 Transport policy (Rustion)
 
 The plugin dials from the vault server, so it honours the resource's effective
-Connect transport policy:
+Connect transport policy. Before T598 the answer to `rustion-required` was a
+refusal, because Rustion had no database transport. Phase 10 (T598) adds one:
+the **Rustion SQL relay**. **Status: the vault side and the plugin are in the
+tree and tested against a mock bastion and mock relay openers. No Rustion
+database relay exists yet, and no session has been relayed end to end.** This
+section is also the contract the Rustion repository implements (below).
 
-- **`rustion-required`** — from any tier, locked or not — **refuses** SQL
-  sessions with an explicit message naming the tier that set it.
-- **`direct` or an unlocked `rustion` preference** permits a direct SQL
-  session. The effective transport is shown in the session panel and recorded
-  in the audit (`transport: "direct"`).
+**The profile asks for it.** `sql.rustion = {"required", "record"}` (§5.1).
+Either flag raises that profile's effective transport to `rustion-required`
+with `transport_source: "profile"`. It combines with the four Rustion policy
+tiers by *most restrictive wins* and can never relax a tier: a locked tier
+that says `rustion-required` stays so whatever the profile says, and a
+profile flag can only raise the transport, never lower it. `resource_sql_target` lists each profile's own `transport` and
+`transport_source` and its `rustion` block.
 
-A Rustion database relay is *Future work*, and cross-repository.
+**Routing.** `resource_sql_credential` (§9.2) decides by the effective
+transport, the plugin's declared ABI and the engine:
+
+| Effective transport | Plugin ABI | Engine | Result |
+|---|---|---|---|
+| `direct`, `rustion-preferred` | any | any | direct release, exactly as before (a 1.6 plugin also gets `transport: "direct"`) |
+| `rustion-required` | below 1.6 | any | refused `rustion_required`, as before; the message now says the plugin needs ABI 1.6 |
+| `rustion-required` | 1.6 or later | Oracle, or anything but PostgreSQL / MySQL / MariaDB / SQL Server | refused `rustion_sql_unavailable` |
+| `rustion-required` | 1.6 or later | PostgreSQL, MySQL, MariaDB, SQL Server | the host opens a Rustion SQL relay session and releases a ticket instead of the password |
+
+`rustion-preferred` and `direct` stay direct: a `rustion-preferred` tier does
+not send SQL through the bastion, only a requirement does. There is never a
+fallback from the relay route to a direct dial.
+
+**What the host does on the relay route.** It checks the endpoint binding
+(§5.4 rule 5 still applies to the profile's upstream endpoint) and, for a
+`require_mfa` profile, spends the MFA redemption **before** the bastion is
+asked. It then opens the session itself (`crates/bv-engine-rustion/src/sql_relay.rs`)
+over the BVRG-v1 `open` envelope:
+
+- `target.protocol` is the engine, `target.host` / `target.port` the profile's
+  upstream endpoint, `credential.kind` is `"password"` and the database
+  password travels sealed in `material`. `credential.extra` carries
+  `tls_mode`, the optional `database` (the catalog the plugin asked for, else
+  the profile's), `instance`, `tls_server_name` and `tls_ca_pem`.
+- `session.recording` is `"always"`, `max_renewals` is `0` and `ttl_secs` is
+  `28800` (Rustion clamps it to its `max_session_secs`). `src_ip` is empty,
+  because the vault's own plugin redeems the ticket.
+- **Capability gate.** Only a bastion whose `GET /v1/authorities/self` body
+  carries `"sql_relay": {"v": 1, "engines": [...]}` naming the engine is
+  posted to. A bare `"sql_relay"` string in `capabilities` is not enough.
+- **Echo check.** A `201` whose `protocol` does not echo the engine is
+  killed and refused (`rustion_sql_rejected`), so an older bastion that
+  ignores the field cannot open a session on the wrong transport.
+
+**What the plugin receives.** The reply of `resource_sql_credential` for a
+relayed session is `{resource, profile, secret_id, endpoint, username:
+"bv-ticket", password: <single-use ticket>, transport: "rustion", relay:
+{host, port, tls, session_id, bastion_id, bastion_name, recording_id,
+expires_at}}`. `endpoint` is the upstream host:port the credential was
+released for. `relay.tls` is `{"mode": "pinned", "cert_pem": <the target
+record's tls_pinned_cert_pem>}` when the target has a pinned instance
+certificate (the relay's DB listener reuses the instance certificate), else
+`{"mode": "verify-full", "server_name": <dial host>}`. **The database
+password never reaches the plugin or the GUI on this route.**
+
+**The plugin's side.** `bastion-plugin-dbms-management` declares
+`abi_version = "1.6"`, asks for the release with its catalog, and on
+`transport: "rustion"` dials the relay listener instead of the database:
+
+- TLS to the relay is mandatory. `pinned` is an exact-certificate match for
+  PostgreSQL and SQL Server. For MySQL and MariaDB the pinned certificate is
+  the only trust anchor and domain validation is off, because the MySQL driver
+  takes no custom verifier; a self-signed leaf without CA flags may then be
+  refused by webpki, which fails closed.
+- The ticket is the password of the fixed user `bv-ticket`. The plugin's
+  `allowed_networks` (§12) still applies to the relay address. The SQL Server
+  named-instance check is not done on the relay leg, since the instance is
+  sealed for the bastion. Oracle is refused.
+
+**Refusal codes** on the relay route (never a fallback to direct):
+
+| Code | Meaning |
+|---|---|
+| `rustion_sql_unavailable` | no Rustion enrolled, no candidate bastion, none advertises the relay for the engine, or an unsupported engine |
+| `rustion_sql_rejected` | a bastion refused, or answered without echoing the engine |
+| `rustion_sql_failed` | a vault-side envelope or master-key failure |
+| `transport_policy` | a locked tier would be weakened |
+| `rustion_required` | a plugin below ABI 1.6 (unchanged shape) |
+
+**The `catalog` parameter.** `resource_sql_credential` takes an optional
+`catalog` (string, at most 512 bytes, no control characters): the database the
+plugin opens. It is sealed into the relayed session and ignored on the direct
+route.
+
+**Audit and recording.** The host's `resource-credential-release` event gains
+`transport` (`direct` or `rustion`) once the route is decided and, on the relay
+route, `bastion_id`, `rustion_session_id` and `recording_id`; never the ticket
+or the password. The Rustion engine logs `session.open` with
+`transport=rustion protocol=<engine>` and registers the session as a pending
+recording, so it surfaces through the existing `recording.ready` webhook,
+`recording.linked` audit event and poller like an SSH or RDP recording. The
+plugin's own `dbms.session.open` and `dbms.session.close` carry `transport`,
+`bastion_id`, `rustion_session_id` and `recording_id` for a relayed session
+(§11). `db_enforced` keeps its meaning, and the vault-side statement journal is
+unchanged: the bastion's recording is an additional, independent record.
+
+**Status route.** `GET rustion/v2/sql-relay/status` (Read, the standard path
+ACL) answers `{"engines": ["postgresql", "mysql", "mariadb", "mssql"],
+"bastions": [{bastion_id, bastion_name, enabled, routable, sql_relay: bool,
+engines: [...], reason: string | null}]}`. It probes each enabled target's
+`/v1/authorities/self` with a 5 s timeout and is informational only: an open
+re-reads the capability. The Tauri command `rustion_sql_relay_status` wraps it.
+
+**GUI.** The profile form has **Require Rustion** and **Record session**
+(*record* is checked and disabled while Rustion is required). The card shows
+the chips "Rustion required" and "Recorded". A warning appears when an Oracle
+profile routes through Rustion, or when the status shows no enabled and
+routable bastion advertising the relay for the engine; a neutral note appears
+when the status cannot be read. The GUI writes `sql.rustion` only when a flag is
+set, because an older server's strict parser would reject the key.
+
+**Contract with the Rustion repository.** None of the following exists in
+Rustion yet; it is specified there separately and this vault side is written
+against it:
+
+- the capability `sql_relay` as an object `{"v": 1, "engines": [...]}` on
+  `GET /v1/authorities/self`;
+- a database listener per engine, TLS mandatory and reusing the instance
+  certificate, authenticating `bv-ticket` with the single-use ticket;
+- the BVRG-v1 `open` fields above, and recordings in the `sql-rec` v1 format.
+
+**Verification still open.** The vault side is tested against a mock bastion
+(capability gating, echo and kill, pinned TLS selection) and mock relay
+openers. Not done: a session through a real relay for any of the four engines,
+the plugin's TLS handling against a real relay certificate (the MySQL
+self-signed-leaf case in particular), recording playback of a `sql-rec`
+artifact, and `make test-release`.
+
+**Compatibility.** Additive. `sql.rustion` is a new optional key; ABI 1.6 is an
+additive minor (§9.2), so plugins at 1.0 to 1.5 load unchanged and keep
+refusing `rustion_required`; a 1.6 plugin on a direct route gets the old reply
+plus `transport: "direct"`. An older server's strict profile parser rejects
+`sql.rustion`, which is why the GUI omits it when unset.
 
 #### 6.7 Seal, reload and shutdown
 
@@ -1118,7 +1280,7 @@ the plugin never sees. They are valid only during that invocation.
 |---|---|---|
 | `resource_sql_target {resource}` | `sql_gate = true` + grant `sql-gate` | returns the resource's engine, endpoint fields and parsed `sql` profiles, if the caller holds any SQL capability on it |
 | `resource_sql_authorize {resource, checks[]}` | same | `PolicyGate::sql_privileges`; refusals go to the denial store |
-| `resource_sql_credential {resource, profile, session_ref}` | `resource_credentials = ["sql"]` + grant `resource-credentials` | §5.4 release, audited by the host |
+| `resource_sql_credential {resource, profile, session_ref, catalog?}` | `resource_credentials = ["sql"]` + grant `resource-credentials` | §5.4 release, audited by the host; on a `rustion-required` profile a plugin at ABI 1.6 gets a Rustion relay ticket and relay address instead (below, §6.6) |
 | `connect_ticket_redeem {resource, profile, ticket, action?}` | `sql_gate = true` | burns an MFA ticket through `VaultCtx::connect_mfa()` |
 | `audit_emit` (changed semantics) | `audit_emit = true` | when called inside an invocation that has `caller_identity`, the host stamps the entry with the caller's entity, principal, namespace and token HMAC, and writes it to that namespace's chain. A plugin cannot set or forge the actor |
 
@@ -1127,6 +1289,33 @@ Grants live at `v2/sys/plugins/<name>/grants/{sql-gate,resource-credentials}`
 them. Any change voids the approval, as the existing credential-provider and
 network grants do. The testkit mirrors every new call, and
 `tests/test_plugin_testkit_parity.rs` covers them.
+
+**ABI minor 6 (T598): the relay reply.** `HOST_ABI_MINOR` moves from 5 to 6
+(`crates/bv-plugin-manifest`; `SQL_RELAY_MIN_ABI_MINOR = 6`; the kernel's
+`NODE_HOST_ABI_MINOR` is 6 too). No new host call and no new grant: minor 6
+changes only what `resource_sql_credential` may answer, and it does so by the
+plugin's *declared* ABI, so a plugin that has not declared 1.6 sees exactly the
+old behaviour.
+
+- **Below 1.6**, a `rustion-required` profile is refused `rustion_required`
+  (the message now says the plugin needs ABI 1.6). The reply shape of a direct
+  release is unchanged.
+- **At 1.6 or later on a direct route** the reply is the old one plus
+  `transport: "direct"`.
+- **At 1.6 or later on a relay route** (§6.6) the reply is `{resource,
+  profile, secret_id, endpoint, username: "bv-ticket", password: <single-use
+  ticket>, transport: "rustion", relay: {host, port, tls, session_id,
+  bastion_id, bastion_name, recording_id, expires_at}}`. `endpoint` is the
+  upstream the credential was released for; the database password is not in
+  it.
+- **New request parameter `catalog`**: optional string, at most 512 bytes, no
+  control characters. It names the database the plugin opens and is sealed for
+  a relayed session; it is ignored on the direct route.
+- **Refusals** added to the existing reason list: `rustion_sql_unavailable`,
+  `rustion_sql_rejected`, `rustion_sql_failed` (§6.6).
+
+A manifest declaring `abi_version = "1.6"` is refused by a host that does not
+know minor 6, an explicit failure, as for 1.4 and 1.5.
 
 #### 9.3 Manifest sketch
 
@@ -1238,8 +1427,8 @@ not implement it. The ABI 1.4 refusal guarantees that.
 
 | Event | When | Fields (beyond actor, namespace, resource, profile, session) |
 |---|---|---|
-| `dbms.session.open` / `.close` | open, close | engine, server version, enforcement mode, `db_enforced`, transport, close reason |
-| `resource-credential-release` | host, per release | secret id or dynamic role, plugin, session ref |
+| `dbms.session.open` / `.close` | open, close | engine, server version, enforcement mode, `db_enforced`, transport, close reason; for a relayed session also `bastion_id`, `rustion_session_id`, `recording_id` (T598) |
+| `resource-credential-release` | host, per release | secret id or dynamic role, plugin, session ref; `transport` (`direct` or `rustion`) once the route is decided and, on the relay route, `bastion_id`, `rustion_session_id`, `recording_id`; never the ticket or the password (T598) |
 | `dbms.statement` | every executed statement | kinds, required capabilities, objects, outcome, rows affected / returned, duration, statement digest (HMAC), `unclassified` flag |
 | denial record | every refused check | synthetic path, capability, plugin (host-written to the denial store) |
 | `dbms.row_edit` | grid edit | object, op, key HMAC, changed column names |
@@ -1348,6 +1537,7 @@ Host additions:
 |---|---|---|
 | `resources/v2/sql/privileges/<resource>` | read | caller's effective SQL capabilities |
 | `resources/v2/connect/mfa/begin`, `…/verify` | create | now accept `sql` profiles (and, Phase 5, an `action`) |
+| `rustion/v2/sql-relay/status` | read | which enrolled bastions advertise the SQL relay, for which engines (T598, §6.6) |
 | `v2/sys/plugins/<name>/grants/sql-gate` | read, update, delete | admin grant, pinned to the manifest block hash |
 | `v2/sys/plugins/<name>/grants/resource-credentials` | read, update, delete | admin grant, pinned to the manifest block hash |
 
@@ -1738,6 +1928,17 @@ per-tier roles matched to ceilings; dynamic-first profile selection; endpoint
 match against the role's connection; audit. This needs T62 plus the
 requirements in §5.5.
 
+### Phase 10 — SQL sessions through Rustion, with recording (T598, in progress)
+
+`sql.rustion` on the profile; plugin ABI 1.6; the host opens a Rustion SQL relay
+session for `rustion-required` profiles on PostgreSQL, MySQL, MariaDB and SQL
+Server and releases a ticket and relay address instead of the password; the
+plugin dials the relay over mandatory TLS; the GUI profile form and chips; the
+`rustion/v2/sql-relay/status` route; audit and recording registration (§6.6).
+Done on the vault side and in the plugin, tested against a mock bastion and
+mock relay openers. **Open: a live run against a Rustion database relay**, which
+does not exist yet (§6.6, *Contract with the Rustion repository*).
+
 ## Dependencies
 
 | Depends on | For |
@@ -1748,7 +1949,7 @@ requirements in §5.5.
 | S47 / S2 asset groups | `groups = [...]` qualifier, asset-group shares |
 | S10 connect-only, S46 resource connect, S9 connect MFA | credential hiding, profiles, tickets |
 | S48 database resource type | engine and endpoint fields |
-| S51 Rustion | effective transport policy (§6.6) |
+| S51 Rustion | effective transport policy and, from Phase 10, the SQL relay and its recordings (§6.6); the relay itself is built in the Rustion repository |
 | S56 Session Workspace | the `sql` pane kind, `session.html` command pinning |
 | S62 cluster client discovery | sticky node affinity (§6.5) |
 | S65 / S108 formal verification | capability-domain extension of the verified core |
@@ -1854,8 +2055,9 @@ and seal during a run.
 | T128 Add SQL Server to the SQL browser | 7 | `[x]` |
 | T129 Add Oracle Database to the SQL browser | 8 | `[x]` |
 | T130 Open SQL browser sessions with dynamic database credentials | 9 | `[!]` blocked by T62 |
+| T598 Open SQL browser sessions through a Rustion bastion, with recording | 10 | `[/]` vault side done; live verification blocked on the Rustion database relay |
 
-All seven tasks are under M5 (Resources) in `ROADMAP.md`; this spec is S109.
+All eight tasks are under M5 (Resources) in `ROADMAP.md`; this spec is S109.
 
 ## Alternatives considered
 
@@ -1915,7 +2117,7 @@ All seven tasks are under M5 (Resources) in `ROADMAP.md`; this spec is S109.
 
 ## Future work (not scheduled)
 
-- A Rustion database relay transport (cross-repository).
+- Oracle through the Rustion SQL relay (§6.6 refuses it).
 - Approval (four-eyes) for write or DDL statements on selected resources.
 - Dynamic data masking and row-level filters.
 - A host socket broker with a seccomp / AppContainer sandbox for process

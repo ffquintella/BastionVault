@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Badge, Button, Card, Input, Modal, Select, Textarea } from "./ui";
 import type { ResourceMetadata, ResourceTypeDef } from "../lib/types";
 import { profilesForWrite, readProfiles, readUnknownProfiles } from "../lib/connectionProfiles";
@@ -10,10 +10,12 @@ import {
   isSqlProfileEntry,
   readSqlEnforcement,
   readSqlProfile,
+  relayCapableFor,
   resolveSqlEndpoint,
   serializeSqlProfile,
   sqlEngineOf,
   sqlOfferedByType,
+  sqlProfileRustion,
   validateSqlProfile,
   withSqlEnforcement,
   type SqlEnforcement,
@@ -33,6 +35,7 @@ import {
 import { useCanWriteResource } from "../hooks/useCanWriteResource";
 import type { SqlLaunchProfile } from "../lib/sqlLaunch";
 import * as api from "../lib/api";
+import { rustionSqlRelayStatus, type RustionSqlRelayStatus } from "../lib/rustion";
 import { extractError } from "../lib/error";
 
 type Toast = (type: "success" | "error" | "info", msg: string) => void;
@@ -51,6 +54,44 @@ const TYPE_GATE_TEXT = {
   "not-a-list": "The saved Database type's `connect.protocols` is not a list, which offers no protocol at all.",
   unreadable: "The saved Database type's `connect` block cannot be read, which refuses the SQL browser.",
 } as const;
+
+/** What the card knows of the Rustion relay: nothing yet, a status, or that it could not be read. */
+type RelayState = { status: RustionSqlRelayStatus | null; failed: boolean };
+
+/**
+ * The warning (or neutral note) a profile that routes through Rustion gets.
+ * Sessions are never dialled direct, so a relay that cannot serve the
+ * engine means refused sessions; an unreadable status is only a note.
+ */
+function RustionRelayNote({ engineId, relay }: { engineId: string | null; relay: RelayState }) {
+  if (!engineId) return null;
+  const warn = "min-w-0 break-words text-xs text-yellow-400";
+  if (engineId === "oracle") {
+    return (
+      <p role="alert" className={warn} data-testid="rustion-relay-note">
+        The Rustion SQL relay does not support Oracle: sessions on this profile will be refused.
+      </p>
+    );
+  }
+  if (relay.failed) {
+    return (
+      <p className="min-w-0 break-words text-xs text-[var(--color-text-muted)]" data-testid="rustion-relay-note">
+        Rustion relay availability could not be checked.
+      </p>
+    );
+  }
+  const { capable, checked } = relayCapableFor(relay.status, engineId);
+  if (checked && capable === 0) {
+    return (
+      <p role="alert" className={warn} data-testid="rustion-relay-note">
+        No enabled, healthy Rustion instance advertises the SQL relay for{" "}
+        <span className="inline-block max-w-full truncate align-bottom">{engineId}</span>: sessions on this profile will be
+        refused (never dialled direct).
+      </p>
+    );
+  }
+  return null;
+}
 
 /**
  * The SQL browser's part of a database resource's Connection tab
@@ -94,6 +135,31 @@ export function SqlProfilesCard({
   const [enforcementDraft, setEnforcementDraft] = useState<SqlEnforcement>(enforcement.value);
   const [busy, setBusy] = useState(false);
   const [privileges, setPrivileges] = useState<SqlPrivileges | null>(null);
+
+  // The Rustion relay's availability: fetched lazily, once per mount, only
+  // once a profile routes through Rustion, and never blocking the render.
+  const [relay, setRelay] = useState<RelayState>({ status: null, failed: false });
+  const relayRequested = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const requestRelay = useCallback(() => {
+    if (relayRequested.current) return;
+    relayRequested.current = true;
+    rustionSqlRelayStatus()
+      .then((status) => mounted.current && setRelay({ status, failed: false }))
+      .catch(() => mounted.current && setRelay({ status: null, failed: true }));
+  }, []);
+  const anyViaRustion = sqlEntries.some(
+    (raw) => sqlProfileRustion(readSqlProfile(raw, engine?.id ?? "postgresql").form).viaRustion,
+  );
+  useEffect(() => {
+    if (anyViaRustion) requestRelay();
+  }, [anyViaRustion, requestRelay]);
 
   useEffect(() => setEnforcementDraft(enforcement.value), [enforcement.value]);
 
@@ -320,6 +386,7 @@ export function SqlProfilesCard({
               key={String((raw as Record<string, unknown>)["id"] ?? i)}
               raw={raw}
               engine={engine}
+              relay={relay}
               disabled={readOnly || !engine}
               onEdit={(form, problems) => setEditing({ form, isNew: false, problems })}
               onDelete={(form) => setDeleting(form)}
@@ -346,6 +413,8 @@ export function SqlProfilesCard({
           isNew={editing.isNew}
           storedProblems={editing.problems}
           engine={engine}
+          relay={relay}
+          onNeedRelay={requestRelay}
           resource={meta}
           resourceName={name}
           otherIds={[...known.map((p) => p.id), ...sqlEntries.map((p) => String((p as Record<string, unknown>)["id"]))]}
@@ -382,6 +451,7 @@ export function SqlProfilesCard({
 function SqlProfileRow({
   raw,
   engine,
+  relay,
   disabled,
   onEdit,
   onDelete,
@@ -390,6 +460,7 @@ function SqlProfileRow({
 }: {
   raw: unknown;
   engine: SqlEngineInfo | null;
+  relay: RelayState;
   disabled: boolean;
   onEdit: (form: SqlProfileForm, problems: string[]) => void;
   onDelete: (form: SqlProfileForm) => void;
@@ -399,6 +470,7 @@ function SqlProfileRow({
   onOpen?: (form: SqlProfileForm) => void;
 }) {
   const { form, problems } = readSqlProfile(raw, engine?.id ?? "postgresql");
+  const rustion = sqlProfileRustion(form);
   return (
     <div className="flex items-start justify-between gap-3 rounded border border-[var(--color-border)] bg-[var(--color-surface-2)] px-3 py-2">
       <div className="min-w-0 flex-1 space-y-1">
@@ -407,9 +479,12 @@ function SqlProfileRow({
           <Badge label="SQL" />
           {form.isDefault && <Badge label="DEFAULT" variant="success" />}
           {form.requireMfa && <Badge variant="info" label="MFA required" />}
+          {rustion.viaRustion && <Badge variant="info" label="Rustion required" />}
+          {rustion.record && <Badge variant="info" label="Recorded" />}
           <Badge variant="neutral" label={`TLS ${form.tlsMode}`} />
           {problems.length > 0 && <Badge variant="error" label="invalid" />}
         </div>
+        {rustion.viaRustion && <RustionRelayNote engineId={engine?.id ?? null} relay={relay} />}
         {problems.length > 0 ? (
           <ul className="list-disc pl-5 text-xs text-red-400">
             {problems.map((p, i) => (
@@ -507,6 +582,8 @@ function SqlProfileEditor({
   isNew,
   storedProblems,
   engine,
+  relay,
+  onNeedRelay,
   resource,
   resourceName,
   otherIds,
@@ -519,6 +596,9 @@ function SqlProfileEditor({
   /** Why the stored profile does not parse, when editing one that does not. */
   storedProblems: string[];
   engine: SqlEngineInfo;
+  relay: RelayState;
+  /** Ask the card to read the relay status (idempotent). */
+  onNeedRelay: () => void;
   resource: Record<string, unknown>;
   resourceName: string;
   /** Ids of every stored profile, so a new one cannot reuse one. */
@@ -543,6 +623,11 @@ function SqlProfileEditor({
       live = false;
     };
   }, [resourceName]);
+
+  const rustion = sqlProfileRustion(f);
+  useEffect(() => {
+    if (rustion.viaRustion) onNeedRelay();
+  }, [rustion.viaRustion, onNeedRelay]);
 
   const errors = validateSqlProfile(f, engine.id);
   if (isNew && otherIds.includes(f.id)) errors.push("The profile id is already used on this resource");
@@ -693,6 +778,50 @@ function SqlProfileEditor({
             </span>
           </span>
         </label>
+
+        <div className="grid grid-cols-2 gap-3" data-testid="sql-rustion-options">
+          <label className="col-span-2 flex min-w-0 items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={f.rustionRequired}
+              onChange={(e) => setF((p) => ({ ...p, rustionRequired: e.target.checked, recordSession: e.target.checked || p.recordSession }))}
+            />
+            <span className="min-w-0">
+              Require Rustion{" "}
+              <span className="text-xs text-[var(--color-text-muted)]">
+                (<code>sql.rustion.required</code>)
+              </span>
+              <span className="block text-xs text-[var(--color-text-muted)]">
+                SQL sessions for this profile go through a Rustion database relay and are refused when none is
+                available; the database password never reaches the SQL browser.
+              </span>
+            </span>
+          </label>
+          <label className="col-span-2 flex min-w-0 items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={f.rustionRequired || f.recordSession}
+              disabled={f.rustionRequired}
+              onChange={(e) => set("recordSession", e.target.checked)}
+            />
+            <span className="min-w-0">
+              Record session{" "}
+              <span className="text-xs text-[var(--color-text-muted)]">
+                (<code>sql.rustion.record</code>)
+              </span>
+              <span className="block text-xs text-[var(--color-text-muted)]">
+                {f.rustionRequired
+                  ? "Sessions through Rustion are always recorded."
+                  : "Recording happens on Rustion, so a recorded profile also goes through the relay."}
+              </span>
+            </span>
+          </label>
+          {rustion.viaRustion && (
+            <div className="col-span-2 min-w-0">
+              <RustionRelayNote engineId={engine.id} relay={relay} />
+            </div>
+          )}
+        </div>
 
         <label className="flex items-start gap-2 text-sm" data-testid="sql-agent-access">
           <input type="checkbox" checked={f.agentAccess} onChange={(e) => set("agentAccess", e.target.checked)} />

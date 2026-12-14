@@ -1872,7 +1872,8 @@ without `sql`.
     "tls": { "mode": "verify-full", "server_name": null, "ca_pem": null },
     "ceiling": ["sql_select"],
     "require_mfa": false,
-    "step_up": ["sql_drop", "sql_admin", "sql_export", "sql_script"]
+    "step_up": ["sql_drop", "sql_admin", "sql_export", "sql_script"],
+    "rustion": { "required": false, "record": false }
   },
   "credential_source": { "kind": "secret", "secret_id": "svc_netrisk_ro" }
 }
@@ -1883,6 +1884,14 @@ without `sql`.
   (`invalid_profile`); nothing is defaulted from a value that does not parse.
   Top-level keys are `id`, `name` or `label`, `is_default`, `protocol`,
   `target`, `sql` and `credential_source`; `require_mfa` lives in `sql`.
+- `sql.rustion` (T598) is optional: exactly `required` and `record`, both
+  booleans; absent is both `false`. `required: true` with `record: false` is
+  `422 invalid_profile`; `record: true` alone is valid and also routes through
+  Rustion. Either flag raises the profile's effective transport to
+  `rustion-required` with `transport_source: "profile"`, which can only
+  tighten the four Rustion policy tiers. See *SQL sessions through Rustion*
+  below. An older server's strict parser rejects the key, so clients write it
+  only when a flag is set.
 - The endpoint is `target.host`, else the resource's `hostname`, else its
   `ip_address`; `target.port`, else the resource's `port`, else the engine's
   default. `tls.mode` defaults to `verify-full`. `ceiling` is required and
@@ -5195,7 +5204,7 @@ the plugin's mount, against that caller's token, which the plugin never sees:
 |---|---|---|
 | `resource_sql_target {resource}` | `sql_gate` + grant `sql-gate` | the resource's SQL view, if the caller holds any `sql_*` capability on it |
 | `resource_sql_authorize {resource, checks[]}` | same | `PolicyGate::sql_privileges` with `SqlPurpose::Enforce`; refusals go to the denial store |
-| `resource_sql_credential {resource, profile, session_ref}` | `resource_credentials = ["sql"]` + grant `resource-credentials` | releases the profile's login under the §5.4 rules (endpoint binding, `sql` profile, not `rustion-required`) and, for a `sql.require_mfa` profile, only after this invocation redeemed a ticket for it (one ticket, one release); audited as `resource-credential-release`, never with the value |
+| `resource_sql_credential {resource, profile, session_ref, catalog?}` | `resource_credentials = ["sql"]` + grant `resource-credentials` | releases the profile's login under the §5.4 rules (endpoint binding, `sql` profile, not `rustion-required` unless the plugin declares ABI 1.6 and the engine can be relayed, see *SQL sessions through Rustion*) and, for a `sql.require_mfa` profile, only after this invocation redeemed a ticket for it (one ticket, one release); audited as `resource-credential-release`, never with the value. `catalog` (T598, string, at most 512 bytes, no control characters) names the database a relayed session opens and is ignored on a direct release |
 | `connect_ticket_redeem {resource, profile, ticket, action?}` | `sql_gate` + grant `sql-gate` | without `action`: burns a connect-MFA ticket for a `require_mfa` profile and records the redemption the release needs (`{redeemed: false}` when the profile is not gated). With `action` (T126): always demands and burns a ticket minted for exactly that canonical action (`bad_request` for a malformed one, `refused` for any other ticket), answers `{redeemed: true, method, action}`, and records nothing a release could use |
 
 Errors are `code` or `code: detail`, checked in this order: `forbidden` (the
@@ -5215,13 +5224,15 @@ records:
 | `dynamic_not_available` | a `dynamic` credential source (Phase 9) |
 | `credential_missing`, `credential_invalid` | the secret is absent, or lacks a string `username` / `password` |
 | `endpoint_unbound`, `endpoint_invalid`, `endpoint_mismatch` | the secret's `sql_endpoint` is absent, malformed, or does not name the profile's endpoint |
-| `rustion_required`, `transport_policy` | the effective transport is `rustion-required` (naming the tier), or a Rustion lock violation |
+| `rustion_required`, `transport_policy` | the effective transport is `rustion-required` (naming the tier) for a plugin below ABI 1.6, or a Rustion lock violation |
+| `rustion_sql_unavailable`, `rustion_sql_rejected`, `rustion_sql_failed` | the Rustion SQL relay route (ABI 1.6, T598): no enrolled bastion advertises the relay for the engine, or the engine is unsupported; a bastion refused or did not echo the engine; a vault-side envelope or master-key failure |
 | `mfa_required` | a `sql.require_mfa` profile without a ticket redeemed in this invocation |
 
 `resource_sql_target` returns the engine, its default port, `hostname`,
 `ip_address`, `database_name`, `enforcement`, the effective `transport` and
 `transport_source`, every `sql` profile strictly parsed (`profiles`, with the
-resolved `endpoint` and the secret's id, never a value) and the ones that do
+resolved `endpoint`, the secret's id never a value, its own `transport` and
+`transport_source` and its `rustion` block) and the ones that do
 not parse (`invalid_profiles`, with `reason` and `error`).
 
 With ABI 1.4 or later and `caller_identity = true`, `audit_emit` inside a caller-bound
@@ -5231,6 +5242,82 @@ namespace and token HMAC, and written to that namespace's chain.
 The SDK's `connect_ticket_redeem_action` sends `action`. A host older than
 T126 answers it with `bad_request` (it refused every `action`), so a plugin
 needing step-up fails closed there; the ABI minor is unchanged.
+
+### SQL sessions through Rustion (v2, plugin ABI 1.6)
+
+T598; design in features/sql-browser.md §6.6. **The vault side is tested
+against a mock bastion and mock relay openers; no Rustion database relay
+exists yet, so no session has been relayed end to end.** Plugin ABI minor 6
+adds no host call: it changes what `resource_sql_credential` may answer for a
+plugin that declares `abi_version = "1.6"`.
+
+For a profile whose effective transport is `rustion-required`:
+
+| Plugin ABI | Engine | Result |
+|---|---|---|
+| below 1.6 | any | `rustion_required`, as before |
+| 1.6 or later | Oracle or anything but `postgresql`, `mysql`, `mariadb`, `mssql` | `rustion_sql_unavailable` |
+| 1.6 or later | `postgresql`, `mysql`, `mariadb`, `mssql` | the host opens a Rustion SQL relay session and answers with a ticket |
+
+`rustion-preferred` and `direct` release directly, as before; a 1.6 plugin's
+direct reply carries `transport: "direct"` in addition. The host checks the
+endpoint binding and, for `require_mfa`, spends the MFA redemption before it
+asks the bastion. It posts a BVRG-v1 `open` envelope (the database password
+sealed in `material`, `session.recording = "always"`, `max_renewals = 0`) only
+to a bastion whose `GET /v1/authorities/self` carries
+`"sql_relay": {"v": 1, "engines": [...]}` naming the engine, and kills and
+refuses (`rustion_sql_rejected`) a `201` whose `protocol` does not echo it.
+There is no fallback to a direct dial. The relayed reply is:
+
+~~~json
+{
+  "resource": "db1", "profile": "netrisk-ro", "secret_id": "svc_netrisk_ro",
+  "endpoint": "db1.example.net:3306",
+  "username": "bv-ticket", "password": "<single-use ticket>",
+  "transport": "rustion",
+  "relay": {
+    "host": "...", "port": 0,
+    "tls": {"mode": "pinned", "cert_pem": "..."},
+    "session_id": "...", "bastion_id": "...", "bastion_name": "...",
+    "recording_id": "...", "expires_at": "..."
+  }
+}
+~~~
+
+`endpoint` is the upstream the credential was released for; the database
+password is not in the reply. `relay.tls` is `{"mode": "pinned", "cert_pem"}`
+when the target record has `tls_pinned_cert_pem`, else `{"mode":
+"verify-full", "server_name"}` with the dial host. The plugin dials the relay
+over mandatory TLS as `bv-ticket` with the ticket as the password.
+
+Audit: `resource-credential-release` gains `transport` (`direct` or
+`rustion`) once the route is decided and, on the relay route, `bastion_id`,
+`rustion_session_id` and `recording_id`, never the ticket or the password.
+Rustion's `session.open` line carries `transport=rustion protocol=<engine>`
+and the session is registered as a pending recording, so it is linked by the
+existing `recording.ready` webhook and poller (`recording.linked`). The
+plugin's `dbms.session.open` and `dbms.session.close` carry `transport`,
+`bastion_id`, `rustion_session_id` and `recording_id` for a relayed session.
+
+**`GET /v2/rustion/sql-relay/status`** (`read` on `rustion/v2/sql-relay/status`;
+the standard path ACL) reports which enrolled bastions advertise the relay.
+Informational only: an open re-reads the capability.
+
+~~~json
+{
+  "engines": ["postgresql", "mysql", "mariadb", "mssql"],
+  "bastions": [
+    {"bastion_id": "...", "bastion_name": "...", "enabled": true,
+     "routable": true, "sql_relay": true,
+     "engines": ["postgresql", "mysql"], "reason": null}
+  ]
+}
+~~~
+
+Each enabled target's `/v1/authorities/self` is probed with a 5 s timeout;
+`reason` is a string or `null`.
+The desktop app wraps it as the Tauri command `rustion_sql_relay_status`.
+Nothing was added to `v1`.
 
 ### SQL browser plugin (`dbms-management`, v2)
 

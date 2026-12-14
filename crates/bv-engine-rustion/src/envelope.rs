@@ -76,6 +76,38 @@ pub struct CredentialMaterial {
     /// exchange with the smart-card identity. `None` for every other
     /// kind.
     pub rdp_cert: Option<RdpCertMaterial>,
+    /// For a SQL relay open (`features/sql-browser.md` §6.6, T598): how the
+    /// bastion opens the upstream database, sealed into `credential.extra`
+    /// under `database` / `instance` / `tls_mode` / `tls_server_name` /
+    /// `tls_ca_pem`. `material` carries the password. `None` for every other
+    /// kind.
+    pub sql: Option<SqlRelayExtra>,
+}
+
+/// The engines the Rustion database relay speaks (contract v1). Oracle is
+/// out of scope: a SQL relay open for any other protocol is refused before
+/// anything is sealed.
+pub const SQL_RELAY_ENGINES: [&str; 4] = ["postgresql", "mysql", "mariadb", "mssql"];
+
+/// Is `protocol` one of [`SQL_RELAY_ENGINES`]?
+pub fn is_sql_relay_engine(protocol: &str) -> bool {
+    SQL_RELAY_ENGINES.contains(&protocol)
+}
+
+/// The upstream leg of a SQL relay session, as the bastion dials it. None of
+/// it is secret, but it travels sealed with the password so the bastion
+/// cannot be told a different database than the vault released for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlRelayExtra {
+    /// Catalog / database name to open.
+    pub database: Option<String>,
+    /// SQL Server named instance.
+    pub instance: Option<String>,
+    /// `disable | require | verify-ca | verify-full`: how the bastion dials
+    /// the database. Never weakened on the way.
+    pub tls_mode: String,
+    pub tls_server_name: Option<String>,
+    pub tls_ca_pem: Option<String>,
 }
 
 /// Smart-card material for an `rdp-cert` envelope. The certificate DER
@@ -115,7 +147,48 @@ fn build_credential_extra(credential: &CredentialMaterial) -> Option<ciborium::v
         }
         return Some(CborValue::Map(map));
     }
+    if let Some(sql) = &credential.sql {
+        // SQL relay: the upstream's database, instance and TLS, in the keys
+        // the Rustion relay contract names. Optional keys are left out when
+        // unset rather than sent empty.
+        let text = |k: &str, v: &str| (CborValue::Text(k.to_string()), CborValue::Text(v.to_string()));
+        let mut map = vec![text("tls_mode", &sql.tls_mode)];
+        for (k, v) in [
+            ("database", &sql.database),
+            ("instance", &sql.instance),
+            ("tls_server_name", &sql.tls_server_name),
+            ("tls_ca_pem", &sql.tls_ca_pem),
+        ] {
+            if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
+                map.push(text(k, v));
+            }
+        }
+        return Some(CborValue::Map(map));
+    }
     None
+}
+
+/// The open rules for a SQL relay session, checked before anything is
+/// sealed: a relay engine as the target protocol, a `password` credential
+/// (the only kind the relay contract v1 seals for a database), and a known
+/// upstream TLS mode.
+pub fn validate_sql_relay_form(protocol: &str, credential_kind: &str, tls_mode: &str) -> Result<(), OpenEnvelopeError> {
+    if !is_sql_relay_engine(protocol) {
+        return Err(OpenEnvelopeError::ExecForm {
+            code: "sql_relay_protocol_unsupported",
+            detail: "sql_relay_engines_are_postgresql_mysql_mariadb_mssql",
+        });
+    }
+    if credential_kind != "password" {
+        return Err(OpenEnvelopeError::ExecForm {
+            code: "sql_relay_credential_unsupported",
+            detail: "sql_relay_seals_a_password_only",
+        });
+    }
+    if !matches!(tls_mode, "disable" | "require" | "verify-ca" | "verify-full") {
+        return Err(OpenEnvelopeError::ExecForm { code: "sql_relay_tls_mode_invalid", detail: "unknown_tls_mode" });
+    }
+    Ok(())
 }
 
 /// Longest command an `exec` open may seal (Rustion
@@ -261,6 +334,15 @@ pub fn build_open(
     recording: &str,
     kind: OpenKind<'_>,
 ) -> Result<BuiltEnvelope, OpenEnvelopeError> {
+    // A SQL relay open is an interactive one whose protocol names the
+    // engine (the relay contract adds no `kind`); never combined with exec
+    // or agent RDP.
+    if let Some(sql) = &credential.sql {
+        if kind != OpenKind::Interactive {
+            return Err(OpenEnvelopeError::ExecForm { code: "sql_relay_kind_invalid", detail: "two_kinds" });
+        }
+        validate_sql_relay_form(op_target_protocol, &credential.kind, &sql.tls_mode)?;
+    }
     let (kind, command) = match kind {
         OpenKind::Interactive => (None, None),
         OpenKind::Exec { command } => {
@@ -656,6 +738,7 @@ mod tests {
                 material: b"hunter2".to_vec(),
                 cert: None,
                 rdp_cert: None,
+                sql: None,
             },
             3600,
             3,
@@ -697,6 +780,7 @@ mod tests {
                     .to_vec(),
                 cert: Some("ssh-ed25519-cert-v01@openssh.com AAAA... alice".into()),
                 rdp_cert: None,
+                sql: None,
             },
             900,
             0,
@@ -753,6 +837,7 @@ mod tests {
                     pin: "0000".into(),
                     domain: "CORP".into(),
                 }),
+                sql: None,
             },
             900,
             0,
@@ -791,6 +876,84 @@ mod tests {
         assert_eq!(domain, "CORP");
     }
 
+    /// A SQL relay open (T598) seals the password in `material` and the
+    /// upstream's database / instance / TLS under `extra`, in the relay
+    /// contract's keys, with the engine as the target protocol and no
+    /// `kind`. Unset optional keys are left out; an Oracle target, a
+    /// non-password credential, an unknown TLS mode or an exec kind are
+    /// refused before anything is sealed.
+    #[test]
+    fn build_open_sql_relay_seals_upstream_in_extra_and_refuses_the_rest() {
+        let master = BvrgMasterSigningKey::generate().unwrap();
+        let master_pub = master.public_key();
+        let kp = MlKem768Provider.generate_keypair().unwrap();
+        let target = synthetic_target_with_kem_pub(kp.public_key());
+        let sql = |kind: &str, tls_mode: &str| CredentialMaterial {
+            kind: kind.into(),
+            username: "svc_ro".into(),
+            material: b"db-pw".to_vec(),
+            cert: None,
+            rdp_cert: None,
+            sql: Some(SqlRelayExtra {
+                database: Some("netrisk".into()),
+                instance: None,
+                tls_mode: tls_mode.into(),
+                tls_server_name: Some("db1.internal".into()),
+                tls_ca_pem: None,
+            }),
+        };
+        let open = |protocol: &str, cred: CredentialMaterial, kind: OpenKind<'_>| {
+            build_open(&master, &target, &op_ctx(), "db1.internal", 5432, protocol, None, cred, 900, 0, "always", kind)
+        };
+
+        let built = open("postgresql", sql("password", "verify-full"), OpenKind::Interactive).expect("build_open");
+        let verified = bvrg::verify(&built.bytes, &master_pub, kp.secret_key()).expect("verify");
+        assert_eq!(verified.payload.kind, None, "the relay contract adds no kind");
+        assert_eq!(verified.payload.target.as_ref().unwrap().protocol, "postgresql");
+        assert_eq!(verified.payload.session.as_ref().unwrap().recording, "always");
+        let cred = verified.payload.credential.unwrap();
+        assert_eq!((cred.kind.as_str(), cred.material.as_slice()), ("password", b"db-pw".as_slice()));
+        let ciborium::value::Value::Map(pairs) = cred.extra.expect("extra map") else {
+            panic!("extra must be a CBOR map");
+        };
+        let keys: Vec<(&str, &str)> =
+            pairs.iter().filter_map(|(k, v)| Some((k.as_text()?, v.as_text()?))).collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            vec![("tls_mode", "verify-full"), ("database", "netrisk"), ("tls_server_name", "db1.internal")],
+            "unset instance and CA are left out"
+        );
+
+        for engine in SQL_RELAY_ENGINES {
+            assert!(open(engine, sql("password", "require"), OpenKind::Interactive).is_ok(), "{engine}");
+        }
+        let refused = |r: Result<BuiltEnvelope, OpenEnvelopeError>| match r {
+            Err(OpenEnvelopeError::ExecForm { code, .. }) => code,
+            Err(other) => panic!("expected a form refusal, got {other}"),
+            Ok(_) => panic!("expected a form refusal"),
+        };
+        assert_eq!(
+            refused(open("oracle", sql("password", "verify-full"), OpenKind::Interactive)),
+            "sql_relay_protocol_unsupported"
+        );
+        assert_eq!(
+            refused(open("ssh", sql("password", "verify-full"), OpenKind::Interactive)),
+            "sql_relay_protocol_unsupported"
+        );
+        assert_eq!(
+            refused(open("mysql", sql("ssh-password", "verify-full"), OpenKind::Interactive)),
+            "sql_relay_credential_unsupported"
+        );
+        assert_eq!(
+            refused(open("mysql", sql("password", "prefer"), OpenKind::Interactive)),
+            "sql_relay_tls_mode_invalid"
+        );
+        assert_eq!(
+            refused(open("mysql", sql("password", "verify-full"), OpenKind::Exec { command: "id" })),
+            "sql_relay_kind_invalid"
+        );
+    }
+
     const PIN: &str = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
 
     fn password(material: &[u8]) -> CredentialMaterial {
@@ -800,6 +963,7 @@ mod tests {
             material: material.to_vec(),
             cert: None,
             rdp_cert: None,
+            sql: None,
         }
     }
 
@@ -928,6 +1092,7 @@ mod tests {
             material: b"pw".to_vec(),
             cert: None,
             rdp_cert: None,
+            sql: None,
         };
         let open = |protocol: &str, binding: &str| {
             build_open(

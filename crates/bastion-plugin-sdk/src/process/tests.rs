@@ -201,3 +201,47 @@ fn host_errors_keep_their_code_and_detail() {
     let e = HostCallError::from_reply("no_invocation");
     assert_eq!((e.code.as_str(), e.detail.as_str()), ("no_invocation", ""));
 }
+
+/// ABI 1.6 (T598): a relayed release carries the relay listener and the
+/// ticket; a `rustion` reply without a usable relay block is refused rather
+/// than read as a direct release, and an older reply still parses.
+#[test]
+fn a_relayed_release_parses_strictly() {
+    let relayed = json!({
+        "resource": "db", "profile": "ro", "secret_id": "s", "endpoint": "db1:5432",
+        "username": "bv-ticket", "password": "tkt_1", "transport": "rustion",
+        "relay": {"host": "relay.internal", "port": 15432, "session_id": "rs-1", "bastion_id": "rt_1",
+                  "bastion_name": "b", "recording_id": "rec_1", "expires_at": "",
+                  "tls": {"mode": "verify-full", "server_name": "relay.internal"}},
+    });
+    let c = parse_sql_credential(relayed.clone()).unwrap();
+    assert_eq!((c.transport.as_str(), c.password.as_str()), ("rustion", "tkt_1"));
+    let relay = c.relay.clone().unwrap();
+    assert_eq!((relay.host.as_str(), relay.port), ("relay.internal", 15432));
+    assert_eq!(relay.tls, SqlRelayTls::VerifyFull { server_name: "relay.internal".into() });
+    assert!(!format!("{c:?}").contains("tkt_1"));
+
+    for broken in [
+        json!(null),
+        json!({"host": "relay.internal", "port": 0, "tls": {"mode": "verify-full", "server_name": "x"}}),
+        json!({"host": "", "port": 1, "tls": {"mode": "verify-full", "server_name": "x"}}),
+        json!({"host": "relay.internal", "port": 1, "tls": {"mode": "require"}}),
+        json!({"host": "relay.internal", "port": 1, "tls": {"mode": "pinned", "cert_pem": ""}}),
+        json!({"host": "relay.internal", "port": 1}),
+    ] {
+        let mut v = relayed.clone();
+        v["relay"] = broken.clone();
+        assert_eq!(parse_sql_credential(v).unwrap_err().code, "bad_reply", "{broken}");
+    }
+    let mut no_relay = relayed.clone();
+    no_relay.as_object_mut().unwrap().remove("relay");
+    assert_eq!(parse_sql_credential(no_relay).unwrap_err().code, "bad_reply");
+    let mut odd = relayed.clone();
+    odd["transport"] = json!("bastion");
+    assert_eq!(parse_sql_credential(odd).unwrap_err().code, "bad_reply");
+
+    let old = json!({"resource": "db", "profile": "ro", "secret_id": "s", "endpoint": "db1:5432",
+                     "username": "svc", "password": PASSWORD});
+    let c = parse_sql_credential(old).unwrap();
+    assert_eq!((c.transport.as_str(), c.relay.is_none(), c.password.as_str()), ("", true, PASSWORD));
+}

@@ -260,6 +260,17 @@ pub async fn rustion_target_health_all(state: State<'_, AppState>) -> CmdResult<
     Ok(arr.into_iter().map(health_from_value).collect())
 }
 
+/// Which Rustion instances can relay a SQL session, and for which engines
+/// (`GET rustion/v2/sql-relay/status`). The data is returned as the server
+/// shaped it: `{ engines: [..], bastions: [{ bastion_id, bastion_name,
+/// enabled, routable, sql_relay, engines, reason }] }`.
+#[tauri::command]
+pub async fn rustion_sql_relay_status(state: State<'_, AppState>) -> CmdResult<Value> {
+    let resp = make_request(&state, Operation::Read, format!("{RUSTION_MOUNT}v2/sql-relay/status"), None).await?;
+    let data = resp.and_then(|r| r.data).unwrap_or_default();
+    Ok(Value::Object(data))
+}
+
 #[tauri::command]
 pub async fn rustion_target_probe(
     state: State<'_, AppState>,

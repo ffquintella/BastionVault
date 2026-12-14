@@ -161,46 +161,72 @@ async fn sql_host_calls_refuse_in_the_same_order() {
     }
 }
 
-/// §5.4 rules 3–5 decide the same on both sides.
+/// §5.4 rules 3–5 decide the same on both sides, for a plugin that predates
+/// the relay and one that speaks it (ABI 1.6, T598): same route, same code.
 #[test]
 fn release_rules_agree() {
-    let cases: Vec<(&str, &str, Option<Value>, &str)> = vec![
-        ("sql", "direct", Some(json!("db1:5432")), "db1:5432"),
-        ("sql", "rustion-preferred", Some(json!(["x:1", "DB1:5432"])), "db1:5432"),
-        ("ssh", "direct", Some(json!("db1:5432")), "db1:5432"),
-        ("sql", "rustion-required", Some(json!("db1:5432")), "db1:5432"),
-        ("sql", "bastion", Some(json!("db1:5432")), "db1:5432"),
-        ("sql", "direct", None, "db1:5432"),
-        ("sql", "direct", Some(json!([])), "db1:5432"),
-        ("sql", "direct", Some(json!(5432)), "db1:5432"),
-        ("sql", "direct", Some(json!(["db1"])), "db1:5432"),
-        ("sql", "direct", Some(json!("db1:5433")), "db1:5432"),
-        ("sql", "direct", Some(json!("[::1]:5432")), "[::1]:5432"),
+    let cases: Vec<(&str, &str, &str, Option<Value>, &str)> = vec![
+        ("sql", "postgresql", "direct", Some(json!("db1:5432")), "db1:5432"),
+        ("sql", "postgresql", "rustion-preferred", Some(json!(["x:1", "DB1:5432"])), "db1:5432"),
+        ("ssh", "postgresql", "direct", Some(json!("db1:5432")), "db1:5432"),
+        ("sql", "postgresql", "rustion-required", Some(json!("db1:5432")), "db1:5432"),
+        ("sql", "mssql", "rustion-required", Some(json!("db1:5432")), "db1:5432"),
+        ("sql", "oracle", "rustion-required", Some(json!("db1:5432")), "db1:5432"),
+        ("sql", "postgresql", "rustion-required", None, "db1:5432"),
+        ("sql", "postgresql", "rustion-required", Some(json!("db2:5432")), "db1:5432"),
+        ("sql", "postgresql", "bastion", Some(json!("db1:5432")), "db1:5432"),
+        ("sql", "postgresql", "direct", None, "db1:5432"),
+        ("sql", "postgresql", "direct", Some(json!([])), "db1:5432"),
+        ("sql", "postgresql", "direct", Some(json!(5432)), "db1:5432"),
+        ("sql", "postgresql", "direct", Some(json!(["db1"])), "db1:5432"),
+        ("sql", "postgresql", "direct", Some(json!("db1:5433")), "db1:5432"),
+        ("sql", "postgresql", "direct", Some(json!("[::1]:5432")), "[::1]:5432"),
     ];
-    for (protocol, transport, bound, endpoint) in cases {
-        let real = check_release(&SqlReleaseMaterial {
-            protocol: protocol.into(),
-            endpoint: SqlEndpoint::parse(endpoint).unwrap(),
-            transport: transport.into(),
-            transport_source: "tier".into(),
-            secret_id: "s".into(),
-            sql_endpoint: bound.clone(),
-            username: "u".into(),
-            password: zeroize::Zeroizing::new("p".into()),
-            require_mfa: false,
-        })
-        .map_err(|r| r.reason());
-        let mock = mock_check_release(&MockRelease {
-            protocol: protocol.into(),
-            endpoint: endpoint.into(),
-            transport: transport.into(),
-            secret_id: "s".into(),
-            sql_endpoint: bound.clone(),
-            username: "u".into(),
-            password: "p".into(),
-            require_mfa: false,
-        });
-        assert_eq!(real, mock, "{protocol} {transport} {bound:?} {endpoint}");
+    for speaks_relay in [false, true] {
+        for (protocol, engine, transport, bound, endpoint) in cases.iter().cloned() {
+            let real = check_release(
+                &SqlReleaseMaterial {
+                    protocol: protocol.into(),
+                    engine: engine.into(),
+                    endpoint: SqlEndpoint::parse(endpoint).unwrap(),
+                    transport: transport.into(),
+                    transport_source: "tier".into(),
+                    secret_id: "s".into(),
+                    sql_endpoint: bound.clone(),
+                    username: "u".into(),
+                    password: zeroize::Zeroizing::new("p".into()),
+                    require_mfa: false,
+                    relay: Default::default(),
+                },
+                speaks_relay,
+            )
+            .map(|route| match route {
+                sql_host::ReleaseRoute::Direct => "direct",
+                sql_host::ReleaseRoute::RustionRelay => "rustion",
+            })
+            .map_err(|r| r.reason());
+            let mock = mock_check_release(
+                &MockRelease {
+                    protocol: protocol.into(),
+                    engine: engine.into(),
+                    endpoint: endpoint.into(),
+                    transport: transport.into(),
+                    secret_id: "s".into(),
+                    sql_endpoint: bound.clone(),
+                    username: "u".into(),
+                    password: "p".into(),
+                    require_mfa: false,
+                },
+                speaks_relay,
+            );
+            assert_eq!(real, mock, "{protocol} {engine} {transport} {bound:?} {endpoint} relay={speaks_relay}");
+        }
+    }
+    // The minor that switches the relay on is the same number on both sides.
+    let mut m = sql_manifest(false);
+    for minor in [4u32, 5, 6, 7] {
+        m.abi_version = format!("1.{minor}");
+        assert_eq!(sql_host::speaks_sql_relay(&m), minor >= 6, "1.{minor}");
     }
 }
 

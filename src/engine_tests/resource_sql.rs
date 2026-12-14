@@ -416,6 +416,69 @@ mod resource_sql_tests {
         assert_never_leaked(&f);
     }
 
+    /// T598: a profile's `sql.rustion` raises its own transport to
+    /// `rustion-required` (source `profile`) on a direct resource, and only
+    /// its own; a pre-1.6 plugin is still refused `rustion_required`, and a
+    /// 1.6 plugin with no relay enrolled is refused `rustion_sql_unavailable`.
+    /// Never the password, never direct.
+    #[tokio::test]
+    async fn a_profile_that_requires_rustion_is_relayed_or_refused_never_direct() {
+        let f = fixture("sql_profile_rustion").await;
+        let mut list = profiles();
+        let relayed = json!({ "catalog": "netrisk", "ceiling": ["sql_select"],
+                              "rustion": { "required": true, "record": true } });
+        let recorded = json!({ "catalog": "netrisk", "ceiling": ["sql_select"], "rustion": { "record": true } });
+        let unrecorded = json!({ "ceiling": ["sql_select"], "rustion": { "required": true, "record": false } });
+        for (id, sql) in [("relayed", relayed), ("recorded", recorded), ("unrecorded", unrecorded)] {
+            list.as_array_mut().unwrap().push(sql_profile(id, sql, secret("svc_ro")));
+        }
+        f.root_write(
+            &format!("resources/resources/{RESOURCE}"),
+            json!({
+                "name": RESOURCE, "type": "database", "engine": "mysql",
+                "hostname": "db1.example.net", "connection_profiles": list
+            }),
+        )
+        .await;
+        let old = granted_plugin(&f).await;
+        let (_, ana) = f.user("ana", READER).await;
+
+        let t = f.host(&old, &ana, "resource_sql_target", json!({ "resource": RESOURCE })).await.unwrap();
+        let by_id =
+            |id: &str| t["target"]["profiles"].as_array().unwrap().iter().find(|p| p["id"] == id).cloned().unwrap();
+        for id in ["relayed", "recorded"] {
+            let p = by_id(id);
+            assert_eq!(
+                (p["transport"].as_str(), p["transport_source"].as_str()),
+                (Some("rustion-required"), Some("profile"))
+            );
+        }
+        assert_eq!(by_id("relayed")["rustion"], json!({ "required": true, "record": true }));
+        assert_eq!(by_id("ro")["transport"], "direct", "a sibling profile keeps the tiers' transport");
+        assert_eq!(t["target"]["transport"], "direct");
+        let invalid: Vec<&str> =
+            t["target"]["invalid_profiles"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
+        assert!(invalid.contains(&"unrecorded"), "required without recording is refused: {invalid:?}");
+
+        let release = |profile: &str| json!({ "resource": RESOURCE, "profile": profile, "session_ref": "s-1" });
+        for profile in ["relayed", "recorded"] {
+            let e = f.host(&old, &ana, "resource_sql_credential", release(profile)).await.unwrap_err();
+            assert_eq!(code(&e), ("refused", "rustion_required"), "{profile}: {e}");
+            assert!(e.contains("profile"), "the refusal names the tier: {e}");
+        }
+
+        let mut relay_plugin = sql_manifest();
+        relay_plugin.abi_version = "1.6".into();
+        for k in SqlGrantKind::ALL {
+            sql_grants::put(f.core.barrier().as_storage(), k, &relay_plugin, "admin", "t".into()).await.unwrap();
+        }
+        let e = f.host(&relay_plugin, &ana, "resource_sql_credential", release("relayed")).await.unwrap_err();
+        assert_eq!(code(&e), ("refused", "rustion_sql_unavailable"), "{e}");
+        let ok = f.host(&relay_plugin, &ana, "resource_sql_credential", release("ro")).await.unwrap();
+        assert_eq!((ok["transport"].as_str(), ok["password"].as_str()), (Some("direct"), Some(PLANTED)));
+        assert_never_leaked(&f);
+    }
+
     /// Only `database` resources of the five engines, and only while the
     /// type configuration offers `sql`.
     #[tokio::test]

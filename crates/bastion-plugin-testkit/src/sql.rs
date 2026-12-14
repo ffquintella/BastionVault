@@ -2,7 +2,8 @@
 //! §9.2): `resource_sql_target`, `resource_sql_authorize`,
 //! `resource_sql_credential`, `connect_ticket_redeem`, and the actor-stamped
 //! `audit_emit`. Same check order, error codes and release rules as
-//! `src/plugins/sql_host.rs`; `tests/test_plugin_testkit_parity.rs` compares.
+//! `src/plugins/sql_host.rs`, including the ABI 1.6 Rustion relay reply
+//! (T598); `tests/test_plugin_testkit_parity.rs` compares.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,6 +30,8 @@ pub const SQL_CAPABILITIES: [&str; 11] = [
 #[derive(Debug, Clone)]
 pub struct MockRelease {
     pub protocol: String,
+    /// The resource's engine (`postgresql`, …): the relay serves four.
+    pub engine: String,
     /// The endpoint the plugin would dial, `host:port`.
     pub endpoint: String,
     /// `direct`, `rustion-preferred` or `rustion-required`.
@@ -48,6 +51,7 @@ impl MockRelease {
     pub fn bound(endpoint: &str, username: &str, password: &str) -> Self {
         Self {
             protocol: "sql".into(),
+            engine: "postgresql".into(),
             endpoint: endpoint.into(),
             transport: "direct".into(),
             secret_id: format!("{username}-secret"),
@@ -58,6 +62,41 @@ impl MockRelease {
         }
     }
 }
+
+/// A mocked Rustion SQL relay session (ABI 1.6): what the host hands a
+/// plugin that speaks the relay for a `rustion-required` profile.
+#[derive(Debug, Clone)]
+pub struct MockRelay {
+    pub host: String,
+    pub port: u16,
+    /// `{"mode": "pinned", "cert_pem"}` or `{"mode": "verify-full", "server_name"}`.
+    pub tls: Value,
+    pub ticket: String,
+    pub session_id: String,
+    pub bastion_id: String,
+    pub recording_id: String,
+}
+
+impl MockRelay {
+    /// A relay on `host:port` verified by name.
+    pub fn verify_full(host: &str, port: u16, ticket: &str) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            tls: json!({"mode": "verify-full", "server_name": host}),
+            ticket: ticket.into(),
+            session_id: "rs-1".into(),
+            bastion_id: "rt_1".into(),
+            recording_id: "rec_1".into(),
+        }
+    }
+}
+
+/// The relay contract's fixed login of a ticket.
+pub const SQL_RELAY_TICKET_USER: &str = "bv-ticket";
+
+/// The engines the Rustion SQL relay serves (contract v1).
+pub const SQL_RELAY_ENGINES: [&str; 4] = ["postgresql", "mysql", "mariadb", "mssql"];
 
 /// Mocked SQL substrate state.
 #[derive(Debug, Clone, Default)]
@@ -78,6 +117,9 @@ pub(crate) struct SqlMock {
     /// Redemptions not yet spent by a release: (entity, namespace,
     /// resource, profile). The host scopes them to one invocation.
     pub redeemed: BTreeSet<(String, String, String, String)>,
+    /// The Rustion relay a `rustion-required` release opens for a 1.6
+    /// plugin; `None` = no capable relay (`rustion_sql_unavailable`).
+    pub relay: Option<MockRelay>,
 }
 
 impl TestHostBuilder {
@@ -112,6 +154,13 @@ impl TestHostBuilder {
     /// What the resource engine holds for `(resource, profile)`.
     pub fn sql_release(mut self, resource: &str, profile: &str, release: MockRelease) -> Self {
         self.sql.releases.insert((canonical(resource), profile.to_string()), release);
+        self
+    }
+
+    /// The Rustion SQL relay that serves `rustion-required` releases to an
+    /// ABI 1.6 plugin. Without one they are refused `rustion_sql_unavailable`.
+    pub fn sql_relay(mut self, relay: MockRelay) -> Self {
+        self.sql.relay = Some(relay);
         self
     }
 
@@ -197,16 +246,19 @@ pub fn parse_endpoint(s: &str) -> Option<(String, u16)> {
     Some((host.to_ascii_lowercase(), port))
 }
 
-/// Mirror of `sql_host::check_release`: `Ok` or the refusal reason.
-pub fn check_release(m: &MockRelease) -> Result<(), &'static str> {
+/// Mirror of `sql_host::check_release`: the route (`"direct"` or
+/// `"rustion"`) or the refusal reason. `speaks_relay` is ABI minor >= 6.
+pub fn check_release(m: &MockRelease, speaks_relay: bool) -> Result<&'static str, &'static str> {
     if m.protocol != "sql" {
         return Err("profile_not_sql");
     }
-    match m.transport.as_str() {
-        "direct" | "rustion-preferred" => {}
-        "rustion-required" => return Err("rustion_required"),
+    let route = match m.transport.as_str() {
+        "direct" | "rustion-preferred" => "direct",
+        "rustion-required" if !speaks_relay => return Err("rustion_required"),
+        "rustion-required" if !SQL_RELAY_ENGINES.contains(&m.engine.as_str()) => return Err("rustion_sql_unavailable"),
+        "rustion-required" => "rustion",
         _ => return Err("transport_unknown"),
-    }
+    };
     let entries: Vec<&Value> = match &m.sql_endpoint {
         None | Some(Value::Null) => return Err("endpoint_unbound"),
         Some(v @ Value::String(_)) => vec![v],
@@ -222,7 +274,7 @@ pub fn check_release(m: &MockRelease) -> Result<(), &'static str> {
         .collect::<Result<_, _>>()?;
     let target = parse_endpoint(&m.endpoint).ok_or("endpoint_invalid")?;
     if bound.contains(&target) {
-        Ok(())
+        Ok(route)
     } else {
         Err("endpoint_mismatch")
     }
@@ -249,7 +301,7 @@ impl TestHost {
             let e = err("not_granted", format!("the `{grant}` grant is absent or voided"));
             drop(st);
             if credentials {
-                self.record_release(&caller, params, "", Err(&e));
+                self.record_release(&caller, params, "", Err(&e), None);
             }
             return Err(e);
         }
@@ -296,7 +348,7 @@ impl TestHost {
                 let e = err("no_sql_privilege", "the caller holds no SQL privilege on this resource");
                 drop(st);
                 if credentials {
-                    self.record_release(&caller, params, "", Err(&e));
+                    self.record_release(&caller, params, "", Err(&e), None);
                 }
                 Err(e)
             }
@@ -341,39 +393,79 @@ impl TestHost {
                 let Some(release) = release else {
                     drop(st);
                     let e = err("not_found", "profile_not_found: no such sql profile");
-                    self.record_release(&caller, params, "", Err(&e));
+                    self.record_release(&caller, params, "", Err(&e), None);
                     return Err(e);
                 };
                 // Last, as on the host: a fixable refusal does not spend it.
                 let key = (caller.entity_id.clone(), caller.namespace.clone(), resource.clone(), profile);
-                let checked = check_release(&release).and_then(|()| {
+                let speaks_relay = self.abi_minor >= 6;
+                let relay = sql.relay.clone();
+                let checked = check_release(&release, speaks_relay).and_then(|route| {
                     if release.require_mfa && !sql.redeemed.remove(&key) {
                         Err("mfa_required")
+                    } else if route == "rustion" && relay.is_none() {
+                        Err("rustion_sql_unavailable")
                     } else {
-                        Ok(())
+                        Ok(route)
                     }
                 });
                 drop(st);
                 let result = checked
-                    .map(|()| {
-                        json!({"resource": resource, "profile": text("profile"), "secret_id": release.secret_id,
-                            "endpoint": release.endpoint, "username": release.username, "password": release.password})
+                    .map(|route| {
+                        let mut reply = json!({"resource": resource, "profile": text("profile"),
+                            "secret_id": release.secret_id, "endpoint": release.endpoint});
+                        match (route, &relay) {
+                            ("rustion", Some(r)) => {
+                                reply["username"] = json!(SQL_RELAY_TICKET_USER);
+                                reply["password"] = json!(r.ticket);
+                                reply["transport"] = json!("rustion");
+                                reply["relay"] = json!({"host": r.host, "port": r.port, "tls": r.tls,
+                                    "session_id": r.session_id, "bastion_id": r.bastion_id,
+                                    "bastion_name": "mock-bastion", "recording_id": r.recording_id,
+                                    "expires_at": ""});
+                            }
+                            _ => {
+                                reply["username"] = json!(release.username);
+                                reply["password"] = json!(release.password);
+                                if speaks_relay {
+                                    reply["transport"] = json!("direct");
+                                }
+                            }
+                        }
+                        (route, reply)
                     })
                     .map_err(|reason| err("refused", reason));
-                self.record_release(&caller, params, &release.secret_id, result.as_ref().map(|_| ()));
-                result
+                let audited = result.as_ref().map(|(route, _)| *route);
+                self.record_release(&caller, params, &release.secret_id, audited, relay.as_ref());
+                result.map(|(_, reply)| reply)
             }
             _ => Err("unknown_method".into()),
         }
     }
 
-    /// The host's `resource-credential-release` audit event. Never the value.
-    fn record_release(&self, caller: &TestCaller, params: &Value, secret_id: &str, result: Result<(), &String>) {
+    /// The host's `resource-credential-release` audit event: the route and,
+    /// for a relayed one, the bastion session. Never the value or the ticket.
+    fn record_release(
+        &self,
+        caller: &TestCaller,
+        params: &Value,
+        secret_id: &str,
+        result: Result<&str, &String>,
+        relay: Option<&MockRelay>,
+    ) {
         let s = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let mut data = json!({"plugin": self.name, "resource": s("resource"), "profile": s("profile"),
             "session_ref": s("session_ref"), "secret_id": secret_id});
         match result {
-            Ok(()) => data["outcome"] = json!("released"),
+            Ok(route) => {
+                data["outcome"] = json!("released");
+                data["transport"] = json!(route);
+                if let (Some(r), "rustion") = (relay, route) {
+                    data["bastion_id"] = json!(r.bastion_id);
+                    data["rustion_session_id"] = json!(r.session_id);
+                    data["recording_id"] = json!(r.recording_id);
+                }
+            }
             Err(e) => {
                 data["outcome"] = json!("refused");
                 // As on the host: a stable second code when there is one.
@@ -468,7 +560,7 @@ mod tests {
     #[test]
     fn release_rules_refuse_each_violation() {
         let base = MockRelease::bound("db1.example:5432", "u", "p");
-        assert_eq!(check_release(&base), Ok(()));
+        assert_eq!(check_release(&base, false), Ok("direct"));
         let cases: [(MockRelease, &str); 5] = [
             (MockRelease { protocol: "ssh".into(), ..base.clone() }, "profile_not_sql"),
             (MockRelease { transport: "rustion-required".into(), ..base.clone() }, "rustion_required"),
@@ -477,7 +569,7 @@ mod tests {
             (MockRelease { sql_endpoint: Some(json!(["other:5432"])), ..base.clone() }, "endpoint_mismatch"),
         ];
         for (m, reason) in cases {
-            assert_eq!(check_release(&m), Err(reason));
+            assert_eq!(check_release(&m, false), Err(reason));
         }
     }
 
@@ -587,5 +679,53 @@ mod tests {
         let legacy = TestHost::builder("dbms").audit_emit(true).abi_minor(3).caller_identity(true).build();
         legacy.process_host_call(Some(&ana()), "audit_emit", &forged).unwrap();
         assert!(legacy.audit_events()[0].get("actor").is_none());
+    }
+
+    /// T598: an ABI 1.6 plugin on a `rustion-required` profile gets the
+    /// relay ticket under the fixed login, never the password; without a
+    /// relay, on an unsupported engine, or for an older plugin, it is
+    /// refused with the host's codes.
+    #[test]
+    fn a_relayed_release_mirrors_the_host() {
+        let required =
+            MockRelease { transport: "rustion-required".into(), ..MockRelease::bound("db1:5432", "svc", "pw") };
+        let host = |minor: u32, relay: bool, release: MockRelease| {
+            let b = TestHost::builder("dbms")
+                .resource_credentials(true)
+                .sql_privileges("db", &["sql_select"])
+                .sql_release("db", "ro", release)
+                .abi_minor(minor);
+            if relay { b.sql_relay(MockRelay::verify_full("relay.internal", 15432, "tkt_1")) } else { b }.build()
+        };
+        let p = params("resource_sql_credential");
+
+        let h = host(6, true, required.clone());
+        let ok = h.process_host_call(Some(&ana()), "resource_sql_credential", &p).unwrap();
+        assert_eq!((ok["username"].as_str(), ok["password"].as_str()), (Some(SQL_RELAY_TICKET_USER), Some("tkt_1")));
+        assert_eq!(ok["transport"], "rustion");
+        assert_eq!(ok["relay"]["port"], 15432);
+        assert!(!ok.to_string().contains("\"pw\""));
+        let audit = h.audit_events();
+        assert_eq!(audit[0]["data"]["transport"], "rustion");
+        assert_eq!(audit[0]["data"]["rustion_session_id"], "rs-1");
+        assert!(!serde_json::to_string(&audit).unwrap().contains("tkt_1"));
+
+        let e = host(6, false, required.clone()).process_host_call(Some(&ana()), "resource_sql_credential", &p);
+        assert_eq!(e.unwrap_err(), "refused: rustion_sql_unavailable");
+        let oracle = MockRelease { engine: "oracle".into(), ..required.clone() };
+        let e = host(6, true, oracle).process_host_call(Some(&ana()), "resource_sql_credential", &p);
+        assert_eq!(e.unwrap_err(), "refused: rustion_sql_unavailable");
+        let e = host(4, true, required).process_host_call(Some(&ana()), "resource_sql_credential", &p);
+        assert_eq!(e.unwrap_err(), "refused: rustion_required");
+
+        let direct = host(6, true, MockRelease::bound("db1:5432", "svc", "pw"));
+        let ok = direct.process_host_call(Some(&ana()), "resource_sql_credential", &p).unwrap();
+        assert_eq!((ok["transport"].as_str(), ok["password"].as_str()), (Some("direct"), Some("pw")));
+        let legacy = host(4, true, MockRelease::bound("db1:5432", "svc", "pw"));
+        assert!(legacy
+            .process_host_call(Some(&ana()), "resource_sql_credential", &p)
+            .unwrap()
+            .get("transport")
+            .is_none());
     }
 }

@@ -321,6 +321,9 @@ impl BastionVault {
         crate::plugins::sql_host::set_sql_resource_source(Arc::new(
             crate::plugins::sql_resource::ResourceEngineSqlSource,
         ));
+        // A `rustion-required` SQL profile goes through the Rustion database
+        // relay (features/sql-browser.md §6.6, T598); never dialled direct.
+        crate::plugins::sql_host::set_sql_relay_opener(Arc::new(crate::plugins::sql_resource::RustionSqlRelay));
         // MCP SQL (features/mcp-sql.md §6): the resource engine runs an
         // agent's confirmed SQL call through the SQL browser plugin with this.
         crate::modules::resource::agent_sql::runner::set_agent_sql_runner(Arc::new(

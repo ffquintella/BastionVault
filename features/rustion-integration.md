@@ -97,6 +97,7 @@ Net result: operators get the same one-click Connect UX as today, but every sess
   - `GET /v1/recordings/{rid}` — returns a short-lived signed URL the operator can stream from. Optional, can be off in air-gapped deployments.
   - `GET /v1/health` — cheap health probe: accepts a master-signed nonce (lightweight, not a full BVRG-v1 envelope), returns `{version, uptime_secs, active_sessions, build_sha}`. Rate-limited per source IP and per authority so a misconfigured pinger can't flood it.
 - **Session ticket protocol** — when the operator's client connects to the SSH or RDP listener, the first thing it presents is `ticket@<session_id>`. Rustion looks up the materialised session, binds the socket to it, and proxies to the target with the decrypted credential. Tickets are single-use, IP-bound, and expire on first connect or after 30s, whichever comes first.
+- **SQL relay (`sql_relay`, T598, Rustion side not built yet)** — a bastion advertises `"sql_relay": {"v": 1, "engines": [...]}` on `GET /v1/authorities/self` and serves a database listener per engine (PostgreSQL, MySQL, MariaDB, SQL Server) with TLS reusing its instance certificate. The vault opens the session over the same BVRG-v1 `open` envelope (`target.protocol` = the engine, `session.recording = "always"`), and the SQL browser plugin authenticates to the listener as `bv-ticket` with the single-use ticket. Recordings are `sql-rec` v1 and reach the vault through the existing recording handoff below. The vault side and the contract are in [sql-browser.md](sql-browser.md) §6.6; no live run against a real relay has been done.
 - **Recording handoff** — on session close, Rustion writes a JSON sidecar with `{recording_id, sha256, format, started_at, finished_at, target, authority}` to a directory the BastionVault control plane can poll, and emits an outbound `recording.ready` webhook (signed) to a configurable URL.
 - **External-authority audit** — every action driven by a verified BVRG-v1 envelope is logged in Rustion's hash chain with the authority name + envelope fingerprint, so Rustion's own audit log is a tamper-proof witness independent of BastionVault's.
 
@@ -1632,6 +1633,7 @@ Two strands land together: the BastionVault-side **multi-instance failover** sto
 | SSH session open | E2E script (Docker compose: BV + Rustion + OpenSSH target) | Full Connect flow, recording on |
 | RDP session open | Manual against Windows Server VM | CredSSP through bastion |
 | Renew + terminate | E2E script | TTL extension, force-disconnect surfaces to operator |
+| SQL relay session open (T598) | E2E against a Rustion database relay, one run per engine | `sql_relay` capability gate, ticket auth as `bv-ticket`, recording registered and linked. **Not runnable yet: the Rustion relay does not exist** |
 | Dispatcher fallback | E2E with two Rustion instances; kill the primary | Ordered fallback advances; random pool excludes `down` |
 | Replay rejection | Integration test sending the same envelope twice | Second attempt → `envelope_replay` |
 | Webhook lost | E2E with webhook URL pointing at a black hole | 24h poller eventually links the recording |

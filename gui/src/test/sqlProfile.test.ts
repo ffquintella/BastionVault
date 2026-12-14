@@ -6,20 +6,23 @@ import {
   isSqlProfileEntry,
   readSqlEnforcement,
   readSqlProfile,
+  relayCapableFor,
   resolveSqlEndpoint,
   serializeSqlProfile,
   sqlEngineOf,
   sqlOfferedByType,
+  sqlProfileRustion,
   validateDialHost,
   validateSqlProfile,
   withSqlEnforcement,
   type SqlProfileForm,
 } from "../lib/sqlProfile";
+import type { RustionSqlRelayStatus } from "../lib/rustion";
 import { profilesForWrite, readProfiles, readUnknownProfiles } from "../lib/connectionProfiles";
 
 /** The keys `crates/bv-engine-resource/src/sql_profile.rs` accepts, level by level. */
 const TOP = ["id", "name", "label", "is_default", "protocol", "target", "sql", "credential_source", "agent_access"];
-const SQL = ["catalog", "instance", "tls", "ceiling", "require_mfa", "step_up"];
+const SQL = ["catalog", "instance", "tls", "ceiling", "require_mfa", "step_up", "rustion"];
 const TLS = ["mode", "server_name", "ca_pem"];
 const SECRET = ["kind", "secret_id"];
 const DYNAMIC = ["kind", "mount", "role"];
@@ -481,5 +484,117 @@ describe("saving beside profiles of other protocols (T102)", () => {
     expect(written.find((p) => p["id"] === "p_sql")).toEqual(edited);
     // The launcher's own default normalisation may flag its first profile.
     expect(written.find((p) => p["id"] === "p_ssh")).toMatchObject(ssh);
+  });
+});
+
+describe("the Rustion relay block (sql.rustion)", () => {
+  const sqlOf = (p: Record<string, unknown>) => p["sql"] as Record<string, unknown>;
+  const stored = (rustion: unknown) => ({
+    id: "p_r",
+    name: "Via Rustion",
+    protocol: "sql",
+    sql: { tls: { mode: "verify-full" }, ceiling: ["sql_select"], require_mfa: false, rustion },
+    credential_source: { kind: "secret", secret_id: "svc_ro" },
+  });
+
+  it("is off in a blank profile and omitted from what is written", () => {
+    expect(blankSqlProfile().rustionRequired).toBe(false);
+    expect(blankSqlProfile().recordSession).toBe(false);
+    const p = serializeSqlProfile(form());
+    expect("rustion" in sqlOf(p)).toBe(false);
+    expectBackendShape(p);
+  });
+
+  it("writes record true whenever Rustion is required, whatever the state says", () => {
+    const p = serializeSqlProfile(form({ rustionRequired: true, recordSession: false }));
+    expect(sqlOf(p)["rustion"]).toEqual({ required: true, record: true });
+    expectBackendShape(p);
+  });
+
+  it("writes a record-only profile as required false, record true", () => {
+    const p = serializeSqlProfile(form({ rustionRequired: false, recordSession: true }));
+    expect(sqlOf(p)["rustion"]).toEqual({ required: false, record: true });
+  });
+
+  it("round-trips through the strict reader", () => {
+    for (const f of [form({ rustionRequired: true, recordSession: true }), form({ recordSession: true })]) {
+      const r = readSqlProfile(serializeSqlProfile(f), POSTGRES);
+      expect(r.problems).toEqual([]);
+      expect(r.form.rustionRequired).toBe(f.rustionRequired);
+      expect(r.form.recordSession).toBe(f.recordSession);
+    }
+    const none = readSqlProfile(serializeSqlProfile(form()), POSTGRES);
+    expect(none.problems).toEqual([]);
+    expect(none.form.rustionRequired).toBe(false);
+    expect(none.form.recordSession).toBe(false);
+  });
+
+  it("reads an absent or null flag as false", () => {
+    const r = readSqlProfile(stored({ record: null }), POSTGRES);
+    expect(r.problems).toEqual([]);
+    expect(r.form.rustionRequired).toBe(false);
+    expect(r.form.recordSession).toBe(false);
+  });
+
+  it("reports an unknown key, a non-boolean, a non-object and required without record", () => {
+    expect(readSqlProfile(stored({ record: true, mode: "x" }), POSTGRES).problems.join(" ")).toMatch(/unknown key `mode`/);
+    expect(readSqlProfile(stored({ required: "yes", record: true }), POSTGRES).problems.join(" ")).toMatch(
+      /sql\.rustion\.required.*boolean/,
+    );
+    expect(readSqlProfile(stored({ record: 1 }), POSTGRES).problems.join(" ")).toMatch(/sql\.rustion\.record.*boolean/);
+    expect(readSqlProfile(stored([true]), POSTGRES).problems.join(" ")).toMatch(/sql\.rustion.*object/);
+    const bad = readSqlProfile(stored({ required: true, record: false }), POSTGRES);
+    expect(bad.problems.join(" ")).toMatch(/requires Rustion is always recorded/);
+  });
+
+  it("validation refuses required without record", () => {
+    expect(validateSqlProfile(form({ rustionRequired: true, recordSession: false }), POSTGRES).join(" ")).toMatch(
+      /always recorded/,
+    );
+    expect(validateSqlProfile(form({ rustionRequired: true, recordSession: true }), POSTGRES)).toEqual([]);
+    expect(validateSqlProfile(form({ rustionRequired: false, recordSession: true }), POSTGRES)).toEqual([]);
+  });
+
+  it("derives the effective meaning: record alone routes through Rustion too", () => {
+    expect(sqlProfileRustion(form())).toEqual({ required: false, record: false, viaRustion: false });
+    expect(sqlProfileRustion(form({ recordSession: true }))).toEqual({ required: false, record: true, viaRustion: true });
+    expect(sqlProfileRustion(form({ rustionRequired: true }))).toEqual({ required: true, record: true, viaRustion: true });
+  });
+});
+
+describe("relayCapableFor", () => {
+  const bastion = (over: Partial<RustionSqlRelayStatus["bastions"][number]> = {}) => ({
+    bastion_id: "b1",
+    bastion_name: "bastion-1",
+    enabled: true,
+    routable: true,
+    sql_relay: true,
+    engines: ["postgresql", "mysql"],
+    reason: null,
+    ...over,
+  });
+  const status = (bastions: RustionSqlRelayStatus["bastions"]): RustionSqlRelayStatus => ({
+    engines: ["postgresql", "mysql", "mariadb", "mssql"],
+    bastions,
+  });
+
+  it("counts only enabled, routable, relay-advertising instances that name the engine", () => {
+    const s = status([
+      bastion(),
+      bastion({ bastion_id: "b2", enabled: false }),
+      bastion({ bastion_id: "b3", routable: false, reason: "unhealthy" }),
+      bastion({ bastion_id: "b4", sql_relay: false }),
+      bastion({ bastion_id: "b5", engines: ["mssql"] }),
+      bastion({ bastion_id: "b6", engines: ["postgresql"] }),
+    ]);
+    expect(relayCapableFor(s, "postgresql")).toEqual({ capable: 2, checked: true });
+    expect(relayCapableFor(s, "mssql")).toEqual({ capable: 1, checked: true });
+    expect(relayCapableFor(s, "mysql")).toEqual({ capable: 1, checked: true });
+    expect(relayCapableFor(s, "oracle")).toEqual({ capable: 0, checked: true });
+  });
+
+  it("reports unchecked when no status was read", () => {
+    expect(relayCapableFor(null, "postgresql")).toEqual({ capable: 0, checked: false });
+    expect(relayCapableFor(undefined, "postgresql")).toEqual({ capable: 0, checked: false });
   });
 });
