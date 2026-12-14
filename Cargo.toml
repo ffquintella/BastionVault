@@ -572,6 +572,13 @@ mcp_sessions_ssh = ["bv-engine-resource/mcp_sessions_ssh"]
 # rustls, rustls-native-certs, html5ever) are already in the lockfile; with
 # it on, html5ever joins the server graph.
 mcp_sessions_web = ["bv-engine-resource/mcp_sessions_web"]
+# MCP brokered sessions — the vault-side half of `bv_resource_rdp_act`
+# (features/mcp-brokered-sessions.md §7): the session task, the RDP worker
+# bridge and the PNG encoder. The RDP client is a separate worker plugin;
+# this feature never puts IronRDP in the vault. Off by default, gated like
+# `mcp_sessions_ssh`. Its crates (png, miniz_oxide) are already in the
+# lockfile.
+mcp_sessions_rdp = ["bv-engine-resource/mcp_sessions_rdp"]
 
 # Transit Secret Engine — Phase 4 follow-ups, both off by default.
 #

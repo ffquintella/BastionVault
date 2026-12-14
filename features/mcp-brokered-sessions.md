@@ -1,6 +1,6 @@
 # Feature: MCP Brokered Sessions — vault-brokered SSH, web and RDP access to resources for MCP clients
 
-**Status: In progress.** Phase 1 (T136, SSH) shipped in four releases: the substrate (0.44.37), transcripts and audit (0.44.38), `bv_resource_ssh_exec` (0.44.39), and operator confirmation and MFA bound to one call (0.44.40). Agent SSH sessions work end to end against a remote vault built with `mcp_sessions_ssh`. `make test-release` passed on 2026-10-15 (default features; the `mcp_sessions_ssh` tests ran in the per-crate suites), and T136 is done. Phase 2 (T137, web) shipped in 0.44.41: `bv_resource_web_fetch` behind `mcp_sessions_web`, end to end through the gatekeeper and operator MFA (see §6.4 "As built"); `make test-release` passed on 2026-10-15 (default features; the `mcp_sessions_ssh` and `mcp_sessions_web` tests ran in the per-crate suites), and T137 is done. RDP (T138) is not started and waits on T124. The owner's decisions
+**Status: In progress.** Phase 1 (T136, SSH) shipped in four releases: the substrate (0.44.37), transcripts and audit (0.44.38), `bv_resource_ssh_exec` (0.44.39), and operator confirmation and MFA bound to one call (0.44.40). Agent SSH sessions work end to end against a remote vault built with `mcp_sessions_ssh`. `make test-release` passed on 2026-10-15 (default features; the `mcp_sessions_ssh` tests ran in the per-crate suites), and T136 is done. Phase 2 (T137, web) shipped in 0.44.41: `bv_resource_web_fetch` behind `mcp_sessions_web`, end to end through the gatekeeper and operator MFA (see §6.4 "As built"); `make test-release` passed on 2026-10-15 (default features; the `mcp_sessions_ssh` and `mcp_sessions_web` tests ran in the per-crate suites), and T137 is done. Phase 3 (T138, RDP) is in progress: the vault side is built behind the off-by-default `mcp_sessions_rdp` feature (§7.5 "As built"), and the IronRDP worker plugin it drives, `rdp-agent` (§7.6), is built and tested end to end against an in-process IronRDP NLA server but has not yet been run against a Windows host. The Rustion-routed leg (§7.7) is built on the vault and worker side and tested against simulations; it refuses until Rustion implements the `rdp-agent` session kind (unverified cross-repo contract). The owner's decisions
 are recorded inline as "Decided 2026-10-14 by the owner". Tracked as ROADMAP
 T136 (SSH, with the shared substrate), T137 (web) and T138 (RDP) under M8, next
 to MCP Access (T80, T94). Written against the tree at 0.44.36 (`edb3e437`).
@@ -412,8 +412,10 @@ this design reuses or must work around:
 - **SSH credential sources other than `ssh-engine` certificates, `secret`
   passwords and `secret` stored keys:** `ldap`, `pki`, `fido2`,
   `default-account`, `provider` (§5.2).
-- **Rustion-routed agent RDP and web sessions** (cross-repo). Rustion-routed
-  SSH exec is built (T483, [rustion-agent-exec.md](rustion-agent-exec.md)).
+- **Rustion-routed agent web sessions** (cross-repo). Rustion-routed SSH
+  exec is built (T483, [rustion-agent-exec.md](rustion-agent-exec.md)), and
+  so is the vault side of Rustion-routed agent RDP (§7.7, brought into scope
+  by the owner on 2026-12-14; it waits on Rustion for the session kind).
 - **Web `form` and `sso` login modes.** They need a browser engine; the routes
   are T106 (proxy) and T97 (Rustion browser isolation).
 - **A desktop-app fallback for RDP** (Decided 2026-10-14 by the owner, §7.1).
@@ -706,6 +708,12 @@ New `data.code` strings (`crates/bv-mcp/src/error.rs` gains the variants):
   rejects, on a profile with no pin)
 - `mcp_web_tls_pin_mismatch` (added in Phase 2: pins present, none admits the
   certificate)
+- `mcp_rdp_unavailable` (added in Phase 3: no RDP worker plugin is
+  registered, it is quarantined, or its `resource-credentials` grant is not
+  live)
+- `mcp_rdp_refused` (added in Phase 3: the worker refused, its own code
+  leading the message, e.g. `nla_required`, `logon_failed`; or it reported a
+  security protocol other than NLA for a password logon)
 
 Error messages may name the resource and profile. They never echo output,
 credential material or tickets.
@@ -1005,7 +1013,7 @@ fallback**.
 
 | Placement | Credential | Verdict |
 |---|---|---|
-| **Vault-side worker process** in `plugins-ext/`, like the SQL browser's `dbms-management`, hosting IronRDP extracted from `gui/src-tauri/src/session/rdp.rs` | Released to the worker per session through a caller-bound, endpoint-bound, audited host call, the RDP analogue of T124's `resource_sql_credential`. Or never resolved at all, when the worker dials a Rustion bastion with a ticket | **Chosen.** One enforcement point. Works for the CLI and the desktop app. IronRDP stays out of the vault process and out of published crates |
+| **Vault-side worker process** in `plugins-ext/`, like the SQL browser's `dbms-management`, hosting IronRDP extracted from `gui/src-tauri/src/session/rdp.rs` | Released to the worker per session through a caller-bound, endpoint-bound, audited host call, the RDP analogue of T124's `resource_sql_credential`. Or sealed for a Rustion bastion, which logs on with it, when the worker presents a ticket there (§7.7): never released to the worker | **Chosen.** One enforcement point. Works for the CLI and the desktop app. IronRDP stays out of the vault process and out of published crates |
 | IronRDP inside the vault process | Vault process | **Rejected.** IronRDP is a git dependency (`gui/src-tauri/Cargo.toml:155-179`), which a published crate cannot have. It also enlarges the vault TCB |
 | Desktop host drives a headless session | Host process | **Rejected by the owner.** It would be a second enforcement point, desktop-only, and would need a host-sealed ticket hand-off |
 
@@ -1097,6 +1105,228 @@ or text written to steer the model.
   the model can be established afterwards.
 
 Pixel-borne instructions cannot be sanitized.
+
+#### 7.5 As built (Phase 3, vault side)
+
+Where the text above left a choice, the vault side of Phase 3 made these, and
+the code says so in `crates/bv-engine-resource/src/agent_rdp/`,
+`src/plugins/agent_rdp.rs` and `src/plugins/rdp_host.rs`:
+
+- **Validation.** `bv_mcp::dispatcher::check_rdp_actions` is the one rule,
+  run by the dispatcher (so the gatekeeper refuses before it prompts) and
+  again by the handler. `actions` is required (`[]` only looks). Coordinates
+  are integers in `0..1280` / `0..800`. `type` text is 1-256 Unicode scalar
+  values (1024 per call) with **no** control character at all, so every
+  action renders as exactly one confirmation line; line breaks and tabs are
+  `key` actions. `keys` is `[ctrl+][alt+][shift+][win+]<key>`, lower-case,
+  keys `a`-`z`, `0`-`9`, `f1`-`f12` and 15 named keys; modifiers are written
+  back in that canonical order; `ctrl+alt+delete` and `ctrl+alt+end` are
+  refused by name. `wait` is 0-5000 ms, 10000 per call. The dispatcher routes
+  the canonical objects (defaults filled in), so the operator, the handler,
+  the worker and the transcript see one call.
+- **Confirmation.** The dialog's `detail` lists the actions one per line,
+  numbered, typed text verbatim, and says the screenshot goes back without
+  further review. `SessionCall.command` carries that rendering for RDP, so
+  the desktop and CLI hosts needed no change.
+- **Bastion.** A Rustion route (`rustion` profile, `rustion-required`,
+  `rustion-preferred` with a bastion) goes through the bastion (§7.7), never
+  direct. (Until 2026-12-14 it was refused with `mcp_session_requires_bastion`.)
+- **Credential.** Only a `secret` source with a password. After every check
+  (the worker's presence included, so a missing worker does not spend the
+  operator's MFA ticket), the vault resolves it under its own authority into
+  a single-use `RdpCredentialGrant` bound to the namespace, resource, profile,
+  a random 32-byte handle, the **one checked address** and the call's
+  deadline. The facade's runner puts the grant on the worker's invocation
+  (`InvocationCaller::for_agent_rdp_call`); the worker redeems it with
+  `resource_rdp_credential {resource, profile, handle, endpoint}`. The grant
+  is taken on the first presentation, right or wrong. The reply says
+  `security: "nla"`; the handler discards a frame whose reported security is
+  anything else. The profile's optional `host_key_pin` (for RDP, the target
+  certificate's SHA-256 thumbprint) is passed to the worker, which must check
+  it before CredSSP; a mismatch maps to `mcp_session_host_key_mismatch`.
+- **Worker contract.** One `write v2/rdp/act` invocation per call, data
+  `{session_id, resource, profile, target {endpoint, server_name,
+  tls_pin_sha256}, credential_handle, security: "nla", desktop {width:1280,
+  height:800}, actions, timeout_ms}`; the answer is `{width, height,
+  actions_applied, security, pixel_format: "rgb8", encoding: "zlib" | "raw",
+  pixels}` (base64). The vault accepts exactly one 1280×800 frame, inflating
+  with a hard bound of `1280·800·3` bytes. The manifest declares
+  `runtime = "process"`, `long_lived`, `concurrent`, `caller_identity` and
+  `resource_credentials = ["rdp"]` (ABI 1.4); exactly one such plugin may be
+  registered, under an approved `resource-credentials` grant.
+- **Screenshot.** PNG from raw RGB with the `png` crate (truecolour, 8-bit,
+  `IHDR`/`IDAT`/`IEND` only), downscaled by area averaging at 1, 7/8, 3/4,
+  5/8, 1/2, 3/8, 1/4, 1/8 until it fits `rdp_max_png_bytes` (new HCL key,
+  default 1 MiB, 64 KiB-2 MiB); refused if even 1/8 does not. The result
+  carries `width`/`height` of the image and `desktop_width`/`desktop_height`
+  (the coordinate space). `content[0]` is the constant preamble and
+  `content[1]` the image, so §8's "`content[0].text` starts with the
+  preamble" holds for every tool.
+- **Limits.** `rdp_call_timeout_secs` bounds the call (and the endpoint's
+  wait); `rdp_max_png_bytes` and it are shown read-only in `sys/mcp/config`.
+- **Transcript and audit.** `TranscriptBody::Rdp` (record version unchanged:
+  an additive variant an older build refuses by name) keeps the canonical
+  actions (scrubbed of the session's password) and the PNG as sent.
+  `connect.agent.rdp.act` carries counts and `actions_hmac`, never typed text,
+  key names or pixels. Each release is a `resource-credential-release` with
+  `kind: "rdp"`.
+
+#### 7.6 As built (Phase 3, worker)
+
+The worker is `plugins-ext/bastion-plugin-rdp-agent` (plugin `rdp-agent`),
+hosting IronRDP from the desktop app's fork and branch:
+
+- **Manifest.** `runtime = "process"`, `long_lived`, `concurrent`
+  (`max_concurrent = 8`: each call holds a framebuffer), `caller_identity`,
+  `resource_credentials = ["rdp"]`. No storage, audit, log or egress
+  capability: the vault audits the call and the release.
+- **One call, in order.** The invocation is parsed strictly (unknown keys
+  refused; the actions re-checked with a copy of the dispatcher's rules, and
+  `keys` must already be canonical). TCP goes to `target.endpoint` only, an
+  IP literal: the worker never resolves a name. X.224 offers `HYBRID |
+  HYBRID_EX` only (never `SSL` or standard RDP security), with no `mstshash`
+  cookie. TLS runs on rustls with `ring`; its verifier compares the DER
+  leaf's SHA-256 with `tls_pin_sha256` inside the handshake and always checks
+  the handshake signature. Only then is `resource_rdp_credential` called.
+  CredSSP runs NTLM (no Kerberos configuration; the network client refuses
+  every KDC request). Activation must give exactly 1280×800. The worker waits
+  for the logon notification or a first repaint, then 1 s of quiet (2 s
+  without a notification, 20 s at most), applies the actions, waits for 700
+  ms of quiet (5 s at most), captures, and sends the MCS Disconnect Provider
+  Ultimatum, which leaves the Windows session disconnected, not logged off.
+- **Input.** Fast-path only (refused if the target offers none), after one
+  lock-key synchronize. `click`: move, press, release (twice for `double`, in
+  one batch). `type`: a Unicode keyboard event per UTF-16 code unit, 16
+  characters a batch. `key`: modifiers down in canonical order, the key down
+  and up, modifiers up in reverse; arrows, Home, End, Insert, Delete, Page
+  Up/Down and `win` carry the extended flag; letters and digits are sent by
+  US-layout scancode. `scroll`: one ±120 wheel event per notch. `wait` keeps
+  reading the target.
+- **Answer.** zlib (level 6) of the RGB frame, base64; `frame_too_large` above
+  2,250,000 compressed bytes, so the answer fits one 4 MiB plugin message.
+  `raw` is never sent.
+- **Errors.** `{error: "<code>: <message>"}`, codes listed in `docs/api.md`.
+  Messages are one bounded line and pass through a redactor holding the
+  released password and username and every typed text.
+- **Ending.** The vault's `cancel` (its deadline, a revocation), `timeout_ms`
+  less a 1.5 s answer margin, or a seal, reload or shutdown closes the
+  connection; a lifecycle event waits up to 8 s for the calls in flight.
+- **Secrets.** The worker keeps the password in `Zeroizing` buffers and wipes
+  encoded input frames and typed-text batches after sending. IronRDP's
+  connector holds plain `String` copies (its config, the CredSSP identity,
+  the Client Info PDU) that are freed, not wiped, when the connection ends.
+- **Vault-side fix.** The bridge (`src/plugins/agent_rdp.rs`) now invokes
+  the worker through the supervisor with the call's own timeout
+  (`rdp_call_timeout_secs`) instead of `invoke_record`'s 30 s default, which
+  had cut every call off at 30 s whatever the setting. It also requires the
+  worker's `runtime = "process"` explicitly.
+- **Dependencies.** IronRDP's connector turns on sspi's default `aws-lc-rs`
+  provider, so `aws-lc-sys` is in this plugin's graph (not in
+  `dbms-management`'s); the worker's own TLS uses `ring`. `openssl-sys` and
+  `native-tls` are banned by `make test-rdp-agent`. `plugins-ext/` carries the
+  host's `sspi` patch.
+- **Tests.** `make test-rdp-agent` (also run by `make plugins-test`): unit
+  tests for validation, key and input mapping, framing, error codes,
+  redaction, cancellation and lifecycle; then the built binary through the
+  testkit against an IronRDP server in the test process with NLA, covering
+  the logon, the pin checked before any release, refusal of a TLS-only
+  target, a wrong password, every action as the server decoded it, and the
+  frame returned. **Not verified against a Windows host:** Windows' logon
+  timing and settle heuristics, `autologon = false` under NLA, Windows'
+  RemoteFX and bitmap output, TLS stacks older than 1.2 (refused as
+  `tls_failed`), and keyboard layouts other than US for `key` actions.
+
+#### 7.7 As built (Phase 3, through a Rustion bastion)
+
+Decided 2026-12-14 by the owner: build the Rustion-routed leg, which the
+"Out of scope" list excluded until then. Code:
+`crates/bv-engine-resource/src/agent_rdp/bastion.rs`, the `rdp-agent` form
+of `rustion/v2/session/open` (`crates/bv-engine-rustion/src/{lib,session,envelope}.rs`),
+`src/plugins/agent_rdp.rs` and the worker's `Leg::Bastion`.
+
+- **Route and order.** `check_transport` decides it (step 7, before the
+  worker preflight and MFA, so a refusal costs no ticket). The destination
+  policy still applies to the target. A gated profile's redeemed MFA record
+  rides in-process to the open's gate, as for SSH exec. No failure ever
+  falls back to a direct dial.
+- **The open.** The vault resolves the profile's password as on the direct
+  leg (so its scrubber knows it) and posts `kind: "rdp-agent"`,
+  `agent_session_id`, `target_protocol: "rdp"`, `credential_kind:
+  "rdp-password"`, `max_renewals: 0`, `recording: "always"`. The engine
+  seals `kind = "rdp-agent"` and, in the `command` slot, the call's identity
+  `{"v":1,"session_id":"ar_…","resource":…,"profile":…}`: never the
+  actions or typed text. The ticket is not bound to the caller's address
+  (the vault's worker redeems it).
+- **Fail-closed checks in the engine.** Only a bastion whose record has an
+  RDP listener port and a SHA-256 TLS pin, and that advertises
+  `"rdp_agent"` in `capabilities` on `GET /v1/authorities/self`, is posted
+  to (`rdp_agent_listener_unpinned` / `rdp_agent_unsupported` otherwise,
+  409). A `201` without `kind: "rdp-agent"` has its session killed and is
+  refused (`rdp_agent_kind_not_echoed`, 502). The answer adds
+  `rdp_dial_host`, `rdp_dial_port` (the stored listener, in the desktop
+  app's order) and `rdp_tls_pin_sha256` (64 lower-case hex).
+- **Fail-closed checks in the resource engine.** The answer must echo the
+  kind, carry a `tkt_[A-Za-z0-9_]` ticket of at most 128 bytes (it is
+  written into the X.224 cookie line), a well-formed pin and a listener;
+  otherwise the session is killed and the call refused
+  (`mcp_session_bastion_pin_missing` for the pin or listener,
+  `mcp_session_requires_bastion` for the rest). The listener host is
+  resolved once by the vault, not held to the agents' allow-list (enrolled
+  infrastructure, authenticated by its pin), and only its first address is
+  handed over.
+- **Worker contract.** The invocation's `target` gains `route: "bastion"`,
+  the listener `endpoint`, `server_name`, a required `tls_pin_sha256` and
+  `ticket`; `security` is `"rustion-tls"` and there is **no**
+  `credential_handle`. The direct invocation is byte-for-byte the old shape,
+  so a worker that predates the leg refuses a bastion call (unknown
+  `target.route`) rather than mishandling it. The invocation carries no
+  credential grant, so `resource_rdp_credential` answers `no_rdp_grant`; the
+  worker never calls it on this leg. Invocation data is wiped once
+  serialized.
+- **Worker behaviour.** X.224 offers `PROTOCOL_SSL` only, with the ticket as
+  `Cookie: mstshash=<ticket>` (the slot Rustion's listener reads, as the
+  desktop app sends it); a bastion that confirms anything but TLS did not
+  take the ticket (`ticket_refused`). TLS checks the listener's pin inside
+  the handshake; then no CredSSP, an empty Client Info login (the bastion
+  logs on to the target with the sealed password over NLA), activation at
+  1280×800 and the same actions and capture. The answer says
+  `security: "rustion-tls"`, which the handler requires on this leg.
+- **The ticket crosses before TLS.** RDP puts the routing cookie in the
+  X.224 request, before the handshake, and Rustion's listener reads it
+  there, so the pin cannot be checked before the ticket is presented (the
+  desktop app has the same exposure). What bounds it: the ticket is
+  single-use and short-lived, the vault hands over one resolved address,
+  nothing else is sent on a pin mismatch, and every call that ends without
+  a screenshot has its bastion session killed through
+  `rustion/session/kill`.
+- **Records.** Transcripts and events say `route: "bastion"`,
+  `login: "rustion-ticket"`, `security: "rustion-tls"` and `target` = the
+  listener dialed; `connect.agent.rdp.act`, and `connect.agent.refused` /
+  `connect.agent.aborted` once the session is open, carry a `bastion` block
+  (`bastion_id`, `bastion_name`, `session_id`, `correlation_id`,
+  `recording_id`, `route`, `listener`, `listener_tls_pin_sha256`, `outcome`,
+  `reason`). Never the ticket.
+- **Cross-repo assumption, UNVERIFIED.** Read (not run) from `../Rustion`:
+  its RDP listener takes `tkt_` tickets from the `mstshash` cookie, confirms
+  plain TLS for one it consumed, and logs on to the target itself for an
+  `rdp-password` session. But its open accepts only `interactive` and
+  `exec` (`exec_kind_invalid: unknown_kind` for anything else), echoes
+  `kind` for exec only, and advertises no `rdp_agent`; its RDP path also
+  does not appear to enforce the envelope's `target.hostkey_pin`. So this
+  leg refuses against every Rustion released today, and needs Rustion to
+  add the `rdp-agent` kind (RDP target, bound identity recorded, ticket
+  redeemable on the RDP listener only, `kind` echoed, `rdp_agent`
+  advertised) before it can run. No live Rustion run has been made.
+- **Tests (simulated).** `bv-engine-rustion`: the envelope seal, and the
+  open against an HTTPS stand-in for a bastion's control plane (capability,
+  pin, echo and kill). `bv-engine-resource`: the open body and the answer
+  checks. `src/engine_tests/mcp_sessions_rdp.rs`: a whole call with
+  `rustion/` remounted on a scripted stand-in and a mock worker (happy path,
+  pin and listener refusals, echo refusals with the kill, a worker failure
+  killing the session, transport before MFA). The worker
+  (`make test-rdp-agent`): the built binary against a relay that plays
+  Rustion's listener (cookie, NLA confirm for an unknown ticket) in front of
+  a TLS-only IronRDP server, with the pin checked and no release asked.
 
 ### 8. Output handling (all protocols)
 
@@ -1404,6 +1634,7 @@ mcp {
     call_timeout_secs        = 20          # SSH and web; ≤ 120
     rdp_call_timeout_secs    = 45          # ≤ 120
     max_output_bytes         = 65536       # ≤ 262144
+    rdp_max_png_bytes        = 1048576     # 65536..=2097152 (Phase 3)
     ssh {
       cert_source_addresses  = []          # vault egress IPs for the cert's source-address; empty = omitted
     }
@@ -1525,7 +1756,7 @@ before Phase 1 merges.
 | 0 | **Spec + owner decisions** | T136 | This document. Owner decisions recorded 2026-10-14. The CIDR default (§11) still needs the owner's confirmation. |
 | 1 | **Substrate + SSH exec** | T136 | **Shared pieces:** `McpBinding.connect_allowed/confirm_connect/operator`; exchange rules; `sys/mcp/apps` refusal; `ToolMeta.open_world`; `bv_mcp::untrusted`; extended sanitizer; `ConfirmRequest.detail/mfa`; gatekeeper confirmation and operator MFA (desktop TOTP + FIDO2, CLI TOTP); `mcp_call` on connect MFA tickets; HCL and runtime switches; `agent_sessions_max` and `agent_access`; destination policy with its default; rate and concurrency limits; `mcp` audit block (T94 slice); `connect.agent.*` events; transcript store, `v2/sys/mcp/transcripts`, and the fixed 30-day retention rule. **SSH:** `bv_resource_ssh_exec`; `resources/v2/connect/agent/ssh/exec`; server-side russh exec behind `mcp_sessions_ssh`; shared certificate minting with critical options; server-side `secret` resolver generalized to stored keys; single-channel exec wrapper; host-key pin. **Docs:** edits `features/mcp-access.md` and `docs/mcp.md` to retract "never will be". Requires `make test-release`. |
 | 2 | **Web fetch** | T137 | `bv_resource_web_fetch`; `resources/v2/connect/agent/web/fetch`; server-side HTTP client behind `mcp_sessions_web`; `open` and `http-auth` only; origin and redirect rules; TLS pin decision extracted from the desktop crate; HTML to text; header allow-list; credential scrub in every encoding. **Released in 0.44.41** (§6.4): reqwest with a checked-address-only resolver and no proxy; redirects re-checked per hop; `bv_utils::tls_pin` shared with the desktop; html5ever tokenizer; transcripts and `connect.agent.web.fetch`; confirmation and operator MFA through the existing gatekeeper, with the method, path and resource in the desktop dialog and the CLI prompt. |
-| 3 | **RDP act** | T138 | Waits for T124; no fallback. RDP worker in `plugins-ext/` with IronRDP extracted from the desktop crate; RDP credential-release host call generalized from T124; `bv_resource_rdp_act`; `resources/v2/connect/agent/rdp/act`; Unicode typing; PNG from raw pixels; full screenshots in transcripts. |
+| 3 | **RDP act** | T138 | No fallback. RDP worker in `plugins-ext/` with IronRDP extracted from the desktop crate; RDP credential-release host call generalized from T124; `bv_resource_rdp_act`; `resources/v2/connect/agent/rdp/act`; Unicode typing; PNG from raw pixels; full screenshots in transcripts. **In progress:** the vault side is built behind `mcp_sessions_rdp` (§7.5): the tool and route, the action validation, `resource_rdp_credential`, the worker bridge, the PNG encoder, transcripts and events, tested against a mock worker. The worker plugin `rdp-agent` (§7.6) is built and tested end to end against an in-process IronRDP NLA server. The bastion leg (§7.7) is built on both sides and tested against a simulated control plane and an RDP relay standing in for Rustion's listener. **Outstanding:** a run against a Windows host; Rustion implementing `rdp-agent` and a run against it; `make test-release`. |
 | 4 | **Operator views** | — (unscheduled) | Recent agent sessions in Settings → AI Assistants (with T94's recent-calls view); transcripts on the Recordings page. |
 | 5 | **Beyond v1** | — (unscheduled) | Each would get its own task when scheduled: step-up for non-userpass operators (an authentication feature in its own right, §3.1); Rustion-routed agent exec once Rustion supports `exec` (cross-repo); web `form` mode through T106 or T97; FIDO2 step-up in the CLI. Network-mode apps and confirmation-skipping are **not** future work: both are excluded permanently. |
 
@@ -1695,8 +1926,18 @@ be granted `sys/mcp/token`; see that spec's open questions.
 Phase 1 (SSH, 0.44.37–0.44.40) and Phase 2 (web, 0.44.41) are released.
 Still missing:
 
-- **RDP:** `bv_resource_rdp_act` (T138, waits for T124), with its route and
-  worker.
+- **RDP:** a run against a Windows host. The vault side (§7.5) and the
+  worker plugin `rdp-agent` (§7.6) are built and tested end to end only
+  against an in-process IronRDP NLA server; the gaps §7.6 "Tests" lists are
+  unverified. A direct target without a `host_key_pin` is not authenticated
+  before CredSSP; NLA keeps the password itself from an impostor, not the
+  NTLM exchange. `mcp_sessions_rdp` is off in every default build.
+- **RDP through Rustion (§7.7):** the vault side and the worker's bastion
+  leg are built and tested against simulations only. No released Rustion
+  advertises `rdp_agent` or accepts `kind: "rdp-agent"` (today's open
+  refuses an unknown kind), so every such call is refused with
+  `mcp_session_requires_bastion` until Rustion implements the contract in
+  §7.7; the end-to-end run against a real Rustion is outstanding.
 - **Web, by design for now:** `form` and `sso` login modes (T106, T97); HTTP
   Digest; methods other than `GET` and `HEAD`. A `WWW-Authenticate` value
   that combines schemes with commas (`Negotiate, Basic realm="x"`) is read
@@ -1719,9 +1960,10 @@ Still missing:
 
 Prerequisites not yet built:
 
-- the plugin ABI 1.4 process substrate (T124), for RDP;
 - Rustion `exec`, for any bastion-routed agent session (cross-repo,
   unplanned).
+- Rustion's `rdp-agent` session kind and `rdp_agent` capability, for
+  bastion-routed agent RDP (cross-repo; the wire contract is §7.7).
 
 ## Dependencies
 

@@ -106,6 +106,38 @@ pub struct SessionOpenRequest {
     /// and the open is refused unless the bastion echoes `kind: "exec"`.
     #[serde(default)]
     pub exec_command: Option<String>,
+
+    /// `Some(binding)` for an agent RDP open
+    /// (`features/mcp-brokered-sessions.md` §7.7): the envelope seals
+    /// `kind = "rdp-agent"` and the call's identity
+    /// ([`envelope::rdp_agent_binding`]), only bastions that advertise
+    /// `rdp_agent` and carry an RDP listener with a TLS pin are tried, and
+    /// the open is refused unless the bastion echoes `kind: "rdp-agent"`.
+    /// Never set together with `exec_command`.
+    #[serde(default)]
+    pub rdp_agent_binding: Option<String>,
+}
+
+/// Where the vault's RDP worker dials to present an agent RDP ticket: the
+/// bastion's RDP listener and the SHA-256 of its TLS leaf, both from the
+/// target record (`GET /v1/listeners` at enrolment), the pair the desktop
+/// app's Rustion-routed RDP path dials with.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RdpDial {
+    pub host: String,
+    pub port: u16,
+    /// 64 lower-case hex digits. Never empty: a bastion without one is not
+    /// tried for an agent RDP open.
+    pub tls_pin_sha256: String,
+}
+
+/// The target record's RDP listener pin, normalized to 64 lower-case hex
+/// digits (`sha256:` prefix and case dropped); `None` when absent or not a
+/// SHA-256.
+pub fn normalized_rdp_pin(pin: &str) -> Option<String> {
+    let lower = pin.trim().to_ascii_lowercase();
+    let hex = lower.strip_prefix("sha256:").unwrap_or(&lower);
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_string())
 }
 
 /// Where the vault dials to redeem an exec ticket: the bastion's SSH
@@ -150,6 +182,9 @@ pub struct SessionOpenResponse {
     pub kind: Option<String>,
     /// For an exec open: where to dial and which host key to require.
     pub exec_dial: Option<ExecDial>,
+    /// For an agent RDP open: where the worker dials and which TLS leaf it
+    /// requires there.
+    pub rdp_dial: Option<RdpDial>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -178,6 +213,20 @@ pub enum SessionOpenError {
         if *killed { "ended" } else { "left to expire (the kill was refused)" }
     )]
     ExecKindNotEchoed { bastion_name: String, session_id: String, killed: bool },
+    /// Agent RDP: no candidate could take one — none advertises `rdp_agent`
+    /// on `GET /v1/authorities/self`, has an RDP listener with a TLS pin, or
+    /// answered the capability read. Nothing was posted.
+    #[error("no candidate bastion can run an agent RDP session — see `attempts`")]
+    RdpAgentUnavailable { attempts: Vec<AttemptOutcome> },
+    /// Agent RDP: the bastion opened the session but did not echo
+    /// `kind: "rdp-agent"`. The session was ended with a `kill` envelope;
+    /// its ticket is never handed out.
+    #[error(
+        "bastion `{bastion_name}` answered the agent RDP open without `kind: \"rdp-agent\"`; session {session_id} \
+         was {}",
+        if *killed { "ended" } else { "left to expire (the kill was refused)" }
+    )]
+    RdpAgentKindNotEchoed { bastion_name: String, session_id: String, killed: bool },
     /// The envelope would exceed the bastion's cap, or the exec form breaks
     /// one of its open rules; nothing was posted.
     #[error("{0}")]
@@ -358,6 +407,7 @@ pub(crate) async fn open_on_candidates(
     let mut attempts: Vec<AttemptOutcome> = Vec::new();
     let mut tried_ids: Vec<String> = Vec::new();
     let exec = request.exec_command.as_deref();
+    let rdp_agent = request.rdp_agent_binding.is_some();
     let mut posted = false;
 
     for target in candidates {
@@ -394,6 +444,34 @@ pub(crate) async fn open_on_candidates(
                 }
                 Err(e) => {
                     attempts.push(attempt(format!("exec_capability_unreadable: {e}")));
+                    continue;
+                }
+            }
+        }
+        // Agent RDP: the same two checks for the RDP listener. The worker
+        // authenticates the listener by its TLS pin and nothing else, so a
+        // bastion whose record has none, or no listener port, is not tried.
+        if rdp_agent {
+            if normalized_rdp_pin(&target.rdp_tls_pin_sha256).is_none() || target.rdp_listener_port == 0 {
+                attempts.push(attempt(
+                    "rdp_agent_listener_unpinned: the bastion's record has no RDP listener port or no SHA-256 TLS \
+                     pin for it (refresh its listeners); an agent RDP session is never dialed unpinned"
+                        .into(),
+                ));
+                continue;
+            }
+            match fetch_capabilities(&client, target, authority).await {
+                Ok(body) if advertises_rdp_agent(&body) => {}
+                Ok(_) => {
+                    attempts.push(attempt(
+                        "rdp_agent_unsupported: the bastion does not advertise `rdp_agent` on /v1/authorities/self \
+                         (a Rustion with agent RDP sessions is required)"
+                            .into(),
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    attempts.push(attempt(format!("rdp_agent_capability_unreadable: {e}")));
                     continue;
                 }
             }
@@ -473,6 +551,39 @@ pub(crate) async fn open_on_candidates(
                 let (host, port) = exec_dial_coords(target, &body.host, body.port);
                 ExecDial { host, port, ..d }
             });
+            let rdp_dial = if !rdp_agent {
+                None
+            } else if body.kind.as_deref() == Some(envelope::KIND_RDP_AGENT) {
+                let (host, port) = rdp_dial_coords(target, &body.host);
+                Some(RdpDial {
+                    host,
+                    port,
+                    // Checked before posting; the same record.
+                    tls_pin_sha256: normalized_rdp_pin(&target.rdp_tls_pin_sha256).unwrap_or_default(),
+                })
+            } else {
+                // A bastion that ignored `kind` minted an interactive RDP
+                // ticket: end the session, never return the ticket, and try
+                // no other candidate.
+                let killed =
+                    kill_session_on(target, master, authority, operator, &body.session_id, &built.correlation_id)
+                        .await
+                        .map_err(|e| {
+                            log::warn!(
+                                target: "security",
+                                "rustion: agent RDP open on `{}` was not echoed as rdp-agent and the kill of session \
+                                 {} failed: {e}",
+                                target.name,
+                                body.session_id
+                            )
+                        })
+                        .is_ok();
+                return Err(SessionOpenError::RdpAgentKindNotEchoed {
+                    bastion_name: target.name.clone(),
+                    session_id: body.session_id,
+                    killed,
+                });
+            };
 
             return Ok(SessionOpenResponse {
                 session_id: body.session_id,
@@ -489,6 +600,7 @@ pub(crate) async fn open_on_candidates(
                 correlation_id: built.correlation_id.clone(),
                 kind: body.kind,
                 exec_dial,
+                rdp_dial,
             });
         }
 
@@ -504,7 +616,28 @@ pub(crate) async fn open_on_candidates(
     if exec.is_some() && !posted {
         return Err(SessionOpenError::ExecUnavailable { attempts });
     }
+    if rdp_agent && !posted {
+        return Err(SessionOpenError::RdpAgentUnavailable { attempts });
+    }
     Err(SessionOpenError::AllRejected { attempts })
+}
+
+/// Whether an `/v1/authorities/self` body advertises agent RDP sessions.
+/// Only an explicit `"rdp_agent"` in `capabilities` counts.
+pub fn advertises_rdp_agent(body: &serde_json::Value) -> bool {
+    body.get("capabilities")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|c| c.as_str() == Some("rdp_agent")))
+}
+
+/// Where the worker dials a bastion's RDP listener, in the order
+/// [`exec_dial_coords`] uses for SSH: the discovered listener, else the
+/// host the open answered with when it is real, else the control-plane
+/// endpoint's host. The port is the listener's own (checked non-zero before
+/// posting).
+pub fn rdp_dial_coords(target: &RustionTarget, returned_host: &str) -> (String, u16) {
+    let port = target.rdp_listener_port;
+    listener_coords(&target.rdp_listener_host, port, &target.endpoint, returned_host, port)
 }
 
 /// Whether an `/v1/authorities/self` body advertises agent exec. Only an
@@ -524,14 +657,24 @@ async fn fetch_exec_capability(
     target: &RustionTarget,
     authority: &str,
 ) -> Result<bool, String> {
+    Ok(advertises_ssh_exec(&fetch_capabilities(client, target, authority).await?))
+}
+
+/// The bastion's `/v1/authorities/self` body, read fresh for every exec or
+/// agent RDP open.
+#[maybe_async::maybe_async]
+async fn fetch_capabilities(
+    client: &reqwest::Client,
+    target: &RustionTarget,
+    authority: &str,
+) -> Result<serde_json::Value, String> {
     let url = format!("https://{}/v1/authorities/self", target.endpoint.trim_end_matches('/'));
     let resp = client.get(&url).header("X-Rustion-Authority", authority).send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("http {}", status.as_u16()));
     }
-    let body: serde_json::Value = resp.json().await.map_err(|e| format!("body parse: {e}"))?;
-    Ok(advertises_ssh_exec(&body))
+    resp.json().await.map_err(|e| format!("body parse: {e}"))
 }
 
 /// Where to dial a bastion's SSH listener, in the order the desktop app's
@@ -540,17 +683,29 @@ async fn fetch_exec_capability(
 /// the open answered with when it is a real address, else the host part of
 /// the control-plane endpoint with the answered port.
 pub fn exec_dial_coords(target: &RustionTarget, returned_host: &str, returned_port: u16) -> (String, u16) {
+    listener_coords(&target.ssh_listener_host, target.ssh_listener_port, &target.endpoint, returned_host, returned_port)
+}
+
+/// The resolution order shared by [`exec_dial_coords`] and
+/// [`rdp_dial_coords`].
+fn listener_coords(
+    listener_host: &str,
+    listener_port: u16,
+    endpoint: &str,
+    returned_host: &str,
+    returned_port: u16,
+) -> (String, u16) {
     fn is_unspecified(h: &str) -> bool {
         let t = h.trim();
         t.is_empty() || t == "0.0.0.0" || t == "::" || t == "[::]" || t == "*"
     }
-    if !is_unspecified(&target.ssh_listener_host) && target.ssh_listener_port != 0 {
-        return (target.ssh_listener_host.trim().to_string(), target.ssh_listener_port);
+    if !is_unspecified(listener_host) && listener_port != 0 {
+        return (listener_host.trim().to_string(), listener_port);
     }
     if !is_unspecified(returned_host) {
         return (returned_host.trim().to_string(), returned_port);
     }
-    let endpoint = target.endpoint.trim();
+    let endpoint = endpoint.trim();
     let host_only = if let Some(rest) = endpoint.strip_prefix('[') {
         rest.split_once(']').map(|(h, _)| h.to_string()).unwrap_or_else(|| endpoint.to_string())
     } else if let Some((h, _)) = endpoint.rsplit_once(':') {
@@ -582,9 +737,14 @@ fn build_open_envelope(
     operator: &OperatorContext,
     request: &SessionOpenRequest,
 ) -> Result<BuiltEnvelope, envelope::OpenEnvelopeError> {
-    let kind = match request.exec_command.as_deref() {
-        Some(command) => envelope::OpenKind::Exec { command },
-        None => envelope::OpenKind::Interactive,
+    let kind = match (request.exec_command.as_deref(), request.rdp_agent_binding.as_deref()) {
+        (Some(command), None) => envelope::OpenKind::Exec { command },
+        (None, Some(binding)) => envelope::OpenKind::RdpAgent { binding },
+        (None, None) => envelope::OpenKind::Interactive,
+        // The route refuses this before it gets here; never guess a kind.
+        (Some(_), Some(_)) => {
+            return Err(envelope::OpenEnvelopeError::ExecForm { code: "exec_kind_invalid", detail: "two_kinds" })
+        }
     };
     envelope::build_open(
         master,
@@ -1047,6 +1207,7 @@ mod exec_tests {
             bastion_group: None,
             bastion_shuffle: false,
             exec_command: exec.map(str::to_string),
+            rdp_agent_binding: None,
         }
     }
 
@@ -1183,6 +1344,129 @@ mod exec_tests {
         for body in [json!({}), json!({ "capabilities": [] }), json!({ "capabilities": "ssh_exec" }), json!(null)] {
             assert!(!advertises_ssh_exec(&body), "{body}");
         }
+    }
+
+    // ── agent RDP (T138) ────────────────────────────────────────────────
+
+    const RDP_PIN: &str = "sha256:ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB";
+
+    fn rdp_request() -> SessionOpenRequest {
+        SessionOpenRequest {
+            target_host: "win-01.internal".into(),
+            target_port: 3389,
+            target_protocol: "rdp".into(),
+            target_hostkey_pin: None,
+            credential_kind: "rdp-password".into(),
+            credential_username: "CORP\\svc".into(),
+            rdp_agent_binding: Some(envelope::rdp_agent_binding("ar_1", "win-01", "p_rdp")),
+            ..request(None, b"pw")
+        }
+    }
+
+    fn rdp_bastion(kind: Option<&str>) -> Script {
+        Script { authority: json!({ "name": "bv", "capabilities": ["ssh_exec", "rdp_agent"] }), open: opened(kind) }
+    }
+
+    async fn run_rdp(
+        mock: &MockBastion,
+        pin: &str,
+        port: u16,
+        req: &SessionOpenRequest,
+    ) -> Result<SessionOpenResponse, SessionOpenError> {
+        let master = BvrgMasterSigningKey::generate().unwrap();
+        let kp = MlKem768Provider.generate_keypair().unwrap();
+        let mut t = target(mock, kp.public_key(), PIN);
+        t.rdp_listener_host = "bastion-1.internal".into();
+        t.rdp_listener_port = port;
+        t.rdp_tls_pin_sha256 = pin.into();
+        open_on_candidates(&[t], "random-pool", &master, "bv", &operator(), req).await
+    }
+
+    /// An agent RDP open needs the `rdp_agent` capability and the echo, and
+    /// comes back with the stored RDP listener and its normalized pin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_rdp_open_needs_the_capability_and_returns_the_listener() {
+        let mock = MockBastion::start(rdp_bastion(Some("rdp-agent"))).await;
+        let opened = run_rdp(&mock, RDP_PIN, 3390, &rdp_request()).await.unwrap();
+        assert_eq!(opened.kind.as_deref(), Some("rdp-agent"));
+        assert_eq!(opened.exec_dial, None);
+        assert_eq!(
+            opened.rdp_dial,
+            Some(RdpDial { host: "bastion-1.internal".into(), port: 3390, tls_pin_sha256: "ab".repeat(32) })
+        );
+        assert_eq!(mock.requests(), vec!["GET /v1/authorities/self", "POST /v1/sessions"]);
+    }
+
+    /// A bastion that does not advertise `rdp_agent` (today's Rustion lists
+    /// at most `ssh_exec`) is never posted to.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bastion_without_rdp_agent_is_never_posted_to() {
+        for authority in [json!({ "name": "bv" }), json!({ "name": "bv", "capabilities": ["ssh_exec"] })] {
+            let mock = MockBastion::start(Script { authority, open: opened(Some("rdp-agent")) }).await;
+            match run_rdp(&mock, RDP_PIN, 3390, &rdp_request()).await {
+                Err(SessionOpenError::RdpAgentUnavailable { attempts }) => {
+                    assert!(attempts[0].outcome.starts_with("rdp_agent_unsupported:"), "{attempts:?}")
+                }
+                other => panic!("expected RdpAgentUnavailable, got {:?}", other.map(|r| r.session_id)),
+            }
+            assert_eq!(mock.requests(), vec!["GET /v1/authorities/self"], "nothing was posted");
+        }
+    }
+
+    /// No RDP listener pin (or a malformed one), or no listener port: the
+    /// bastion is not tried at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unpinned_rdp_listener_is_not_tried() {
+        let not_hex = "zz".repeat(32);
+        for (pin, port) in [("", 3390), ("sha256:abcd", 3390), (not_hex.as_str(), 3390), (RDP_PIN, 0)] {
+            let mock = MockBastion::start(rdp_bastion(Some("rdp-agent"))).await;
+            match run_rdp(&mock, pin, port, &rdp_request()).await {
+                Err(SessionOpenError::RdpAgentUnavailable { attempts }) => {
+                    assert!(attempts[0].outcome.starts_with("rdp_agent_listener_unpinned:"), "{attempts:?}")
+                }
+                other => panic!("expected RdpAgentUnavailable, got {:?}", other.map(|r| r.session_id)),
+            }
+            assert!(mock.requests().is_empty(), "{pin:?}/{port}");
+        }
+    }
+
+    /// A `201` without `kind: "rdp-agent"` (a bastion that ignored the kind
+    /// and minted an interactive ticket) is killed and refused; the ticket
+    /// never leaves this function.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_rdp_open_not_echoed_is_killed() {
+        for kind in [None, Some("interactive"), Some("exec")] {
+            let mock = MockBastion::start(rdp_bastion(kind)).await;
+            match run_rdp(&mock, RDP_PIN, 3390, &rdp_request()).await {
+                Err(e @ SessionOpenError::RdpAgentKindNotEchoed { killed: true, .. }) => {
+                    assert!(!e.to_string().contains("tkt-secret"), "{e}")
+                }
+                other => panic!("expected RdpAgentKindNotEchoed, got {:?}", other.map(|r| r.session_id)),
+            }
+            assert_eq!(
+                mock.requests(),
+                vec!["GET /v1/authorities/self", "POST /v1/sessions", "DELETE /v1/sessions/s-1"]
+            );
+        }
+    }
+
+    #[test]
+    fn rdp_pins_and_capabilities_are_read_strictly() {
+        assert_eq!(normalized_rdp_pin(RDP_PIN), Some("ab".repeat(32)));
+        assert_eq!(normalized_rdp_pin(&format!("  {}  ", "AB".repeat(32))), Some("ab".repeat(32)));
+        for bad in ["", "sha256:", "ab", "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"] {
+            assert_eq!(normalized_rdp_pin(bad), None, "{bad}");
+        }
+        assert!(advertises_rdp_agent(&json!({ "capabilities": ["rdp_agent"] })));
+        for body in [json!({}), json!({ "capabilities": ["ssh_exec"] }), json!({ "capabilities": "rdp_agent" })] {
+            assert!(!advertises_rdp_agent(&body), "{body}");
+        }
+        let mut t = target_at(9443, "", &[0u8; 4], PIN);
+        t.rdp_listener_host = "0.0.0.0".into();
+        t.rdp_listener_port = 3390;
+        t.endpoint = "rustion.example:9443".into();
+        assert_eq!(rdp_dial_coords(&t, "::"), ("rustion.example".into(), 3390), "the stored port, never the echo's");
+        assert_eq!(rdp_dial_coords(&t, "10.1.1.1"), ("10.1.1.1".into(), 3390));
     }
 
     #[test]

@@ -15,6 +15,7 @@
 
 pub mod agent_access;
 pub mod agent_limits;
+pub mod agent_rdp;
 mod agent_session;
 pub mod agent_sql;
 pub mod agent_ssh;
@@ -432,6 +433,7 @@ impl ResourceBackend {
         let h_cfg_effective = self.inner.clone();
         let h_agent_ssh_exec = self.inner.clone();
         let h_agent_web_fetch = self.inner.clone();
+        let h_agent_rdp_act = self.inner.clone();
         let h_agent_sql_query = self.inner.clone();
         let h_agent_sql_delegate = self.inner.clone();
         let h_sql_privileges = self.inner.clone();
@@ -1060,6 +1062,46 @@ impl ResourceBackend {
                     help: "Fetch one page of a web resource with GET or HEAD over a vault-brokered HTTPS session \
                            (MCP bv_resource_web_fetch only). Returns status, content type and capped, \
                            credential-scrubbed, sanitized page text; never a cookie, header or session URL."
+                },
+                {
+                    // MCP brokered sessions, RDP (features/mcp-brokered-sessions.md
+                    // §7, §13). Like the SSH route: answers only the MCP
+                    // dispatcher, not in the `default` policy. See agent_rdp/.
+                    pattern: r"v2/connect/agent/rdp/act$",
+                    fields: {
+                        "resource": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Resource name the RDP profile lives on."
+                        },
+                        "profile_id": {
+                            field_type: FieldType::Str,
+                            required: true,
+                            description: "Connection-profile id of an RDP profile with agent_access = allow."
+                        },
+                        "actions": {
+                            field_type: FieldType::Array,
+                            required: true,
+                            description: "The operator-confirmed input actions (0-16), in the dispatcher's canonical form."
+                        },
+                        "timeout_secs": {
+                            field_type: FieldType::Int,
+                            required: false,
+                            description: "Call budget in seconds, at most mcp.brokered_sessions.rdp_call_timeout_secs."
+                        },
+                        "connect_ticket": {
+                            field_type: FieldType::SecretStr,
+                            required: false,
+                            description: "The operator's connect MFA ticket for this one call, relayed by the \
+                                          gatekeeper. Required for an MFA-gated profile."
+                        }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_agent_rdp_act.handle_agent_rdp_act}
+                    ],
+                    help: "Apply confirmed input actions to a desktop over a vault-brokered RDP session and return \
+                           one PNG screenshot the vault encoded (MCP bv_resource_rdp_act only). The credential \
+                           reaches the RDP worker only through its caller-bound host call."
                 },
                 {
                     // MCP SQL (features/mcp-sql.md §4, §10): answers only the MCP

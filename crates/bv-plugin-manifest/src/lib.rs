@@ -270,6 +270,11 @@ pub struct Capabilities {
 pub enum ResourceCredentialKind {
     /// The login of a resource's `sql` connection profile (sql-browser §5.4).
     Sql,
+    /// The login of an MCP agent's RDP call (`resource_rdp_credential`,
+    /// features/mcp-brokered-sessions.md §7): released only to an invocation
+    /// the vault built for that call, for the endpoint it checked. A host
+    /// that predates this kind refuses the manifest at parse.
+    Rdp,
 }
 
 /// Default for [`Capabilities::max_concurrent`] (features/sql-browser.md §9.4).
@@ -1320,6 +1325,14 @@ mod tests {
         let m: PluginManifest = serde_json::from_str(&good).unwrap();
         m.validate().unwrap();
         assert_eq!(m.capabilities.resource_credentials, vec![ResourceCredentialKind::Sql]);
+        // The RDP worker's kind (T138), alone or beside `sql`.
+        let rdp = base(r#"{"resource_credentials":["rdp","sql"]}"#);
+        let m: PluginManifest = serde_json::from_str(&rdp).unwrap();
+        assert!(m.capabilities.requests_resource_credentials(ResourceCredentialKind::Rdp));
+        for bad in [r#"{"resource_credentials":["RDP"]}"#, r#"{"resource_credentials":["rdp","rdp"]}"#] {
+            let parsed = serde_json::from_str::<PluginManifest>(&base(bad));
+            assert!(parsed.is_err() || parsed.unwrap().validate().is_err(), "{bad}");
+        }
         for bad in [
             r#"{"concurrent":"yes"}"#,
             r#"{"concurrent":1}"#,

@@ -112,12 +112,30 @@ impl CallToolResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
-    Text { text: String },
+    Text {
+        text: String,
+    },
+    /// An image content block (`{"type":"image","data":<base64>,"mimeType":…}`).
+    /// Only `bv_resource_rdp_act` returns one: a screenshot the vault encoded
+    /// itself (`features/mcp-brokered-sessions.md` §7.2).
+    Image {
+        data: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
 }
 
 impl ContentBlock {
     pub fn text(text: impl Into<String>) -> Self {
         ContentBlock::Text { text: text.into() }
+    }
+
+    /// The text of a text block; `None` for an image.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            ContentBlock::Text { text } => Some(text),
+            ContentBlock::Image { .. } => None,
+        }
     }
 }
 

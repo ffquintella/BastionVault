@@ -21,6 +21,8 @@
 //! - Storage / audit / crypto host capabilities.
 //! - Hot reload, GUI, `bastion-plugin-sdk` crate, capability-as-mount.
 
+#[cfg(feature = "mcp_sessions_rdp")]
+pub mod agent_rdp;
 pub mod agent_sql;
 pub mod catalog;
 pub mod config;
@@ -46,6 +48,10 @@ pub mod reload_lock;
 pub mod runtime;
 pub mod sql_grants;
 pub mod sql_host;
+// The RDP worker's credential release (T138). Always compiled: without the
+// `mcp_sessions_rdp` bridge no invocation ever holds a grant, and the call
+// refuses with `no_rdp_grant`.
+pub mod rdp_host;
 pub mod sql_resource;
 pub mod verifier;
 

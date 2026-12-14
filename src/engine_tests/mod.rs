@@ -20,6 +20,7 @@ mod files;
 mod idp;
 mod kv_version_read;
 mod mcp_access;
+mod mcp_sessions_rdp;
 mod mcp_sessions_ssh;
 mod mcp_sessions_web;
 mod mcp_sql;

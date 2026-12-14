@@ -697,6 +697,11 @@ impl SystemBackend {
         data.insert("brokered_sessions_target_cidrs_source".into(), Value::String(source.as_str().to_string()));
         data.insert("brokered_sessions_server_enabled".into(), Value::Bool(server.enabled));
         data.insert("brokered_sessions_server_protocols".into(), serde_json::to_value(&server.protocols)?);
+        // The RDP call's limits (§11-12), from the server config only: they
+        // are not runtime-writable, and are shown so an operator can see
+        // what an agent's RDP call is held to.
+        data.insert("brokered_sessions_rdp_call_timeout_secs".into(), Value::from(server.rdp_call_timeout_secs));
+        data.insert("brokered_sessions_rdp_max_png_bytes".into(), Value::from(server.rdp_max_png_bytes));
         data.insert(
             "brokered_sessions_always_denied".into(),
             Value::Array(

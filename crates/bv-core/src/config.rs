@@ -211,6 +211,10 @@ pub const BROKERED_MAX_CONCURRENT_CEILING: u32 = 32;
 pub const BROKERED_RATE_PER_BINDING_PER_MIN_CEILING: u32 = 60;
 pub const BROKERED_CALL_TIMEOUT_SECS_CEILING: u64 = 120;
 pub const BROKERED_MAX_OUTPUT_BYTES_CEILING: u64 = 262_144;
+/// `rdp_max_png_bytes`: 2 MiB ceiling (§11), and a 64 KiB floor below which
+/// no desktop screenshot stays legible however far it is downscaled.
+pub const BROKERED_RDP_MAX_PNG_BYTES_CEILING: u64 = 2 << 20;
+pub const BROKERED_RDP_MAX_PNG_BYTES_FLOOR: u64 = 64 << 10;
 
 /// `mcp { brokered_sessions { … } }` — the server-side switch for agent
 /// sessions to resources, and the limits that bound them. Every session call
@@ -254,6 +258,11 @@ pub struct BrokeredSessionsConfig {
     #[serde(default = "default_brokered_max_output_bytes")]
     #[default(65_536)]
     pub max_output_bytes: u64,
+    /// Largest screenshot PNG one RDP call returns to the model, bytes; the
+    /// vault downscales the desktop until the image fits. 65536..=2097152.
+    #[serde(default = "default_brokered_rdp_max_png_bytes")]
+    #[default(1_048_576)]
+    pub rdp_max_png_bytes: u64,
     #[serde(default)]
     pub ssh: BrokeredSshConfig,
 }
@@ -287,6 +296,10 @@ fn default_brokered_max_output_bytes() -> u64 {
     65_536
 }
 
+fn default_brokered_rdp_max_png_bytes() -> u64 {
+    1_048_576
+}
+
 fn brokered_bound_err(key: &str, value: u64, ceiling: u64) -> RvError {
     RvError::ErrString(format!("mcp.brokered_sessions.{key} = {value} is out of range: it must be 1..={ceiling}"))
 }
@@ -304,7 +317,7 @@ impl BrokeredSessionsConfig {
                 )));
             }
         }
-        let bounded: [(&str, u64, u64); 5] = [
+        let bounded: [(&str, u64, u64); 6] = [
             ("max_concurrent", self.max_concurrent.into(), BROKERED_MAX_CONCURRENT_CEILING.into()),
             (
                 "rate_per_binding_per_min",
@@ -314,11 +327,19 @@ impl BrokeredSessionsConfig {
             ("call_timeout_secs", self.call_timeout_secs, BROKERED_CALL_TIMEOUT_SECS_CEILING),
             ("rdp_call_timeout_secs", self.rdp_call_timeout_secs, BROKERED_CALL_TIMEOUT_SECS_CEILING),
             ("max_output_bytes", self.max_output_bytes, BROKERED_MAX_OUTPUT_BYTES_CEILING),
+            ("rdp_max_png_bytes", self.rdp_max_png_bytes, BROKERED_RDP_MAX_PNG_BYTES_CEILING),
         ];
         for (key, value, ceiling) in bounded {
             if value == 0 || value > ceiling {
                 return Err(brokered_bound_err(key, value, ceiling));
             }
+        }
+        if self.rdp_max_png_bytes < BROKERED_RDP_MAX_PNG_BYTES_FLOOR {
+            return Err(RvError::ErrString(format!(
+                "mcp.brokered_sessions.rdp_max_png_bytes = {} is out of range: it must be \
+                 {BROKERED_RDP_MAX_PNG_BYTES_FLOOR}..={BROKERED_RDP_MAX_PNG_BYTES_CEILING}",
+                self.rdp_max_png_bytes
+            )));
         }
         for entry in &self.ssh.cert_source_addresses {
             if !bv_utils::destination_policy::is_address_or_cidr(entry) {
@@ -1184,9 +1205,10 @@ mod test {
                 bs.rate_per_binding_per_min,
                 bs.call_timeout_secs,
                 bs.rdp_call_timeout_secs,
-                bs.max_output_bytes
+                bs.max_output_bytes,
+                bs.rdp_max_png_bytes
             ),
-            (4, 6, 20, 45, 65_536)
+            (4, 6, 20, 45, 65_536, 1_048_576)
         );
         assert!(bs.ssh.cert_source_addresses.is_empty());
         assert!(bs.startup_warnings().is_empty());
@@ -1269,6 +1291,8 @@ mod test {
             ("bs_timeout_high", "call_timeout_secs = 121", "call_timeout_secs"),
             ("bs_rdp_timeout_high", "rdp_call_timeout_secs = 121", "rdp_call_timeout_secs"),
             ("bs_output_high", "max_output_bytes = 262145", "max_output_bytes"),
+            ("bs_png_high", "rdp_max_png_bytes = 2097153", "rdp_max_png_bytes"),
+            ("bs_png_low", "rdp_max_png_bytes = 65535", "rdp_max_png_bytes"),
             ("bs_cert_src", "ssh {\n cert_source_addresses = [\"egress.example\"]\n }", "cert_source_addresses"),
         ] {
             let err = load_str(name, "c.hcl", &brokered_block(inner)).unwrap_err().to_string();
@@ -1276,7 +1300,7 @@ mod test {
         }
         // The ceilings themselves are accepted.
         let at_ceiling = brokered_block(
-            "max_concurrent = 32\n rate_per_binding_per_min = 60\n call_timeout_secs = 120\n rdp_call_timeout_secs = 120\n max_output_bytes = 262144",
+            "max_concurrent = 32\n rate_per_binding_per_min = 60\n call_timeout_secs = 120\n rdp_call_timeout_secs = 120\n max_output_bytes = 262144\n rdp_max_png_bytes = 2097152",
         );
         assert!(load_str("bs_ceiling", "c.hcl", &at_ceiling).is_ok());
     }

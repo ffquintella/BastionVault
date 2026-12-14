@@ -619,7 +619,10 @@ pub(crate) struct AgentMfaGrant {
 
 /// Attach the redeemed agent ticket to the sub-request about to open the
 /// bastion session.
-#[cfg_attr(not(all(feature = "mcp_sessions_ssh", not(feature = "sync_handler"))), allow(dead_code))]
+#[cfg_attr(
+    not(all(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_rdp"), not(feature = "sync_handler"))),
+    allow(dead_code)
+)]
 pub(crate) fn attach_agent_mfa_grant(req: &Request, record: ConnectMfaTicket) {
     let grant = AgentMfaGrant { record, spent: std::sync::atomic::AtomicBool::new(false) };
     req.ctx.set(AGENT_MFA_GRANT_KEY, std::sync::Arc::new(grant));

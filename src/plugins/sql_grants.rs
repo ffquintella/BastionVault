@@ -47,8 +47,12 @@ impl SqlGrantKind {
     pub fn requested_by(self, manifest: &PluginManifest) -> bool {
         match self {
             SqlGrantKind::SqlGate => manifest.capabilities.sql_gate,
+            // Any credential kind (`sql`, `rdp`): the grant is pinned to the
+            // whole capability block, so it approves exactly the kinds the
+            // manifest lists, and each host call checks its own kind too.
             SqlGrantKind::ResourceCredentials => {
                 manifest.capabilities.requests_resource_credentials(ResourceCredentialKind::Sql)
+                    || manifest.capabilities.requests_resource_credentials(ResourceCredentialKind::Rdp)
             }
         }
     }

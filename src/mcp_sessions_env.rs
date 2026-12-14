@@ -117,6 +117,8 @@ impl BrokeredSessionEnv for VaultBrokeredSessionEnv {
             call_timeout_secs: c.call_timeout_secs,
             max_output_bytes: c.max_output_bytes,
             ssh_cert_source_addresses: c.ssh.cert_source_addresses.clone(),
+            rdp_call_timeout_secs: c.rdp_call_timeout_secs,
+            rdp_max_png_bytes: c.rdp_max_png_bytes,
         }
     }
 

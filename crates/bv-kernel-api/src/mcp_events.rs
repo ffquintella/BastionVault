@@ -196,6 +196,48 @@ impl McpAuditEvent for WebFetchEvent {
     const NAME: &'static str = CONNECT_AGENT_WEB_FETCH;
 }
 
+/// `connect.agent.rdp.act` (Phase 3), with the spec's fields. Never the
+/// typed text, the key names or the screenshot: only counts, and the action
+/// list as its HMAC.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RdpActEvent {
+    pub session_id: String,
+    pub operator: Option<McpOperatorRef>,
+    pub pairing_id: Option<String>,
+    pub client_name: String,
+    /// The namespace the session ran in (`""` = root).
+    pub namespace: String,
+    pub binding_reveal_allowed: bool,
+    pub resource: String,
+    pub profile_id: String,
+    /// The `ip:port` the worker dialed: the target, or the bastion listener.
+    pub target: String,
+    /// `direct` or `bastion`.
+    pub route: String,
+    /// `password` (released to the worker) or `rustion-ticket`.
+    pub login: String,
+    /// What the worker reported it negotiated: `nla` or `rustion-tls`.
+    pub security: Option<String>,
+    pub mfa_method: Option<String>,
+    /// [`audit_hmac`] of the confirmed action list's canonical JSON; `None`
+    /// without an audit device.
+    pub actions_hmac: Option<String>,
+    pub action_count: u64,
+    pub actions_applied: u64,
+    /// Unicode scalar values typed across every `type` action.
+    pub typed_chars: u64,
+    pub width: u32,
+    pub height: u32,
+    pub png_bytes: u64,
+    pub duration_ms: u64,
+    pub transcript_id: Option<String>,
+    pub operator_confirmation: Option<String>,
+}
+
+impl McpAuditEvent for RdpActEvent {
+    const NAME: &'static str = CONNECT_AGENT_RDP_ACT;
+}
+
 /// `mcp.transcript.accessed`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TranscriptAccessed {

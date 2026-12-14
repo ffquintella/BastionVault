@@ -38,7 +38,22 @@ pub struct BrokeredSessionSettings {
     /// The vault's egress addresses for a brokered certificate's
     /// `source-address` critical option. Empty: the option is omitted.
     pub ssh_cert_source_addresses: Vec<String>,
+    /// Wall-clock budget of one RDP call, seconds: connect, logon, the
+    /// actions and the capture (`mcp.brokered_sessions.rdp_call_timeout_secs`).
+    pub rdp_call_timeout_secs: u64,
+    /// Largest screenshot PNG one RDP call returns, bytes; the vault
+    /// downscales until the image fits (`mcp.brokered_sessions.rdp_max_png_bytes`).
+    pub rdp_max_png_bytes: u64,
 }
+
+/// Default of [`BrokeredSessionSettings::rdp_call_timeout_secs`] (§11 "Limits").
+pub const DEFAULT_RDP_CALL_TIMEOUT_SECS: u64 = 45;
+
+/// Default of [`BrokeredSessionSettings::rdp_max_png_bytes`]: 1 MiB (§11).
+pub const DEFAULT_RDP_MAX_PNG_BYTES: u64 = 1 << 20;
+
+/// Ceiling of [`BrokeredSessionSettings::rdp_max_png_bytes`]: 2 MiB (§11).
+pub const RDP_MAX_PNG_BYTES_CEILING: u64 = 2 << 20;
 
 impl Default for BrokeredSessionSettings {
     /// Sessions off; the spec's default limits.
@@ -51,6 +66,8 @@ impl Default for BrokeredSessionSettings {
             call_timeout_secs: 20,
             max_output_bytes: 65_536,
             ssh_cert_source_addresses: Vec::new(),
+            rdp_call_timeout_secs: DEFAULT_RDP_CALL_TIMEOUT_SECS,
+            rdp_max_png_bytes: DEFAULT_RDP_MAX_PNG_BYTES,
         }
     }
 }

@@ -1365,6 +1365,9 @@ mod mod_test {
         );
         assert_eq!(data["brokered_sessions_server_enabled"], json!(false));
         assert_eq!(data["brokered_sessions_server_protocols"], json!([]));
+        // The RDP limits (T138), read-only, at their defaults.
+        assert_eq!(data["brokered_sessions_rdp_call_timeout_secs"], json!(45));
+        assert_eq!(data["brokered_sessions_rdp_max_png_bytes"], json!(1_048_576));
         let denied = data["brokered_sessions_always_denied"].as_array().unwrap();
         assert!(denied.contains(&json!("loopback")) && denied.contains(&json!("vault-listener")), "{denied:?}");
 
@@ -1373,6 +1376,7 @@ mod mod_test {
         config.mcp.brokered_sessions.enabled = true;
         config.mcp.brokered_sessions.protocols = vec!["ssh".into()];
         config.mcp.brokered_sessions.allowed_target_cidrs = Some(vec!["10.9.0.0/16".into()]);
+        config.mcp.brokered_sessions.rdp_max_png_bytes = 2 << 20;
         let bvault =
             crate::BastionVault::new(new_test_backend("test_mcp_config_effective_hcl"), Some(&config)).unwrap();
         let seal = crate::core::SealConfig { secret_shares: 1, secret_threshold: 1 };
@@ -1387,6 +1391,7 @@ mod mod_test {
         assert_eq!(data["brokered_sessions_effective_target_cidrs"], json!(["10.9.0.0/16"]));
         assert_eq!(data["brokered_sessions_server_enabled"], json!(true));
         assert_eq!(data["brokered_sessions_server_protocols"], json!(["ssh"]));
+        assert_eq!(data["brokered_sessions_rdp_max_png_bytes"], json!(2 << 20));
         assert_eq!(data["brokered_sessions_allowed_target_cidrs"], Value::Null, "the runtime layer is unset");
 
         // The runtime layer replaces it, an empty list included; `null` hands

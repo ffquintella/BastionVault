@@ -76,6 +76,10 @@ pub const SESSION_ERROR_CODES: &[&str] = &[
     // another call, operator, pairing, resource or profile (§3.1 step 5).
     "mcp_session_mfa_ticket_refused",
     "mcp_session_requires_bastion",
+    // RDP through a bastion (§7.7): the bastion's RDP listener has no
+    // listener address or no well-formed TLS pin on record, so the worker
+    // could not authenticate it; it is never dialed unpinned.
+    "mcp_session_bastion_pin_missing",
     "mcp_session_login_class_unsupported",
     "mcp_session_destination_refused",
     "mcp_session_host_key_unpinned",
@@ -103,6 +107,10 @@ pub const SESSION_ERROR_CODES: &[&str] = &[
     "mcp_sql_unavailable",
     "mcp_sql_refused",
     "mcp_sql_step_up_unsupported",
+    // RDP (`features/mcp-brokered-sessions.md` §7): no RDP worker is
+    // registered (or its grant is not live), and the worker's own refusal.
+    "mcp_rdp_unavailable",
+    "mcp_rdp_refused",
 ];
 
 /// A session handler's error, as it reaches the dispatcher through the

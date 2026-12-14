@@ -415,6 +415,8 @@ oidc_legacy_tls = ["bastion_vault/oidc_legacy_tls"]
 mcp_sessions_ssh = ["bastion_vault/mcp_sessions_ssh"]
 # The same, for the HTTPS executor behind `bv_resource_web_fetch` (§6).
 mcp_sessions_web = ["bastion_vault/mcp_sessions_web"]
+# The same, for the RDP worker bridge behind `bv_resource_rdp_act` (§7).
+mcp_sessions_rdp = ["bastion_vault/mcp_sessions_rdp"]
 mcp_local_dev = ["dep:tauri-plugin-mcp-bridge"]
 # Development-only HTTP interception proxy. Routes every outbound
 # vault request — legacy `Client`, `RemoteBackend` and the discovery

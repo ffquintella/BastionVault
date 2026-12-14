@@ -252,7 +252,10 @@ pub(crate) fn check_timeout(req: &Request, settings: &BrokeredSessionSettings) -
 /// Where an agent's session goes (step 7, `features/rustion-agent-exec.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
-    not(all(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web"), not(feature = "sync_handler"))),
+    not(all(
+        any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web", feature = "mcp_sessions_rdp"),
+        not(feature = "sync_handler")
+    )),
     allow(dead_code)
 )]
 pub(crate) enum TransportRoute {
@@ -267,7 +270,10 @@ pub(crate) enum TransportRoute {
 /// bastion open re-resolves the policy from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
-    not(all(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web"), not(feature = "sync_handler"))),
+    not(all(
+        any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web", feature = "mcp_sessions_rdp"),
+        not(feature = "sync_handler")
+    )),
     allow(dead_code)
 )]
 pub(crate) struct BastionRoute {
@@ -285,7 +291,10 @@ pub(crate) struct BastionRoute {
 /// `features/rustion-agent-exec.md`: a bastion outage must not take the
 /// recording off an agent's command); an unknown transport is refused.
 #[cfg_attr(
-    not(all(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web"), not(feature = "sync_handler"))),
+    not(all(
+        any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web", feature = "mcp_sessions_rdp"),
+        not(feature = "sync_handler")
+    )),
     allow(dead_code)
 )]
 pub(crate) fn decide_route(
@@ -508,7 +517,10 @@ mod executor {
     /// is refused: guessing "direct" is how a lock gets bypassed. A route
     /// that cannot take an agent session (the web tool) refuses
     /// [`TransportRoute::Bastion`] itself.
-    #[cfg_attr(not(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web")), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "mcp_sessions_ssh", feature = "mcp_sessions_web", feature = "mcp_sessions_rdp")),
+        allow(dead_code)
+    )]
     pub async fn check_transport(
         backend: &ResourceBackendInner,
         req: &Request,

@@ -136,22 +136,30 @@ impl SqlEngine {
 /// array offers what it lists, any other value nothing (the GUI's
 /// `connectProtocols`). `Err` for a block this server cannot read.
 pub fn sql_offered_by_type(type_def: Option<&Value>) -> Result<bool, String> {
+    protocol_offered_by_type(type_def, SQL_PROTOCOL, DATABASE_TYPE)
+}
+
+/// Whether a resource type's Connect settings offer `protocol` (the type's
+/// `connect.enabled` and `connect.protocols`); `type_name` names it in an
+/// error. An unsaved type, or one without a `connect` block or a
+/// `protocols` list, offers every protocol, as the Connect paths read it.
+pub fn protocol_offered_by_type(type_def: Option<&Value>, protocol: &str, type_name: &str) -> Result<bool, String> {
     let Some(def) = type_def else {
         return Ok(true);
     };
     let connect = match def.get("connect") {
         None | Some(Value::Null) => return Ok(true),
         Some(Value::Object(c)) => c,
-        Some(_) => return Err("the `database` type's `connect` must be an object".into()),
+        Some(_) => return Err(format!("the `{type_name}` type's `connect` must be an object")),
     };
     match connect.get("enabled") {
         None | Some(Value::Null) | Some(Value::Bool(true)) => {}
         Some(Value::Bool(false)) => return Ok(false),
-        Some(_) => return Err("the `database` type's `connect.enabled` must be a boolean".into()),
+        Some(_) => return Err(format!("the `{type_name}` type's `connect.enabled` must be a boolean")),
     }
     match connect.get("protocols") {
         None | Some(Value::Null) => Ok(true),
-        Some(Value::Array(list)) => Ok(list.iter().any(|p| p.as_str() == Some(SQL_PROTOCOL))),
+        Some(Value::Array(list)) => Ok(list.iter().any(|p| p.as_str() == Some(protocol))),
         Some(_) => Ok(false),
     }
 }

@@ -123,6 +123,12 @@ fn build_credential_extra(credential: &CredentialMaterial) -> Option<ciborium::v
 /// password credential still fits the frozen 16 KiB envelope).
 pub const MAX_EXEC_COMMAND_BYTES: usize = 4096;
 
+/// The session kind an agent RDP open seals
+/// (`features/mcp-brokered-sessions.md` §7.7). A Rustion that does not know
+/// it refuses the open (`exec_kind_invalid: unknown_kind`); one that ignores
+/// `kind` opens an interactive session, which the missing echo exposes.
+pub const KIND_RDP_AGENT: &str = "rdp-agent";
+
 /// What an `open` envelope asks the bastion to start
 /// (`features/rustion-agent-exec.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +138,51 @@ pub enum OpenKind<'a> {
     Interactive,
     /// One operator-confirmed command, bound into the sealed payload.
     Exec { command: &'a str },
+    /// One agent RDP call (`kind = "rdp-agent"`): `binding` is the call's
+    /// identity ([`rdp_agent_binding`]), sealed in the `command` slot so a
+    /// ticket names the vault call it was opened for. Never the actions or
+    /// the typed text.
+    RdpAgent { binding: &'a str },
+}
+
+/// The canonical identity of one agent RDP call, as sealed for the bastion:
+/// `{"v":1,"session_id":…,"resource":…,"profile":…}` with the keys in that
+/// order. Action-less by construction: what the agent types or clicks is
+/// never in the envelope (the operator confirmed it to the vault, which
+/// keeps it in its own transcript).
+pub fn rdp_agent_binding(session_id: &str, resource: &str, profile_id: &str) -> String {
+    #[derive(serde::Serialize)]
+    struct Binding<'a> {
+        v: u8,
+        session_id: &'a str,
+        resource: &'a str,
+        profile: &'a str,
+    }
+    // A struct of four plain fields always serializes; the fallback is
+    // unreachable and would be refused as empty by the form check.
+    serde_json::to_string(&Binding { v: 1, session_id, resource, profile: profile_id }).unwrap_or_default()
+}
+
+/// The open rules for an agent RDP session: a binding of 1-4096 bytes with
+/// no NUL, and an RDP target. Checked before anything is sealed.
+pub fn validate_rdp_agent_form(binding: &str, protocol: &str) -> Result<(), OpenEnvelopeError> {
+    let invalid = |detail| OpenEnvelopeError::ExecForm { code: "rdp_agent_binding_invalid", detail };
+    if binding.trim().is_empty() {
+        return Err(invalid("binding_empty"));
+    }
+    if binding.len() > MAX_EXEC_COMMAND_BYTES {
+        return Err(invalid("binding_too_long"));
+    }
+    if binding.contains('\0') {
+        return Err(invalid("binding_contains_nul"));
+    }
+    if protocol != "rdp" {
+        return Err(OpenEnvelopeError::ExecForm {
+            code: "rdp_agent_protocol_unsupported",
+            detail: "rdp_agent_requires_rdp",
+        });
+    }
+    Ok(())
 }
 
 /// Why an `open` envelope was not built. Every variant is decided before
@@ -215,6 +266,10 @@ pub fn build_open(
         OpenKind::Exec { command } => {
             validate_exec_form(command, op_target_protocol, op_target_hostkey_pin.as_deref())?;
             (Some("exec".to_string()), Some(command.to_string()))
+        }
+        OpenKind::RdpAgent { binding } => {
+            validate_rdp_agent_form(binding, op_target_protocol)?;
+            (Some(KIND_RDP_AGENT.to_string()), Some(binding.to_string()))
         }
     };
     let nonce = bvrg::fresh_nonce();
@@ -856,6 +911,57 @@ mod tests {
         // A short command with the same credential fits.
         let built = open_exec(&master, &target, "ssh", Some(PIN), password(b"pw"), "uptime").unwrap();
         assert!(built.bytes.len() <= bv_crypto::MAX_ENVELOPE_BYTES);
+    }
+
+    /// T138: an agent RDP open seals `kind = "rdp-agent"` and the call's
+    /// identity, never anything the agent types; it needs an RDP target.
+    #[test]
+    fn build_open_rdp_agent_seals_the_call_identity_only() {
+        let master = BvrgMasterSigningKey::generate().unwrap();
+        let kp = MlKem768Provider.generate_keypair().unwrap();
+        let target = synthetic_target_with_kem_pub(kp.public_key());
+        let binding = rdp_agent_binding("ar_00000000000000ff", "win-01", "p_rdp");
+        assert_eq!(binding, r#"{"v":1,"session_id":"ar_00000000000000ff","resource":"win-01","profile":"p_rdp"}"#);
+        let rdp_password = CredentialMaterial {
+            kind: "rdp-password".into(),
+            username: "CORP\\svc".into(),
+            material: b"pw".to_vec(),
+            cert: None,
+            rdp_cert: None,
+        };
+        let open = |protocol: &str, binding: &str| {
+            build_open(
+                &master,
+                &target,
+                &op_ctx(),
+                "win-01.internal",
+                3389,
+                protocol,
+                None,
+                rdp_password.clone(),
+                45,
+                0,
+                "always",
+                OpenKind::RdpAgent { binding },
+            )
+        };
+        let built = open("rdp", &binding).unwrap();
+        let verified = bvrg::verify(&built.bytes, &master.public_key(), kp.secret_key()).unwrap();
+        assert_eq!(verified.payload.kind.as_deref(), Some(KIND_RDP_AGENT));
+        assert_eq!(verified.payload.command.as_deref(), Some(binding.as_str()));
+        assert_eq!(verified.payload.target.unwrap().protocol, "rdp");
+        assert_eq!(verified.payload.credential.unwrap().kind, "rdp-password");
+
+        let refused = |protocol: &str, binding: &str| match open(protocol, binding) {
+            Err(OpenEnvelopeError::ExecForm { code, detail }) => (code, detail),
+            Err(other) => panic!("expected a form refusal, got {other}"),
+            Ok(_) => panic!("expected a form refusal for {protocol} {binding:?}"),
+        };
+        assert_eq!(refused("ssh", &binding), ("rdp_agent_protocol_unsupported", "rdp_agent_requires_rdp"));
+        assert_eq!(refused("rdp", " "), ("rdp_agent_binding_invalid", "binding_empty"));
+        assert_eq!(refused("rdp", "a\0b"), ("rdp_agent_binding_invalid", "binding_contains_nul"));
+        let long = "x".repeat(MAX_EXEC_COMMAND_BYTES + 1);
+        assert_eq!(refused("rdp", &long), ("rdp_agent_binding_invalid", "binding_too_long"));
     }
 
     #[test]

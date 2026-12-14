@@ -57,6 +57,7 @@ pub const PROCESS_HOST_CALLS: &[&str] = &[
     "resource_sql_authorize",
     "resource_sql_credential",
     "connect_ticket_redeem",
+    "resource_rdp_credential",
     "dynamic_lease_register",
     "dynamic_audit_emit",
     "dynamic_pool_checkout",
@@ -326,6 +327,7 @@ impl TestHost {
             "resource_sql_target" | "resource_sql_authorize" | "resource_sql_credential" | "connect_ticket_redeem" => {
                 self.sql_call(method, params)
             }
+            "resource_rdp_credential" => self.rdp_call(params),
             _ => Err("unknown_method".into()),
         }
     }

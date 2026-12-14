@@ -1,6 +1,6 @@
 # Feature: MCP SQL — confirmed SQL on database resources for MCP clients, run as the operator
 
-**Status: In progress (T592).** Written 2026-12-10 against the tree at 0.54.1
+**Status: Done (T592).** Written 2026-12-10 against the tree at 0.54.1
 (`d0b5d5ee`). Built the same day (see "As built" under Current State); not yet
 run against a registered `dbms-management` on a real database. The owner's decisions are recorded inline as "Decided by the
 owner (brief, 2026-12-10)". Every "today" statement was verified by reading the

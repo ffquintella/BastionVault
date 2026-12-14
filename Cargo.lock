@@ -1917,6 +1917,8 @@ dependencies = [
  "html5ever 0.40.1",
  "log",
  "maybe-async",
+ "miniz_oxide 0.8.9",
+ "png",
  "rand 0.10.4",
  "rcgen",
  "reqwest 0.12.28",

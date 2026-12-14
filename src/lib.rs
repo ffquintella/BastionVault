@@ -326,6 +326,12 @@ impl BastionVault {
         crate::modules::resource::agent_sql::runner::set_agent_sql_runner(Arc::new(
             crate::plugins::agent_sql::PluginAgentSqlRunner,
         ));
+        // MCP RDP (features/mcp-brokered-sessions.md §7): the resource engine
+        // runs an agent's confirmed RDP call through the RDP worker plugin.
+        #[cfg(feature = "mcp_sessions_rdp")]
+        crate::modules::resource::agent_rdp::runner::set_agent_rdp_runner(Arc::new(
+            crate::plugins::agent_rdp::PluginAgentRdpRunner,
+        ));
 
         // MCP brokered sessions (features/mcp-brokered-sessions.md §11-12):
         // the resource engine's session handler reads the server config's

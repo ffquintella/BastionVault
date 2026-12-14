@@ -775,8 +775,9 @@ impl RustionBackend {
                         "resource_id": { field_type: FieldType::Str, required: false, description: "Resource id for per-resource policy lookup." },
                         "resource_type": { field_type: FieldType::Str, required: false, description: "Resource type for per-type policy lookup." },
                         "asset_group_ids": { field_type: FieldType::CommaStringSlice, required: false, description: "Asset group ids the resource belongs to (for per-AG resolution)." },
-                        "kind": { field_type: FieldType::Str, required: false, description: "`interactive` (the default) or `exec`: one operator-confirmed command, sealed into the envelope (features/rustion-agent-exec.md). Exec needs target_protocol `ssh`, a target_hostkey_pin and a bastion advertising `ssh_exec`." },
-                        "command": { field_type: FieldType::Str, required: false, description: "The exec form's command, 1-4096 bytes, no NUL. Required with kind `exec`, refused with any other kind. The bastion runs only these bytes." }
+                        "kind": { field_type: FieldType::Str, required: false, description: "`interactive` (the default), `exec` (one operator-confirmed command, sealed into the envelope; features/rustion-agent-exec.md; needs target_protocol `ssh`, a target_hostkey_pin and a bastion advertising `ssh_exec`) or `rdp-agent` (one MCP agent RDP call; features/mcp-brokered-sessions.md §7.7; needs target_protocol `rdp`, credential_kind `rdp-password`, profile_id, agent_session_id and a bastion advertising `rdp_agent` with a pinned RDP listener)." },
+                        "command": { field_type: FieldType::Str, required: false, description: "The exec form's command, 1-4096 bytes, no NUL. Required with kind `exec`, refused with any other kind. The bastion runs only these bytes." },
+                        "agent_session_id": { field_type: FieldType::Str, required: false, description: "The vault's agent call id (`ar_…`) an `rdp-agent` open is sealed for, with resource_name and profile_id. Required with kind `rdp-agent`, refused with any other kind." }
                     },
                     operations: [
                         {op: Operation::Write, handler: h_session_open_v2.handle_session_open_v2}
@@ -1753,7 +1754,7 @@ impl RustionBackendInner {
 
         // v1 is frozen: it never has the exec form (its route declares no
         // `kind` / `command`).
-        self.brokered_session_open(b, req, None).await
+        self.brokered_session_open(b, req, OpenForm::Interactive).await
     }
 
     /// The shared brokering engine: resolve policy, run the dispatcher, build
@@ -1761,14 +1762,16 @@ impl RustionBackendInner {
     /// return the ticket bundle. Runs **no** authorization of its own — both
     /// entry points gate before they call it.
     ///
-    /// `exec` is the exec form's validated command
-    /// ([`Self::exec_form`]); only v2 passes one.
+    /// `form` is the validated exec or agent RDP form ([`Self::exec_form`]);
+    /// only v2 passes one other than [`OpenForm::Interactive`].
     async fn brokered_session_open(
         &self,
         _b: &dyn Backend,
         req: &mut Request,
-        exec: Option<String>,
+        form: OpenForm,
     ) -> Result<Option<Response>, RvError> {
+        let exec = form.exec().map(str::to_string);
+        let agent = form.is_agent();
         use base64::{engine::general_purpose::STANDARD, Engine as _};
         let store = self.resolve_store()?;
         let master_store = self.resolve_master_store()?;
@@ -1906,10 +1909,10 @@ impl RustionBackendInner {
         };
         let caller_recording = pick("recording");
         // Pick whichever is stricter (default to resolver's value).
-        let recording_choice = if exec.is_some() {
-            // An exec is recorded whatever the tier says: the recording is
-            // the evidence of what an assistant ran (the bastion refuses an
-            // exec it cannot record).
+        let recording_choice = if agent {
+            // An exec (or an agent RDP call) is recorded whatever the tier
+            // says: the recording is the evidence of what an assistant ran
+            // (the bastion refuses an exec it cannot record).
             "always".to_string()
         } else if caller_recording.is_empty() {
             effective_recording
@@ -1938,13 +1941,14 @@ impl RustionBackendInner {
             credential_pin: pick("credential_pin"),
             credential_domain: pick("credential_domain"),
             ttl_secs: u32::try_from(pick_u("ttl_secs", 3600)).unwrap_or(3600),
-            // An exec runs once and is never renewed.
-            max_renewals: if exec.is_some() { 0 } else { u8::try_from(pick_u("max_renewals", 3)).unwrap_or(3) },
+            // An exec (or an agent RDP call) runs once and is never renewed.
+            max_renewals: if agent { 0 } else { u8::try_from(pick_u("max_renewals", 3)).unwrap_or(3) },
             recording: recording_choice,
             bastions: effective_bastions,
             bastion_group: resolved_bastion_group,
             bastion_shuffle: group_shuffle,
             exec_command: exec.clone(),
+            rdp_agent_binding: form.rdp_agent_binding().map(str::to_string),
         };
 
         // Operator context from the calling token's metadata. Source-IP
@@ -1956,10 +1960,11 @@ impl RustionBackendInner {
             vault_user_name: operator_user_name(auth),
             vault_session_id: auth.metadata.get("session_id").cloned().unwrap_or_default(),
             // See operator_context() — same source-of-truth. An exec ticket
-            // is redeemed by this vault process, not by the caller's
-            // machine, so it is not bound to the caller's address (which
-            // the vault's own dial would never match).
-            src_ip: if exec.is_some() { String::new() } else { operator_src_ip(req) },
+            // (or an agent RDP one) is redeemed by this vault's own process
+            // or worker, not by the caller's machine, so it is not bound to
+            // the caller's address (which the vault's own dial would never
+            // match).
+            src_ip: if agent { String::new() } else { operator_src_ip(req) },
             // Phase 9.1 — the deployment_id field is sourced from BV's
             // master store (a stable UUID minted on first PKI init),
             // not from the caller's auth metadata. Rustion authorities
@@ -2019,6 +2024,14 @@ impl RustionBackendInner {
                     data.insert("ssh_dial_host".into(), Value::String(dial.host));
                     data.insert("ssh_dial_port".into(), Value::Number(dial.port.into()));
                     data.insert("ssh_host_key_pin".into(), Value::String(dial.host_key_pin));
+                    data.insert("credential_kind".into(), Value::String(brokered_kind.clone()));
+                }
+                // The agent RDP form: the bastion's RDP listener and its TLS
+                // pin, from the target record, for the vault's worker.
+                if let Some(dial) = resp.rdp_dial {
+                    data.insert("rdp_dial_host".into(), Value::String(dial.host));
+                    data.insert("rdp_dial_port".into(), Value::Number(dial.port.into()));
+                    data.insert("rdp_tls_pin_sha256".into(), Value::String(dial.tls_pin_sha256));
                     data.insert("credential_kind".into(), Value::String(brokered_kind.clone()));
                 }
                 // Phase 7.2: stamp the effective policy on the
@@ -2169,6 +2182,26 @@ impl RustionBackendInner {
                 log::warn!(target: "security", "rustion: {e}");
                 Err(bv_error_response_status!(502, &format!("exec_kind_not_echoed: {e}; nothing ran")))
             }
+            Err(session::SessionOpenError::RdpAgentUnavailable { attempts }) => {
+                // Named for the one fixable cause when it is the only one:
+                // every candidate lacks an RDP listener pin.
+                let unpinned = !attempts.is_empty()
+                    && attempts.iter().all(|a| a.outcome.starts_with("rdp_agent_listener_unpinned:"));
+                let detail = attempts
+                    .iter()
+                    .map(|a| format!("{}: {}", a.bastion_name, a.outcome))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let code = if unpinned { "rdp_agent_listener_unpinned" } else { "rdp_agent_unsupported" };
+                Err(bv_error_response_status!(
+                    409,
+                    &format!("{code}: no candidate bastion can run an agent RDP session ({detail})")
+                ))
+            }
+            Err(e @ session::SessionOpenError::RdpAgentKindNotEchoed { .. }) => {
+                log::warn!(target: "security", "rustion: {e}");
+                Err(bv_error_response_status!(502, &format!("rdp_agent_kind_not_echoed: {e}; nothing ran")))
+            }
             Err(session::SessionOpenError::Refused(e)) => Err(bv_error_response_status!(400, &e.to_string())),
             Err(e) => Err(bv_error_string!(&format!("{e}"))),
         }
@@ -2182,13 +2215,17 @@ impl RustionBackendInner {
     /// own codes (Rustion `docs/rustion-agent-exec.md` § Open refusals): a
     /// non-text or unknown `kind`, a `command` without the exec kind, and an
     /// exec that breaks [`envelope::validate_exec_form`].
-    fn exec_form(req: &Request) -> Result<Option<String>, RvError> {
+    fn exec_form(req: &Request) -> Result<OpenForm, RvError> {
         let text = |key: &str, not_text: &str| -> Result<String, RvError> {
             match req.get_data(key) {
                 Ok(Value::String(s)) => Ok(s),
                 Ok(Value::Null) => Ok(String::new()),
                 Ok(_) | Err(RvError::ErrRequestFieldInvalid) => {
-                    let code = if key == "kind" { "exec_kind_invalid" } else { "exec_command_invalid" };
+                    let code = match key {
+                        "kind" => "exec_kind_invalid",
+                        "agent_session_id" => "rdp_agent_binding_invalid",
+                        _ => "exec_command_invalid",
+                    };
                     Err(bv_error_response_status!(400, &format!("{code}: {not_text}")))
                 }
                 Err(_) => Ok(String::new()),
@@ -2196,18 +2233,57 @@ impl RustionBackendInner {
         };
         let kind = text("kind", "kind_not_text")?;
         let command = text("command", "command_not_text")?;
+        let agent_session_id = text("agent_session_id", "agent_session_id_not_text")?;
+        if !agent_session_id.is_empty() && kind != envelope::KIND_RDP_AGENT {
+            return Err(bv_error_response_status!(
+                400,
+                "rdp_agent_binding_invalid: agent_session_id_without_rdp_agent_kind"
+            ));
+        }
+        let pick = |k: &str| req.get_data(k).ok().and_then(|v| v.as_str().map(str::to_string));
         match kind.as_str() {
-            "" | "interactive" if command.is_empty() => Ok(None),
+            "" | "interactive" if command.is_empty() => Ok(OpenForm::Interactive),
             "" | "interactive" => {
                 Err(bv_error_response_status!(400, "exec_command_invalid: command_without_exec_kind"))
             }
             "exec" => {
-                let pick = |k: &str| req.get_data(k).ok().and_then(|v| v.as_str().map(str::to_string));
                 let protocol = pick("target_protocol").unwrap_or_default();
                 let pin = pick("target_hostkey_pin");
                 envelope::validate_exec_form(&command, &protocol, pin.as_deref())
                     .map_err(|e| bv_error_response_status!(400, &e.to_string()))?;
-                Ok(Some(command))
+                Ok(OpenForm::Exec(command))
+            }
+            k if k == envelope::KIND_RDP_AGENT => {
+                if !command.is_empty() {
+                    return Err(bv_error_response_status!(400, "exec_command_invalid: command_without_exec_kind"));
+                }
+                // The call's identity: the vault's call id, of the shape the
+                // resource engine mints, and the resource and profile the
+                // connect gate and MFA gate below are run for.
+                let id_ok = !agent_session_id.is_empty()
+                    && agent_session_id.len() <= 64
+                    && agent_session_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if !id_ok {
+                    return Err(bv_error_response_status!(400, "rdp_agent_binding_invalid: agent_session_id_invalid"));
+                }
+                let resource = pick("resource_name").unwrap_or_default();
+                let profile = pick("profile_id").unwrap_or_default();
+                if profile.trim().is_empty() {
+                    return Err(bv_error_response_status!(400, "rdp_agent_binding_invalid: profile_id_required"));
+                }
+                // The bastion logs on to the target with the sealed password
+                // over NLA; no other credential is sealed for an agent.
+                if pick("credential_kind").unwrap_or_default() != "rdp-password" {
+                    return Err(bv_error_response_status!(
+                        400,
+                        "rdp_agent_credential_unsupported: an agent RDP open seals an `rdp-password` only"
+                    ));
+                }
+                let binding = envelope::rdp_agent_binding(&agent_session_id, resource.trim(), profile.trim());
+                let protocol = pick("target_protocol").unwrap_or_default();
+                envelope::validate_rdp_agent_form(&binding, &protocol)
+                    .map_err(|e| bv_error_response_status!(400, &e.to_string()))?;
+                Ok(OpenForm::RdpAgent(binding))
             }
             _ => Err(bv_error_response_status!(400, "exec_kind_invalid: unknown_kind")),
         }
@@ -2417,7 +2493,7 @@ impl RustionBackendInner {
                                     &ssh_mount,
                                     &ssh_role,
                                     principal.as_deref(),
-                                    exec.as_deref(),
+                                    exec.exec(),
                                     req.get_data("target_host")
                                         .ok()
                                         .and_then(|v| v.as_str().map(|s| s.to_string()))
@@ -4163,6 +4239,42 @@ fn issue_outcome_to_map(outcome: &master::IssueOutcome) -> Map<String, Value> {
 /// the operator dials from).
 fn operator_src_ip(req: &Request) -> String {
     req.connection.as_ref().map(|conn| conn.client_ip()).unwrap_or_default()
+}
+
+/// What a `rustion/v2/session/open` was asked to start
+/// ([`RustionBackendInner::exec_form`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OpenForm {
+    /// A shell or desktop for a person; the envelope seals no kind.
+    Interactive,
+    /// One operator-confirmed command (`features/rustion-agent-exec.md`).
+    Exec(String),
+    /// One agent RDP call (`features/mcp-brokered-sessions.md` §7.7): the
+    /// call's identity ([`envelope::rdp_agent_binding`]), sealed with
+    /// `kind = "rdp-agent"`.
+    RdpAgent(String),
+}
+
+impl OpenForm {
+    fn exec(&self) -> Option<&str> {
+        match self {
+            Self::Exec(command) => Some(command),
+            _ => None,
+        }
+    }
+
+    fn rdp_agent_binding(&self) -> Option<&str> {
+        match self {
+            Self::RdpAgent(binding) => Some(binding),
+            _ => None,
+        }
+    }
+
+    /// Opened for an assistant and redeemed by this vault: recorded always,
+    /// never renewed, not bound to the caller's address.
+    fn is_agent(&self) -> bool {
+        !matches!(self, Self::Interactive)
+    }
 }
 
 /// The operator name stamped into an envelope: the token's own `username`,

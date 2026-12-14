@@ -524,6 +524,7 @@ pub(super) async fn handle_host_call(
             Ok(Value::Null)
         }
         m if super::sql_host::METHODS.contains(&m) => super::sql_host::handle(manifest, core, m, params, caller).await,
+        m if super::rdp_host::METHODS.contains(&m) => super::rdp_host::handle(manifest, core, m, params, caller).await,
         _ => Err("unknown_method".to_string()),
     }
 }
@@ -543,6 +544,7 @@ pub const HOST_CALL_METHODS: &[&str] = &[
     "resource_sql_authorize",
     "resource_sql_credential",
     "connect_ticket_redeem",
+    "resource_rdp_credential",
     "dynamic_lease_register",
     "dynamic_audit_emit",
     "dynamic_pool_checkout",

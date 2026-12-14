@@ -179,6 +179,26 @@ pub fn render_session_detail(call: &SessionCall) -> String {
     }
     let command = escape_for_display(&call.command);
     let lines = command.split('\n').count();
+    if call.protocol == "rdp" {
+        // §9 "RDP: resource, profile, and the actions one per line, typed
+        // text verbatim", and what comes back: a screenshot the operator
+        // will not see before the model does (§7.4).
+        let mut out = format!(
+            "Resource:  {}\nProfile:   {}\nProtocol:  rdp\nActions:   {}\nReturns:   a screenshot of the whole desktop, \
+             sent to the assistant without further review",
+            escape_for_display(&call.resource),
+            escape_for_display(&call.profile),
+            if call.command.starts_with('(') { "none".to_string() } else { lines.to_string() },
+        );
+        if let Some(timeout) = call.timeout_secs {
+            out.push_str(&format!("\nTimeout:   {timeout} s"));
+        }
+        for line in command.split('\n') {
+            out.push_str("\n  | ");
+            out.push_str(line);
+        }
+        return out;
+    }
     // SQL (`features/mcp-sql.md` §9): the text that runs, shown the same way.
     let label = if call.protocol == "sql" { "SQL:      " } else { "Command:  " };
     let mut out = format!(
@@ -428,6 +448,31 @@ mod tests {
                 "Resource:  grafana\nProfile:   agent-api\nProtocol:  web\nRequest:   HEAD {path}\nPath:      {} bytes, with its query",
                 path.len()
             )
+        );
+    }
+
+    /// An RDP call shows each action on its own line and says a screenshot
+    /// goes back unreviewed (§7.4, §9).
+    #[test]
+    fn the_rdp_detail_shows_every_action_and_the_screenshot_warning() {
+        let call = SessionCall {
+            tool: "bv_resource_rdp_act",
+            protocol: "rdp",
+            resource: "win-01".into(),
+            profile: "agent-ops".into(),
+            command: "1. click left at (1, 2)\n2. type (3 chars): abc".into(),
+            method: String::new(),
+            path: String::new(),
+            timeout_secs: Some(30),
+            args_hash: "h".into(),
+            scope_subject: "resources/secrets/win-01/".into(),
+        };
+        let detail = render_session_detail(&call);
+        assert_eq!(
+            detail,
+            "Resource:  win-01\nProfile:   agent-ops\nProtocol:  rdp\nActions:   2\nReturns:   a screenshot of the \
+             whole desktop, sent to the assistant without further review\nTimeout:   30 s\n  | 1. click left at (1, 2)\n  \
+             | 2. type (3 chars): abc"
         );
     }
 

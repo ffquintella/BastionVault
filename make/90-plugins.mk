@@ -3,7 +3,7 @@
 
 ##@ Plugins
 
-.PHONY: plugins-init plugins-target plugins-process-target plugins-pack-build plugins-wasm plugins-pack plugins-keygen plugins-sign plugins-sign-run plugins-process plugins-all plugin-bump plugins-clean plugins-test test-dbms dynamic-plugins-test dynamic-plugins-live
+.PHONY: plugins-init plugins-target plugins-process-target plugins-pack-build plugins-wasm plugins-pack plugins-keygen plugins-sign plugins-sign-run plugins-process plugins-all plugin-bump plugins-clean plugins-test test-dbms test-rdp-agent dynamic-plugins-test dynamic-plugins-live
 
 # ── Reference plugins (plugins-ext/ submodule) ──────────────────────────
 # Build the BastionVault-Plugins reference plugins. WASM plugins compile
@@ -256,6 +256,11 @@ plugins-pack: plugins-wasm plugins-process plugins-pack-build ## Pack each plugi
 		--manifest $(PLUGINS_DIR)/bastion-plugin-dbms-management/plugin.toml \
 		--binary   $(PLUGINS_OUT)/bastion-plugin-dbms-management$(_exe) \
 		--out      $(PLUGINS_OUT)/bastion-plugin-dbms-management.bvplugin
+	@echo "==> packing bastion-plugin-rdp-agent (process) into .bvplugin"
+	$(BV_PLUGIN_PACK) \
+		--manifest $(PLUGINS_DIR)/bastion-plugin-rdp-agent/plugin.toml \
+		--binary   $(PLUGINS_OUT)/bastion-plugin-rdp-agent$(_exe) \
+		--out      $(PLUGINS_OUT)/bastion-plugin-rdp-agent.bvplugin
 	@echo "==> packing bastion-plugin-webhook-notify (wasm app-module) into .bvplugin"
 	$(BV_PLUGIN_PACK) \
 		--manifest $(PLUGINS_DIR)/bastion-plugin-webhook-notify/plugin.toml \
@@ -348,6 +353,13 @@ plugins-sign-run: plugins-pack-build
 		--out               $(PLUGINS_OUT)/bastion-plugin-dbms-management.bvplugin \
 		--signing-seed-file $(PLUGINS_SIGNING_KEY).seed \
 		--signing-key-name  $(PLUGINS_SIGNING_KEY_NAME)
+	@echo "==> signing bastion-plugin-rdp-agent (process)"
+	$(BV_PLUGIN_PACK) \
+		--manifest          $(PLUGINS_DIR)/bastion-plugin-rdp-agent/plugin.toml \
+		--binary            $(PLUGINS_OUT)/bastion-plugin-rdp-agent$(_exe) \
+		--out               $(PLUGINS_OUT)/bastion-plugin-rdp-agent.bvplugin \
+		--signing-seed-file $(PLUGINS_SIGNING_KEY).seed \
+		--signing-key-name  $(PLUGINS_SIGNING_KEY_NAME)
 	@echo "==> signing bastion-plugin-webhook-notify (wasm app-module)"
 	$(BV_PLUGIN_PACK) \
 		--manifest          $(PLUGINS_DIR)/bastion-plugin-webhook-notify/plugin.toml \
@@ -396,15 +408,18 @@ plugins-process: plugins-init plugins-process-target ## Compile the process-runt
 	cd $(PLUGINS_DIR) && $(_plugins_cross_env) $(PLUGINS_CARGO) build --release $(_target_arg) -p bastion-plugin-email
 	@echo "==> building bastion-plugin-dbms-management ($(if $(PLUGINS_PROCESS_TARGET),$(PLUGINS_PROCESS_TARGET),native)) via $(PLUGINS_CARGO)"
 	cd $(PLUGINS_DIR) && $(_plugins_cross_env) $(PLUGINS_CARGO) build --release $(_target_arg) -p bastion-plugin-dbms-management
+	@echo "==> building bastion-plugin-rdp-agent ($(if $(PLUGINS_PROCESS_TARGET),$(PLUGINS_PROCESS_TARGET),native)) via $(PLUGINS_CARGO)"
+	cd $(PLUGINS_DIR) && $(_plugins_cross_env) $(PLUGINS_CARGO) build --release $(_target_arg) -p bastion-plugin-rdp-agent
 	@mkdir -p $(PLUGINS_OUT)
 	@cp $(DYNAMIC_PLUGINS_DIR)/$(_target_dir)/bastion-plugin-postgres$(_exe) $(PLUGINS_OUT)/
 	@cp $(PLUGINS_DIR)/$(_target_dir)/bastion-plugin-xca$(_exe)      $(PLUGINS_OUT)/
 	@cp $(PLUGINS_DIR)/$(_target_dir)/bastion-plugin-pmp$(_exe)      $(PLUGINS_OUT)/
 	@cp $(PLUGINS_DIR)/$(_target_dir)/bastion-plugin-email$(_exe)    $(PLUGINS_OUT)/
 	@cp $(PLUGINS_DIR)/$(_target_dir)/bastion-plugin-dbms-management$(_exe) $(PLUGINS_OUT)/
+	@cp $(PLUGINS_DIR)/$(_target_dir)/bastion-plugin-rdp-agent$(_exe) $(PLUGINS_OUT)/
 	@echo ""
 	@echo "==> Process plugins ready in $(PLUGINS_OUT)/"
-	@ls -lh $(PLUGINS_OUT)/bastion-plugin-postgres* $(PLUGINS_OUT)/bastion-plugin-xca* $(PLUGINS_OUT)/bastion-plugin-pmp* $(PLUGINS_OUT)/bastion-plugin-email* $(PLUGINS_OUT)/bastion-plugin-dbms-management* 2>/dev/null || true
+	@ls -lh $(PLUGINS_OUT)/bastion-plugin-postgres* $(PLUGINS_OUT)/bastion-plugin-xca* $(PLUGINS_OUT)/bastion-plugin-pmp* $(PLUGINS_OUT)/bastion-plugin-email* $(PLUGINS_OUT)/bastion-plugin-dbms-management* $(PLUGINS_OUT)/bastion-plugin-rdp-agent* 2>/dev/null || true
 
 plugins-all: plugins-pack plugins-process ## Build every reference plugin (WASM + .bvplugin bundle + process). Cross-compile with PLUGINS_PROCESS_TARGET=<triple>
 	@echo ""
@@ -426,7 +441,7 @@ plugins-all: plugins-pack plugins-process ## Build every reference plugin (WASM 
 # Override the bump kind on the command line: `make plugin-bump type=minor`
 # (defaults to patch). Each plugin's current version is read from its own
 # Cargo.toml so plugins that have drifted out of lockstep stay independent.
-PLUGIN_NAMES := bastion-plugin-totp bastion-plugin-postgres bastion-plugin-xca bastion-plugin-pmp bastion-plugin-email bastion-plugin-dbms-management bastion-plugin-webhook-notify bastion-plugin-self-accounts
+PLUGIN_NAMES := bastion-plugin-totp bastion-plugin-postgres bastion-plugin-xca bastion-plugin-pmp bastion-plugin-email bastion-plugin-dbms-management bastion-plugin-rdp-agent bastion-plugin-webhook-notify bastion-plugin-self-accounts
 type ?= patch
 
 plugin-bump: ## Bump plugin versions across plugins-ext (type=major|minor|patch, default patch)
@@ -475,6 +490,8 @@ plugins-test: require-nextest ## Run plugin unit tests: testkit, host ABI parity
 	@echo "==> bastion-plugin-dbms-management: unit tests, the binary through the testkit, type-level invariants"
 	cd $(PLUGINS_DIR) && cargo nextest run -p bastion-plugin-dbms-management
 	cd $(PLUGINS_DIR) && cargo test -p bastion-plugin-dbms-management --doc
+	@echo "==> bastion-plugin-rdp-agent: unit tests, the binary through the testkit against an in-process NLA server"
+	cd $(PLUGINS_DIR) && cargo nextest run -p bastion-plugin-rdp-agent
 	@echo ""
 	@echo "==> plugins-test complete."
 
@@ -491,6 +508,18 @@ test-dbms: require-nextest ## SQL browser plugin against live PostgreSQL, MySQL,
 		if cargo tree -p bastion-plugin-dbms-management --target all -i $$c >/dev/null 2>&1; then echo "$$c is in the plugin graph"; exit 1; fi; \
 	done
 	@echo "==> test-dbms complete."
+
+# The MCP agent RDP worker (features/mcp-brokered-sessions.md §7, T138): its
+# tests run an IronRDP NLA server in process, so no Windows host is needed
+# (nor exercised). aws-lc-sys is in this graph through IronRDP's sspi and is
+# not banned here; openssl-sys and native-tls are.
+test-rdp-agent: require-nextest ## MCP agent RDP worker: unit + end-to-end tests (in-process NLA server) + dependency ban
+	cd $(PLUGINS_DIR) && cargo nextest run -p bastion-plugin-rdp-agent
+	@echo "==> no openssl-sys / native-tls in the rdp-agent plugin graph"
+	@cd $(PLUGINS_DIR) && for c in openssl-sys native-tls; do \
+		if cargo tree -p bastion-plugin-rdp-agent --target all -i $$c >/dev/null 2>&1; then echo "$$c is in the plugin graph"; exit 1; fi; \
+	done
+	@echo "==> test-rdp-agent complete."
 
 # ── Dynamic-secret engine plugins (dynamic-engine-plugins/, T62) ────────
 # A separate Cargo workspace with its own target/, like plugins-ext. The SDK

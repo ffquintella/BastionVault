@@ -176,11 +176,13 @@ async fn handle_tools_call(
         operator_delegation,
     };
 
-    let timeout = if session_args.is_some() { session_call_timeout(ep.core) } else { ep.tool_timeout };
+    let timeout = if session_args.is_some() { session_call_timeout(ep.core, &tool) } else { ep.tool_timeout };
     let outcome = match tokio::time::timeout(timeout, dispatcher::call(&tool, args, confirmed_state, &ctx)).await {
         Ok(outcome) => outcome,
         Err(_) => {
-            let message = if session_args.is_some() {
+            let message = if tool == "bv_resource_rdp_act" {
+                "the session call exceeded mcp.brokered_sessions.rdp_call_timeout_secs"
+            } else if session_args.is_some() {
                 "the session call exceeded mcp.brokered_sessions.call_timeout_secs"
             } else {
                 "the tool call exceeded mcp.tool_timeout_secs"
@@ -252,15 +254,18 @@ fn mcp_audit_context(
 /// session the endpoint does drop still finishes in its own task.
 const SESSION_RESPONSE_MARGIN_SECS: u64 = 10;
 
-/// A session tool's endpoint timeout: `mcp.brokered_sessions.call_timeout_secs`
-/// (as the registered session environment reports it) plus the margin, in
-/// place of `mcp.tool_timeout_secs`.
-fn session_call_timeout(core: &Arc<Core>) -> Duration {
-    let call_timeout = core
-        .kernel_services
-        .brokered_sessions()
-        .map(|env| env.settings().call_timeout_secs)
-        .unwrap_or(core.mcp_brokered_sessions.call_timeout_secs);
+/// A session tool's endpoint timeout: `mcp.brokered_sessions.call_timeout_secs`,
+/// or `rdp_call_timeout_secs` for `bv_resource_rdp_act` (as the registered
+/// session environment reports them), plus the margin, in place of
+/// `mcp.tool_timeout_secs`.
+fn session_call_timeout(core: &Arc<Core>, tool: &str) -> Duration {
+    let rdp = tool == "bv_resource_rdp_act";
+    let call_timeout = match core.kernel_services.brokered_sessions().map(|env| env.settings()) {
+        Some(s) if rdp => s.rdp_call_timeout_secs,
+        Some(s) => s.call_timeout_secs,
+        None if rdp => core.mcp_brokered_sessions.rdp_call_timeout_secs,
+        None => core.mcp_brokered_sessions.call_timeout_secs,
+    };
     Duration::from_secs(call_timeout.saturating_add(SESSION_RESPONSE_MARGIN_SECS))
 }
 

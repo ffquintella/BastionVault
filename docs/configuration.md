@@ -545,6 +545,7 @@ mcp {
     call_timeout_secs        = 20
     rdp_call_timeout_secs    = 45
     max_output_bytes         = 65536
+    rdp_max_png_bytes        = 1048576
     ssh {
       cert_source_addresses = []
     }
@@ -561,6 +562,7 @@ mcp {
 | `rate_per_binding_per_min` | `6` | Session calls per pairing per minute on this node, 1–60 |
 | `call_timeout_secs` / `rdp_call_timeout_secs` | `20` / `45` | Per-call timeouts (SSH and web / RDP), 1–120 |
 | `max_output_bytes` | `65536` | Output returned to the model per call (SSH stdout and stderr together; a web fetch's page text), 1–262144 |
+| `rdp_max_png_bytes` | `1048576` | Largest screenshot one RDP call returns; the vault downscales the desktop until its PNG fits, 65536–2097152. Shown read-only, with `rdp_call_timeout_secs`, in `sys/mcp/config` |
 | `ssh.cert_source_addresses` | `[]` | The vault's egress addresses (address or CIDR) for a brokered certificate's `source-address`; empty omits it |
 
 A value out of range, an unknown protocol or an invalid entry refuses to

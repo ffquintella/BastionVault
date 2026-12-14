@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use zeroize::Zeroizing;
 
-use crate::logical::Request;
+use crate::{logical::Request, modules::resource::agent_rdp::credential::RdpCredentialGrant};
 
 /// The one connect-MFA redemption an MCP SQL call carries into the plugin
 /// (`features/mcp-sql.md` §6 step 3): the vault already redeemed the
@@ -33,6 +33,10 @@ pub struct InvocationCaller {
     /// (`features/mcp-sql.md` §6): such a caller redeems no human ticket,
     /// only its own nonce, when it holds one.
     agent: Option<Arc<Mutex<Option<AgentMfaNonce>>>>,
+    /// `Some` only for an invocation the MCP RDP bridge built
+    /// (`features/mcp-brokered-sessions.md` §7): the one credential that
+    /// invocation may release, through `resource_rdp_credential`, once.
+    rdp: Option<Arc<Mutex<Option<RdpCredentialGrant>>>>,
 }
 
 impl InvocationCaller {
@@ -49,7 +53,7 @@ impl InvocationCaller {
         snapshot.secret = None;
         snapshot.match_path = None;
         snapshot.mcp_audit = None;
-        Some(Self { req: Arc::new(snapshot), mfa_redeemed: Arc::default(), agent: None })
+        Some(Self { req: Arc::new(snapshot), mfa_redeemed: Arc::default(), agent: None, rdp: None })
     }
 
     /// The caller of an MCP SQL call's plugin invocations: the operator
@@ -63,6 +67,22 @@ impl InvocationCaller {
             nonce.map(|(namespace, resource, profile, nonce)| AgentMfaNonce { namespace, resource, profile, nonce });
         caller.agent = Some(Arc::new(Mutex::new(nonce)));
         Some(caller)
+    }
+
+    /// The caller of an MCP RDP call's worker invocation: the MCP request,
+    /// snapshot like [`Self::from_request`], holding the call's credential
+    /// grant for the worker's `resource_rdp_credential`.
+    pub fn for_agent_rdp_call(req: &Request, grant: RdpCredentialGrant) -> Option<Self> {
+        let mut caller = Self::from_request(req)?;
+        caller.rdp = Some(Arc::new(Mutex::new(Some(grant))));
+        Some(caller)
+    }
+
+    /// Take this invocation's RDP grant: `None` for any invocation the RDP
+    /// bridge did not build, and on every call after the first, whatever
+    /// the first presented.
+    pub fn take_rdp_grant(&self) -> Option<RdpCredentialGrant> {
+        self.rdp.as_ref()?.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
     /// Whether the MCP SQL bridge built this caller.

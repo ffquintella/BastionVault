@@ -72,6 +72,7 @@ mod assertions;
 mod dynamic;
 pub mod hooks;
 pub mod process;
+pub mod rdp;
 pub mod sql;
 
 pub use dynamic::{DYNAMIC_FORBIDDEN, DYNAMIC_INVALID, DYNAMIC_NO_SESSION, DYNAMIC_UNAVAILABLE};
@@ -224,6 +225,8 @@ struct HostState {
     stderr: Vec<String>,
     /// ABI 1.4 SQL substrate mocks (see [`sql`]).
     sql: sql::SqlMock,
+    /// The RDP worker's credential release mock (see [`rdp`]).
+    rdp: rdp::RdpMock,
     /// The caller of the process invocation in flight, if any.
     invocation_caller: Option<TestCaller>,
     /// ABI 1.5 dynamic-secret mock state.
@@ -359,6 +362,7 @@ pub struct TestHostBuilder {
     fuel_budget: u64,
     memory_budget: usize,
     sql: sql::SqlMock,
+    rdp: rdp::RdpMock,
     abi_minor: u32,
     caller_identity: bool,
     dynamic_caps: dynamic::DynamicCaps,
@@ -500,6 +504,7 @@ impl TestHostBuilder {
                 rng: SplitMix64(self.rng_seed),
                 stderr: Vec::new(),
                 sql: self.sql,
+                rdp: self.rdp,
                 invocation_caller: None,
                 dynamic: dynamic::DynamicState {
                     connections: self.connections,
@@ -545,6 +550,7 @@ impl TestHost {
             fuel_budget: DEFAULT_FUEL,
             memory_budget: DEFAULT_MEMORY_BYTES,
             sql: sql::SqlMock::default(),
+            rdp: rdp::RdpMock::default(),
             abi_minor: 0,
             caller_identity: false,
             dynamic_caps: dynamic::DynamicCaps::default(),

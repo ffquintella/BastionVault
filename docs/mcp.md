@@ -33,7 +33,14 @@ over an SSH session the vault opens (see
 which fetches one page of a web application over an HTTPS session the vault
 opens (see [Brokered web fetches](#brokered-web-fetches)), and
 `bv_resource_sql_query`, which runs one SQL text on a database resource
-through the SQL browser plugin, as you (see [Brokered SQL](#brokered-sql)).
+through the SQL browser plugin, as you (see [Brokered SQL](#brokered-sql)),
+and `bv_resource_rdp_act`, which applies up to 16 input actions to a desktop
+over RDP and returns one screenshot. Its vault side ships behind the cargo
+feature `mcp_sessions_rdp`; the RDP client runs in the separate worker plugin
+`rdp-agent` (`plugins-ext/bastion-plugin-rdp-agent`), which you register and
+whose `resource-credentials` grant you approve (see `docs/api.md`,
+`resources/v2/connect/agent/rdp/act`). It is not yet verified against a
+Windows host.
 
 A grant's **path scope** is matched against the path the tool sends to the
 vault, not the argument the assistant typed. Each line is an exact path or a
@@ -51,6 +58,7 @@ prefix ending in `*`:
 | `bv_resource_ssh_exec` (`resource`, `profile`, `command`) | `resources/secrets/<resource>/`, the path the `connect` capability is checked on |
 | `bv_resource_web_fetch` (`resource`, `profile`, `path`, optional `method`) | `resources/secrets/<resource>/`, likewise |
 | `bv_resource_sql_query` (`resource`, `profile`, `sql`) | `resources/secrets/<resource>/`, likewise |
+| `bv_resource_rdp_act` (`resource`, `profile`, `actions`) | `resources/secrets/<resource>/`, likewise |
 
 ### Reading the audit trail
 
@@ -817,7 +825,8 @@ CSS, so text a page hides is returned.
 | `mcp_namespace_mismatch` | The vault bound a narrowed token somewhere else (a vault without narrowing ignores the field); the token was discarded |
 | `mcp_session_mfa_ticket_refused` | Your MFA ticket was for another call, expired (60 s) or already used; it is burnt, and the assistant's retry asks you again |
 | `mcp_session_mfa_check_failed` | The gatekeeper could not ask the vault whether the profile is gated (unreachable, or your session may not read the resource or profile) |
-| `mcp_session_requires_bastion` | The resource must be reached through Rustion and no bastion could take the command: none is available, none advertises `ssh_exec` (update the bastion to Rustion 0.20.0 or later, with exec on), or the transport policy could not be resolved. The vault never dials such a resource direct. Web fetches through Rustion are not built |
+| `mcp_session_requires_bastion` | The resource must be reached through Rustion and no bastion could take the call: none is available, none advertises `ssh_exec` (update the bastion to Rustion 0.20.0 or later, with exec on) or, for RDP, `rdp_agent`, the bastion did not confirm the agent session kind, or the transport policy could not be resolved. The vault never dials such a resource direct. Web fetches through Rustion are not built |
+| `mcp_session_bastion_pin_missing` | RDP through Rustion: the bastion's record has no RDP listener or no SHA-256 pin of its TLS certificate, so the worker could not authenticate it. Refresh the bastion's listeners; it is never dialed unpinned |
 | `mcp_session_destination_refused` | The target address is outside `allowed_target_cidrs`, or always denied |
 | `mcp_session_host_key_unpinned` / `mcp_session_host_key_mismatch` | No pin on the profile / the server's key is not the pinned one |
 | `mcp_session_login_class_unsupported` | The credential source cannot be used for sessions, or the SSH role cannot bind the command (named in the message) |

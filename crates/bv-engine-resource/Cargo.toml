@@ -86,6 +86,15 @@ html5ever = { version = "0.40", optional = true }
 # end-to-end tests dial through the destination policy's test seam: rcgen
 # mints its certificates, tokio-rustls terminates TLS. Only the
 # `test-support` feature (a dev-dependency's) turns them on.
+# The RDP screenshot encoder behind `bv_resource_rdp_act`, behind the
+# off-by-default `mcp_sessions_rdp` feature (features/mcp-brokered-sessions.md
+# §7.2): the vault encodes the PNG itself from the worker's raw pixels, so
+# it carries no ancillary chunk. `png` writes IHDR/IDAT/IEND only unless told
+# otherwise; `miniz_oxide` inflates the worker's zlib-carried frame with a
+# hard bound of one frame. Both are pure Rust and already in the lockfile
+# (through `image`), at these versions, so the feature adds no crate.
+png = { version = "0.18", optional = true }
+miniz_oxide = { version = "0.8", optional = true }
 rcgen = { version = "0.14", optional = true }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["aws_lc_rs"] }
 
@@ -120,6 +129,12 @@ mcp_sessions_ssh = ["dep:russh"]
 # tool is still listed and every call is refused with
 # `mcp_session_protocol_disabled`.
 mcp_sessions_web = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs", "dep:html5ever"]
+# Compiles the vault-side half of `bv_resource_rdp_act`
+# (features/mcp-brokered-sessions.md §7): the session task and the PNG
+# encoder. The RDP client itself is a worker plugin, never in this crate.
+# Off by default: without it the tool is still listed and every call is
+# refused with `mcp_session_protocol_disabled`.
+mcp_sessions_rdp = ["dep:png", "dep:miniz_oxide"]
 # Exposes `agent_ssh::test_server` (an in-process SSH server that records
 # every request a client makes) and `agent_web::test_server` (its HTTPS
 # counterpart) to the facade's end-to-end tests. Only dev-dependencies

@@ -1745,6 +1745,26 @@ exec_kind_not_echoed`, `422 exec_certificate_refused`. The `201` adds:
   "ssh_host_key_pin": "SHA256:…", "credential_kind": "ssh-password" }
 ~~~
 
+**Agent RDP form (T138, [mcp-brokered-sessions](../features/mcp-brokered-sessions.md) §7.7).**
+`"kind": "rdp-agent"` with `"agent_session_id": "ar_…"` asks for a ticket for
+one MCP agent RDP call. It needs `"target_protocol": "rdp"`,
+`"credential_kind": "rdp-password"` and `profile_id`; the envelope seals
+`kind = "rdp-agent"` and, in its `command` slot, the call's identity
+`{"v":1,"session_id":…,"resource":…,"profile":…}`. Recording is forced to
+`always`, `max_renewals` to `0`, and the ticket is not bound to the caller's
+address. Only bastions that list `rdp_agent` in `capabilities` and whose
+record has an RDP listener port and a SHA-256 TLS pin are tried; one that
+answers without `"kind": "rdp-agent"` has its session ended with a `kill`
+envelope. Refusals: `400 rdp_agent_binding_invalid` (`agent_session_id`
+missing or malformed, or sent with another kind; `profile_id` missing),
+`400 rdp_agent_credential_unsupported`, `400 rdp_agent_protocol_unsupported`,
+`409 rdp_agent_listener_unpinned` (every candidate lacks the listener or its
+pin), `409 rdp_agent_unsupported`, `502 rdp_agent_kind_not_echoed`. The
+`201` adds `kind`, `rdp_dial_host`, `rdp_dial_port`, `rdp_tls_pin_sha256` (64
+lower-case hex) and `credential_kind`. No released Rustion advertises
+`rdp_agent` yet, so this form refuses with `409 rdp_agent_unsupported` until
+one does.
+
 `kind` is not accepted on v1, which is frozen.
 
 ### SQL privileges (policy and share vocabulary)
@@ -4295,8 +4315,9 @@ session tool on a token without `connect_allowed` and `confirm_connect`) and
 `mcp_connect_requires_local_operator` (a session tool on an app token,
 always), plus the session handlers' codes listed under
 [`resources/v2/connect/agent/ssh/exec`](#post-resourcesv2connectagentsshexec-mcp-only),
-[`resources/v2/connect/agent/web/fetch`](#post-resourcesv2connectagentwebfetch-mcp-only)
-and [`resources/v2/connect/agent/sql/query`](#post-resourcesv2connectagentsqlquery-mcp-only).
+[`resources/v2/connect/agent/web/fetch`](#post-resourcesv2connectagentwebfetch-mcp-only),
+[`resources/v2/connect/agent/sql/query`](#post-resourcesv2connectagentsqlquery-mcp-only)
+and [`resources/v2/connect/agent/rdp/act`](#post-resourcesv2connectagentrdpact-mcp-only).
 Every session route also refuses a resource without `mcp_enabled = true`
 (`mcp_resource_not_enabled`, `features/mcp-sql.md` §3).
 
@@ -4423,6 +4444,7 @@ a write ignores these keys:
 | `brokered_sessions_target_cidrs_source` | Where it comes from: `runtime` (`brokered_sessions_allowed_target_cidrs` is set), `hcl` (the server config's `mcp.brokered_sessions.allowed_target_cidrs`, whether the file is HCL or JSON) or `default` |
 | `brokered_sessions_server_enabled` | The server config's `mcp.brokered_sessions.enabled` |
 | `brokered_sessions_server_protocols` | The server config's `mcp.brokered_sessions.protocols` |
+| `brokered_sessions_rdp_call_timeout_secs`, `brokered_sessions_rdp_max_png_bytes` | The server config's RDP call limits (T138); not runtime-writable |
 | `brokered_sessions_always_denied` | The classes no list can re-allow: `loopback`, `link-local`, `multicast`, `unspecified`, `broadcast`, `vault-listener`, `cluster-node` |
 
 ### `GET /v2/sys/mcp/transcripts`
@@ -4864,6 +4886,141 @@ a profile is gated and which factors the caller holds; `verify` takes
   `expires_at`, `method`, `resource`, `profile_id`. The gatekeeper keeps the
   ticket in memory and relays it with the call; it is never shown to the MCP
   client or the desktop window.
+
+### `POST resources/v2/connect/agent/rdp/act` (MCP only)
+
+The route behind `bv_resource_rdp_act`
+([spec](../features/mcp-brokered-sessions.md) §7, §13, T138): up to 16 input
+actions applied to a desktop resource through a vault-side RDP worker
+plugin, then one PNG screenshot. Internal to MCP like the SSH route (`403
+mcp_connect_requires_local_operator` / `mcp_connect_not_allowed` for any
+request the dispatcher did not route), not in the `default` policy, v2 only:
+
+```hcl
+path "resources/v2/connect/agent/rdp/act" { capabilities = ["update"] }
+path "resources/secrets/<resource>/*"     { capabilities = ["connect"] }
+```
+
+The vault half is compiled only with the cargo feature `mcp_sessions_rdp`
+(off by default); `rdp` must be in `mcp.brokered_sessions.protocols`. The RDP
+client itself is a separate long-lived worker plugin (`resource_credentials =
+["rdp"]`, under an approved `resource-credentials` grant); with none
+registered a call is refused with `503 mcp_rdp_unavailable` before the
+operator's MFA ticket is spent. The worker is the `rdp-agent` plugin, built
+from `plugins-ext/bastion-plugin-rdp-agent` (`make plugins-process`); register
+it, then approve its grant at `v2/sys/plugins/rdp-agent/grants/resource-credentials`.
+**Status:** built and tested end to end against an in-process IronRDP NLA
+server; not yet run against a Windows host.
+
+Body (built by the dispatcher): `resource`, `profile_id`, `actions` (the
+confirmed actions in canonical form), optional `timeout_secs` (1 to
+`rdp_call_timeout_secs`, which is also the default), and the relayed
+`connect_ticket`.
+
+**Actions** (validated by the dispatcher before the operator is asked, and
+again by the handler; anything else is `mcp_invalid_argument`, naming the
+action):
+
+| `type` | Fields | Bounds |
+|---|---|---|
+| `click` | `x`, `y`, optional `button` (`left` \| `right` \| `middle`, default `left`), optional `double` (default `false`) | `x` 0–1279, `y` 0–799 (a fixed 1280×800 desktop) |
+| `type` | `text` | 1–256 characters, 1024 per call; no control, bidi, zero-width, tag or line-separator character (send `enter`/`tab` as keys) |
+| `key` | `keys`: `[ctrl+][alt+][shift+][win+]<key>`, lower-case | key `a`–`z`, `0`–`9`, `f1`–`f12`, `enter`, `tab`, `escape`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left`, `right`, `space`; `ctrl+alt+delete` and `ctrl+alt+end` (the Secure Attention Sequence) are refused |
+| `scroll` | `x`, `y`, `notches` | `notches` −10–10 |
+| `wait` | `ms` | 0–5000, 10000 per call |
+
+0 to 16 actions; `[]` takes a screenshot only. No other key is accepted in
+an action or in the call.
+
+The checks are the SSH route's, in the same order and with the same codes,
+with these differences:
+
+| Step | Refusal |
+|---|---|
+| `actions` re-checked with the dispatcher's rule | `mcp_invalid_argument` |
+| `rdp` listed; the build has `mcp_sessions_rdp` | `mcp_session_protocol_disabled` |
+| An RDP profile, opted in at type, resource (`mcp_enabled`) and profile; the type's `connect.protocols` (when set) lists `rdp` | `mcp_session_profile_not_agent_enabled` |
+| A `secret` credential source with a password; the profile's `host_key_pin`, when set, a SHA-256 certificate thumbprint | `mcp_session_login_class_unsupported`, `mcp_session_profile_not_agent_enabled` |
+| The route (checked before MFA, so it never costs a ticket): a `rustion` profile, `rustion-required`, or `rustion-preferred` with a bastion go **through Rustion** (below), never direct; an unresolvable policy is refused | `mcp_session_requires_bastion` |
+| An RDP worker is registered and granted | `mcp_rdp_unavailable` |
+| Destination policy on every address of the target host (through a bastion too) | `mcp_session_destination_refused` |
+
+**The credential.** After every check, the vault reads the profile's stored
+secret under its own authority and wraps it in a single-use grant bound to
+this call: resource, profile, a random handle, the **one address the
+destination policy checked**, and the call's deadline. The worker gets the
+handle (never the secret) in its invocation and redeems the grant with the
+caller-bound host call `resource_rdp_credential`; any presentation, right or
+wrong, spends it. The password is released for an NLA (CredSSP) logon only,
+and a worker that reports any other security protocol has its screenshot
+discarded (`mcp_rdp_refused`). Each release is audited as
+`resource-credential-release` (`kind: "rdp"`), never with the value or the
+handle.
+
+**Through a Rustion bastion** (§7.7, T138). The vault resolves the same
+password and passes it to `rustion/v2/session/open` with `kind: "rdp-agent"`,
+`agent_session_id` (the call's `ar_…` id), `target_protocol: "rdp"`,
+`credential_kind: "rdp-password"`, `max_renewals: 0` and `recording:
+"always"`. The envelope seals the call's identity (`{"v":1, "session_id",
+"resource", "profile"}`), never the actions or typed text. Only a bastion
+that advertises `rdp_agent` on `GET /v1/authorities/self` and whose target
+record has an RDP listener port and a SHA-256 TLS pin is posted to, and its
+`201` must echo `kind: "rdp-agent"` (otherwise the session is killed and the
+call refused). The worker then gets the listener (`rdp_dial_host` resolved
+by the vault, `rdp_dial_port`), its pin and the single-use ticket, and **no
+credential grant**: its invocation carries no handle, and
+`resource_rdp_credential` refuses it (`no_rdp_grant`). It offers TLS only,
+writes the ticket into the X.224 `Cookie: mstshash=` line (where Rustion's
+listener reads it), checks the pin inside the TLS handshake and sends
+nothing else on a mismatch; the bastion logs on to the target. A call that
+ends without a screenshot has its bastion session killed through
+`rustion/session/kill`. Refusals: `403 mcp_session_bastion_pin_missing` (no
+listener, or no well-formed pin, on record or in the answer),
+`403 mcp_session_requires_bastion` (no bastion advertises `rdp_agent`, the
+kind was not echoed, or the policy cannot be resolved), and the worker's
+`ticket_refused` as `mcp_rdp_refused`. **Unverified against a real Rustion:**
+no released Rustion advertises `rdp_agent` or accepts `kind: "rdp-agent"`
+today (its open refuses an unknown kind), so this leg refuses with
+`mcp_session_requires_bastion` until one does.
+
+**The screenshot.** The worker returns raw RGB pixels of the 1280×800 desktop;
+the vault encodes the PNG itself (`IHDR`, `IDAT`, `IEND` only — no text,
+time, gamma or colour-profile chunk) and downscales it until it fits
+`mcp.brokered_sessions.rdp_max_png_bytes` (default 1 MiB, ceiling 2 MiB).
+Pixels cannot be sanitized: what the desktop shows reaches the model.
+
+Response `data`: `session_id` (`ar_…`), `width`, `height` (the image, after
+any downscaling), `desktop_width`, `desktop_height` (always 1280×800, the
+coordinate space), `action_count`, `actions_applied`, `png_bytes`,
+`duration_ms`, and `png_base64`, which the dispatcher moves into the MCP
+result's image block (`content[1]`, after the constant preamble in
+`content[0]`); it is never in `structuredContent`.
+
+Errors after the worker was asked: `403 mcp_rdp_refused` (the worker's own
+code leads the message: `bad_request`, `credential_refused`,
+`credential_unsupported`, `connect_failed`, `tls_failed`, `nla_required`,
+`ticket_refused`, `logon_failed`, `redirected`, `desktop_size_refused`,
+`protocol_error`, `session_ended`, `timed_out`, `cancelled`,
+`frame_too_large`), `403 mcp_session_host_key_mismatch` (the target's, or
+the bastion listener's, certificate does not match the pin), `504
+mcp_session_timeout`, `409 mcp_session_aborted`
+(revocation or the runtime switch, within two seconds), `502
+mcp_session_failed`. Worker messages are scrubbed of the session's password
+and sanitized.
+
+Events: `connect.agent.rdp.act` (`action_count`, `actions_applied`,
+`typed_chars`, `actions_hmac` — never the typed text or key names —,
+`png_bytes`, `width`, `height`, `target`, `route`, `login`, `security`,
+`mfa_method`, `transcript_id`, and the pairing, operator and confirmation
+fields), `connect.agent.refused` (protocol `rdp`), `connect.agent.aborted`.
+Through a bastion, `route` is `bastion`, `login` `rustion-ticket`, `security`
+`rustion-tls`, and each of these records once the bastion session is open
+carries a `bastion` block (`bastion_id`, `bastion_name`, `session_id`,
+`correlation_id`, `recording_id`, `route`, `listener`,
+`listener_tls_pin_sha256`, `outcome`, `reason`); never the ticket.
+Every call that reached the worker is transcribed: the confirmed actions
+(typed text verbatim, scrubbed of the session's password) and the PNG exactly
+as sent to the model.
 
 ## Response Format
 

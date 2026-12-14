@@ -91,6 +91,14 @@ pub const MAX_TRANSCRIPT_WEB_HOPS: usize = 12;
 /// (`features/mcp-sql.md` §4), so the whole confirmed text is kept.
 pub const MAX_TRANSCRIPT_SQL_BYTES: usize = 16_384;
 
+/// Most actions an RDP transcript lists: the tool's own limit (§7.2).
+pub const MAX_TRANSCRIPT_RDP_ACTIONS: usize = 16;
+
+/// Largest screenshot an RDP transcript keeps, decoded: the ceiling of
+/// `rdp_max_png_bytes` (§11), so the image sent to the model is always kept
+/// whole (§10: "the full screenshot as sent to the model, not a hash").
+pub const MAX_TRANSCRIPT_PNG_BYTES: usize = 2 << 20;
+
 /// Longest session id. Ids are `[a-z0-9_-]` (the spec's ids look like
 /// `as_6f0c…`), so a transcript id is a single, dot-free storage key segment
 /// and a chunk key cannot be named as an id.
@@ -355,14 +363,62 @@ pub struct SqlTranscript {
     pub stopped: Option<String>,
 }
 
-/// The protocol-specific half of a transcript. RDP (Phase 3) adds a
-/// variant; a reader refuses a variant it does not know.
+/// An RDP act call through the vault-side worker (§7, §10). Added in Phase 3
+/// as a new body variant; the record version is unchanged, because every
+/// earlier record still reads and an older build refuses this variant by
+/// name rather than misreading it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdpTranscript {
+    /// The actions as the operator confirmed them, in order, each the
+    /// dispatcher's canonical object (typed text verbatim, credential-
+    /// scrubbed by the writer). At most [`MAX_TRANSCRIPT_RDP_ACTIONS`].
+    pub actions: Vec<serde_json::Value>,
+    /// The `ip:port` the worker dialed: the target, or the bastion listener.
+    #[serde(default)]
+    pub target: String,
+    /// `direct` or `bastion`.
+    #[serde(default)]
+    pub route: String,
+    /// `password` or `rustion-ticket`.
+    #[serde(default)]
+    pub login: String,
+    /// What the worker reported it negotiated (`nla`, `rustion-tls`).
+    #[serde(default)]
+    pub security: Option<String>,
+    /// Actions the worker reported applied.
+    #[serde(default)]
+    pub actions_applied: u32,
+    /// The screenshot's size as sent, after any downscaling.
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// The PNG exactly as sent to the model, standard base64. Empty when the
+    /// call ended without one. At most [`MAX_TRANSCRIPT_PNG_BYTES`] decoded.
+    #[serde(default)]
+    pub png_base64: String,
+    #[serde(default)]
+    pub png_bytes: u64,
+    #[serde(default)]
+    pub timed_out: bool,
+    /// Why the session was cut short, when it was.
+    #[serde(default)]
+    pub aborted: Option<String>,
+    /// The refusal code that stopped the call after the worker was asked,
+    /// when one did.
+    #[serde(default)]
+    pub stopped: Option<String>,
+}
+
+/// The protocol-specific half of a transcript. A reader refuses a variant
+/// it does not know.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "protocol", rename_all = "lowercase")]
 pub enum TranscriptBody {
     Ssh(SshTranscript),
     Web(WebTranscript),
     Sql(SqlTranscript),
+    Rdp(RdpTranscript),
 }
 
 impl TranscriptBody {
@@ -371,7 +427,18 @@ impl TranscriptBody {
             Self::Ssh(_) => "ssh",
             Self::Web(_) => "web",
             Self::Sql(_) => "sql",
+            Self::Rdp(_) => "rdp",
         }
+    }
+}
+
+/// Scrub every string leaf of `value` in place.
+fn scrub_json(value: &mut serde_json::Value, scrub: &mut dyn FnMut(&mut String)) {
+    match value {
+        serde_json::Value::String(s) => scrub(s),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| scrub_json(v, scrub)),
+        serde_json::Value::Object(map) => map.values_mut().for_each(|v| scrub_json(v, scrub)),
+        _ => {}
     }
 }
 
@@ -534,6 +601,29 @@ fn prepare(
             scrub(&mut sql.sql);
             scrub(&mut sql.statements.text);
             scrub(&mut sql.rows.text);
+        }
+        TranscriptBody::Rdp(rdp) => {
+            if rdp.actions.len() > MAX_TRANSCRIPT_RDP_ACTIONS {
+                return Err(TranscriptError::Invalid(format!(
+                    "{} actions; an RDP transcript keeps at most {MAX_TRANSCRIPT_RDP_ACTIONS}",
+                    rdp.actions.len()
+                )));
+            }
+            // Base64 of at most MAX_TRANSCRIPT_PNG_BYTES: refused, never cut,
+            // so a kept screenshot is always the whole image that was sent.
+            let max_b64 = MAX_TRANSCRIPT_PNG_BYTES.div_ceil(3) * 4;
+            if rdp.png_base64.len() > max_b64 {
+                return Err(TranscriptError::Invalid(format!(
+                    "the screenshot is {} base64 bytes; a transcript keeps at most {MAX_TRANSCRIPT_PNG_BYTES} \
+                     decoded bytes",
+                    rdp.png_base64.len()
+                )));
+            }
+            // The typed text is scrubbed like a command; the image is not
+            // text and is kept byte for byte.
+            for action in &mut rdp.actions {
+                scrub_json(action, &mut scrub);
+            }
         }
     }
     transcript.summary.credential_echo_redacted |= redacted;
@@ -993,5 +1083,69 @@ mod tests {
         let (id, entries) = encode(record, 9, &NoCredential).unwrap();
         assert_eq!(round_trip(&entries, &id).unwrap().summary.namespace, "dti/esi");
         assert_eq!(TRANSCRIPT_RECORD_VERSION, 1, "an additive field does not move the record version");
+    }
+
+    fn rdp_record(text: &str, png_b64: String) -> McpSessionTranscript {
+        let mut t = ssh("x", "");
+        t.summary.session_id = "ar_0b1c".into();
+        t.summary.tool = "bv_resource_rdp_act".into();
+        t.body = TranscriptBody::Rdp(RdpTranscript {
+            actions: vec![
+                serde_json::json!({ "type": "click", "x": 412, "y": 220, "button": "left", "double": false }),
+                serde_json::json!({ "type": "type", "text": text }),
+            ],
+            target: "10.0.0.20:3389".into(),
+            route: "direct".into(),
+            login: "password".into(),
+            security: Some("nla".into()),
+            actions_applied: 2,
+            width: 1280,
+            height: 800,
+            png_bytes: 4,
+            png_base64: png_b64,
+            ..Default::default()
+        });
+        t
+    }
+
+    /// Phase 3: an RDP record keeps the confirmed actions (typed text
+    /// scrubbed of the session credential) and the screenshot byte for byte,
+    /// under the same record version; the bounds refuse, never cut.
+    #[test]
+    fn an_rdp_record_keeps_the_actions_and_the_whole_screenshot() {
+        let png = "iVBORw==".to_string();
+        let (id, entries) = encode(rdp_record("pw is hunter2", png.clone()), 21, &Replace("hunter2")).unwrap();
+        assert!(entries.iter().all(|e| !String::from_utf8_lossy(&e.value).contains("hunter2")));
+        let back = round_trip(&entries, &id).unwrap();
+        assert_eq!(back.body.protocol(), "rdp");
+        assert!(back.summary.credential_echo_redacted);
+        let TranscriptBody::Rdp(body) = &back.body else { panic!("an rdp transcript") };
+        assert_eq!(body.actions[1]["text"], serde_json::json!("pw is <redacted:credential>"));
+        assert_eq!(body.png_base64, png, "the image is kept as sent");
+        assert_eq!((body.width, body.height, body.actions_applied), (1280, 800, 2));
+
+        // A 2 MiB screenshot fits (chunked); a larger one is refused.
+        let max_b64 = MAX_TRANSCRIPT_PNG_BYTES.div_ceil(3) * 4;
+        let (id, entries) = encode(rdp_record("x", "A".repeat(max_b64)), 22, &NoCredential).unwrap();
+        assert!(entries.len() > 2, "a large screenshot is split into chunks");
+        assert!(round_trip(&entries, &id).is_ok());
+        assert!(matches!(
+            encode(rdp_record("x", "A".repeat(max_b64 + 4)), 23, &NoCredential),
+            Err(TranscriptError::Invalid(_))
+        ));
+        let mut many = rdp_record("x", String::new());
+        if let TranscriptBody::Rdp(r) = &mut many.body {
+            r.actions = vec![serde_json::json!({ "type": "wait", "ms": 1 }); MAX_TRANSCRIPT_RDP_ACTIONS + 1];
+        }
+        assert!(matches!(encode(many, 24, &NoCredential), Err(TranscriptError::Invalid(_))));
+    }
+
+    /// Read-old: an RDP body as first written reads back, and its optional
+    /// fields default.
+    #[test]
+    fn a_minimal_rdp_body_reads() {
+        let body: TranscriptBody = serde_json::from_str(r#"{"protocol":"rdp","actions":[]}"#).unwrap();
+        let TranscriptBody::Rdp(rdp) = body else { panic!("an rdp body") };
+        assert!(rdp.png_base64.is_empty() && rdp.security.is_none() && !rdp.timed_out);
     }
 }

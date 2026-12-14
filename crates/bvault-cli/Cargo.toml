@@ -163,6 +163,10 @@ mcp_sessions_ssh = ["bastion_vault/mcp_sessions_ssh"]
 # The vault-side HTTPS executor for `bv_resource_web_fetch`
 # (features/mcp-brokered-sessions.md §6). Off by default.
 mcp_sessions_web = ["bastion_vault/mcp_sessions_web"]
+# The vault-side half of `bv_resource_rdp_act` (features/mcp-brokered-sessions.md
+# §7): the worker bridge and the PNG encoder. Off by default; the RDP
+# client itself is a worker plugin.
+mcp_sessions_rdp = ["bastion_vault/mcp_sessions_rdp"]
 # The seal backends. `bvault` is the binary an operator builds, so these have
 # to be reachable from here or `--features hsm_yubihsm2` would silently do
 # nothing -- exactly the trap Phase 3 found four flags already in.

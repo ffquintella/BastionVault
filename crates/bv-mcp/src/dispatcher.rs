@@ -26,6 +26,63 @@ pub const WEB_FETCH_PATH: &str = "resources/v2/connect/agent/web/fetch";
 /// §10), answering only requests this dispatcher routes.
 pub const SQL_QUERY_PATH: &str = "resources/v2/connect/agent/sql/query";
 
+/// The route `bv_resource_rdp_act` dispatches to
+/// (`features/mcp-brokered-sessions.md` §7, §13), answering only requests
+/// this dispatcher routes.
+pub const RDP_ACT_PATH: &str = "resources/v2/connect/agent/rdp/act";
+
+/// The fixed logical desktop every RDP coordinate is in (§7.2). The worker
+/// asks the target for exactly this size.
+pub const RDP_DESKTOP_WIDTH: u32 = 1280;
+pub const RDP_DESKTOP_HEIGHT: u32 = 800;
+
+/// Most input actions one RDP call carries (§11 "Limits": default and
+/// ceiling). Zero is allowed: a call that only looks.
+pub const MAX_RDP_ACTIONS: usize = 16;
+
+/// Most characters (Unicode scalar values) one `type` action sends, and all
+/// of a call's `type` actions together (§7.2).
+pub const MAX_RDP_TYPE_CHARS: usize = 256;
+pub const MAX_RDP_TYPE_TOTAL_CHARS: usize = 1024;
+
+/// A `scroll` action's notches, either way (§7.2).
+pub const MAX_RDP_SCROLL_NOTCHES: i64 = 10;
+
+/// Longest single `wait`, and all of a call's waits together (§7.2).
+pub const MAX_RDP_WAIT_MS: u64 = 5000;
+pub const MAX_RDP_TOTAL_WAIT_MS: u64 = 10_000;
+
+/// The modifiers a `key` action may hold, in the canonical order the
+/// dispatcher writes them.
+pub const RDP_MODIFIERS: &[&str] = &["ctrl", "alt", "shift", "win"];
+
+/// The named keys a `key` action may press, besides `a`-`z`, `0`-`9` and
+/// `f1`-`f12`. Exact lower-case names, no aliases. The Secure Attention
+/// Sequence is not expressible: `ctrl+alt+delete` and `ctrl+alt+end` (what an
+/// RDP client maps to it) are refused by name.
+pub const RDP_NAMED_KEYS: &[&str] = &[
+    "enter",
+    "tab",
+    "escape",
+    "backspace",
+    "delete",
+    "insert",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "up",
+    "down",
+    "left",
+    "right",
+    "space",
+];
+
+/// The final cap on a shaped `bv_resource_rdp_act` result: the screenshot at
+/// the `rdp_max_png_bytes` ceiling (2 MiB) as base64, plus the preamble, the
+/// summary text and the small structured fields.
+pub const RDP_ACT_RESULT_CEILING_BYTES: usize = (2usize << 20).div_ceil(3) * 4 + 65_536;
+
 /// Where the gatekeeper mints the operator's delegation ticket for one SQL
 /// call, with the operator's own session (`features/mcp-sql.md` §5).
 pub const SQL_DELEGATE_PATH: &str = "resources/v2/connect/agent/sql/delegate";
@@ -139,7 +196,8 @@ pub struct SessionCall {
     pub resource: String,
     pub profile: String,
     /// SSH: the command, byte for byte what runs. SQL: the SQL text, byte for
-    /// byte what runs. Empty for other protocols.
+    /// byte what runs. RDP: the validated actions, one per line, typed text
+    /// verbatim ([`render_rdp_actions`]). Empty for web.
     pub command: String,
     /// Web: the HTTP method, `GET` or `HEAD` (the default `GET` filled in).
     /// Empty for other protocols.
@@ -189,6 +247,21 @@ pub fn session_call(tool: &str, args: &Map<String, Value>) -> Result<SessionCall
             args_hash: args_hash(args),
             scope_subject,
         }),
+        "bv_resource_rdp_act" => {
+            let actions = check_rdp_actions(body.get("actions")).map_err(McpError::InvalidArgument)?;
+            Ok(SessionCall {
+                tool: meta.name,
+                protocol: "rdp",
+                resource: text("resource"),
+                profile: text("profile_id"),
+                command: render_rdp_actions(&actions),
+                method: String::new(),
+                path: String::new(),
+                timeout_secs: body.get("timeout_secs").and_then(Value::as_u64),
+                args_hash: args_hash(args),
+                scope_subject,
+            })
+        }
         "bv_resource_web_fetch" => Ok(SessionCall {
             tool: meta.name,
             protocol: "web",
@@ -425,6 +498,9 @@ fn shape_session_result(
     response: Option<bv_client::JsonResponse>,
 ) -> Result<CallToolResult, McpError> {
     let data = response.and_then(|r| r.data).unwrap_or_default();
+    if meta.name == "bv_resource_rdp_act" {
+        return shape_rdp_result(args, data);
+    }
     let (protocol, ceiling, body) = match meta.name {
         "bv_resource_ssh_exec" => (SessionProtocol::Ssh, SSH_EXEC_RESULT_CEILING_BYTES, render_ssh_text(&data)),
         "bv_resource_web_fetch" => (SessionProtocol::Web, WEB_FETCH_RESULT_CEILING_BYTES, render_web_text(&data)),
@@ -439,6 +515,54 @@ fn shape_session_result(
     let result = untrusted::envelope(&source, &body, data);
     untrusted::check_result_size(&result, ceiling)?;
     Ok(result)
+}
+
+/// `bv_resource_rdp_act`'s result (§7.2): the handler's screenshot, taken
+/// out of the routed data, becomes the image block that follows the
+/// constant preamble; `structuredContent` keeps only the metadata. A result
+/// without a well-formed screenshot is refused rather than returned bare.
+fn shape_rdp_result(args: &Map<String, Value>, mut data: Map<String, Value>) -> Result<CallToolResult, McpError> {
+    let png = match data.remove("png_base64") {
+        Some(Value::String(png)) if is_png_base64(&png) => png,
+        _ => return Err(McpError::Backend("the RDP session returned no well-formed PNG screenshot".into())),
+    };
+    let body = render_rdp_text(&data);
+    let source = UntrustedSource {
+        protocol: SessionProtocol::Rdp,
+        resource: args.get("resource").and_then(Value::as_str).unwrap_or_default(),
+        profile: args.get("profile").and_then(Value::as_str).unwrap_or_default(),
+    };
+    let result = untrusted::envelope_with_image(&source, &body, data, png, "image/png");
+    untrusted::check_result_size(&result, RDP_ACT_RESULT_CEILING_BYTES)?;
+    Ok(result)
+}
+
+/// Standard base64 of a PNG: the alphabet only, padded, and the PNG
+/// signature's encoding first (`iVBORw0KGgo`).
+fn is_png_base64(s: &str) -> bool {
+    s.len().is_multiple_of(4)
+        && s.starts_with("iVBORw0KGgo")
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+}
+
+/// The text a client without `structuredContent` support shows for an RDP
+/// call: what was done and what the image is. Follows the constant preamble.
+fn render_rdp_text(data: &Map<String, Value>) -> String {
+    let n = |k: &str| data.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let mut out = format!(
+        "RDP screenshot {}x{} ({} PNG bytes) after {} of {} actions.",
+        n("width"),
+        n("height"),
+        n("png_bytes"),
+        n("actions_applied"),
+        n("action_count")
+    );
+    if n("width") != u64::from(RDP_DESKTOP_WIDTH) || n("height") != u64::from(RDP_DESKTOP_HEIGHT) {
+        out.push_str(&format!(
+            " The image was downscaled to fit; action coordinates stay in the {RDP_DESKTOP_WIDTH}x{RDP_DESKTOP_HEIGHT} desktop."
+        ));
+    }
+    out
 }
 
 /// The text a client without `structuredContent` support shows: the exit
@@ -883,6 +1007,259 @@ pub fn check_web_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One input action of `bv_resource_rdp_act` (§7.2), validated. Serialized,
+/// it is the canonical object the dispatcher routes, the handler
+/// re-validates, the worker receives and the transcript keeps.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RdpAction {
+    /// A click at desktop coordinates; `double` clicks twice.
+    Click { x: u32, y: u32, button: RdpButton, double: bool },
+    /// Text sent as RDP Unicode keyboard events, character by character.
+    Type { text: String },
+    /// One key, with modifiers: `[ctrl+][alt+][shift+][win+]<key>`, lower-case,
+    /// modifiers in that order.
+    Key { keys: String },
+    /// Mouse-wheel notches at desktop coordinates; negative scrolls down.
+    Scroll { x: u32, y: u32, notches: i32 },
+    /// A pause, so the desktop can catch up before the next action or the
+    /// capture.
+    Wait { ms: u32 },
+}
+
+/// A mouse button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RdpButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl RdpButton {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+}
+
+impl RdpAction {
+    /// Characters a `type` action sends; 0 for the others.
+    pub fn typed_chars(&self) -> usize {
+        match self {
+            Self::Type { text } => text.chars().count(),
+            _ => 0,
+        }
+    }
+}
+
+/// Whether `key` is one a `key` action may press (without its modifiers).
+fn rdp_key_allowed(key: &str) -> bool {
+    let single = key.len() == 1 && key.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let function = key.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=12).contains(&n))
+        && !key[1..].starts_with('0');
+    single || function || RDP_NAMED_KEYS.contains(&key)
+}
+
+/// A `key` action's `keys`, canonical: modifiers in [`RDP_MODIFIERS`] order,
+/// then the key. Refuses an unknown name, a repeated modifier, a bare
+/// modifier, upper case, and the Secure Attention Sequence.
+pub fn check_rdp_keys(keys: &str) -> Result<String, String> {
+    if keys.is_empty() || keys.len() > 64 {
+        return Err("`keys` must be 1-64 bytes, e.g. \"enter\" or \"ctrl+shift+t\"".into());
+    }
+    let parts: Vec<&str> = keys.split('+').collect();
+    let (key, modifiers) = parts.split_last().unwrap_or((&"", &[]));
+    let mut held: Vec<&str> = Vec::new();
+    for m in modifiers {
+        if !RDP_MODIFIERS.contains(m) {
+            return Err(format!(
+                "`keys` names `{}`, which is not a modifier ({}); modifiers come before the key",
+                sanitize_for_model(m),
+                RDP_MODIFIERS.join(", ")
+            ));
+        }
+        if held.contains(m) {
+            return Err(format!("`keys` repeats the modifier `{m}`"));
+        }
+        held.push(m);
+    }
+    if !rdp_key_allowed(key) {
+        return Err(format!(
+            "`keys` ends in `{}`, which is not an allowed key: a-z, 0-9, f1-f12 or one of {}; names are lower-case",
+            sanitize_for_model(key),
+            RDP_NAMED_KEYS.join(", ")
+        ));
+    }
+    if held.contains(&"ctrl") && held.contains(&"alt") && (*key == "delete" || *key == "end") {
+        return Err("the Secure Attention Sequence (ctrl+alt+delete, or ctrl+alt+end in RDP) cannot be sent".into());
+    }
+    let mut canonical: Vec<&str> = RDP_MODIFIERS.iter().copied().filter(|m| held.contains(m)).collect();
+    canonical.push(key);
+    Ok(canonical.join("+"))
+}
+
+/// A desktop coordinate: an integer in `0..limit`.
+fn rdp_coordinate(obj: &Map<String, Value>, key: &str, limit: u32) -> Result<u32, String> {
+    obj.get(key).and_then(Value::as_u64).filter(|n| *n < u64::from(limit)).map(|n| n as u32).ok_or_else(|| {
+        format!("`{key}` must be an integer in 0..{limit} (the desktop is {RDP_DESKTOP_WIDTH}x{RDP_DESKTOP_HEIGHT})")
+    })
+}
+
+/// `bv_resource_rdp_act`'s `actions` (§7.2), strictly: a list of 0 to
+/// [`MAX_RDP_ACTIONS`] objects, each one of `click`, `type`, `key`, `scroll`
+/// or `wait` with exactly its own keys, inside every per-action and per-call
+/// bound. Anything else is refused, naming the action -- never cleaned, so
+/// the operator confirms exactly what is sent. Public so the session handler
+/// re-checks with this very rule.
+pub fn check_rdp_actions(value: Option<&Value>) -> Result<Vec<RdpAction>, String> {
+    let list = match value {
+        Some(Value::Array(list)) => list,
+        None | Some(Value::Null) => {
+            return Err("`actions` is required: a list of 0-16 actions (an empty list only takes a screenshot)".into())
+        }
+        Some(_) => return Err("`actions` must be a list".into()),
+    };
+    if list.len() > MAX_RDP_ACTIONS {
+        return Err(format!("`actions` holds {} actions; at most {MAX_RDP_ACTIONS}", list.len()));
+    }
+    let (mut typed_total, mut wait_total) = (0usize, 0u64);
+    let mut out = Vec::with_capacity(list.len());
+    for (i, raw) in list.iter().enumerate() {
+        let at = |m: String| format!("action {}: {m}", i + 1);
+        let obj = raw.as_object().ok_or_else(|| at("an action must be an object".into()))?;
+        let kind = obj.get("type").and_then(Value::as_str).ok_or_else(|| at("`type` is required".into()))?;
+        let allowed: &[&str] = match kind {
+            "click" => &["type", "x", "y", "button", "double"],
+            "type" => &["type", "text"],
+            "key" => &["type", "keys"],
+            "scroll" => &["type", "x", "y", "notches"],
+            "wait" => &["type", "ms"],
+            other => {
+                return Err(at(format!(
+                    "`type` is `{}`; it must be click, type, key, scroll or wait",
+                    sanitize_for_model(other)
+                )))
+            }
+        };
+        if let Some(extra) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(at(format!("a `{kind}` action has no `{}`", sanitize_for_model(extra))));
+        }
+        let action = match kind {
+            "click" => {
+                let button = match obj.get("button") {
+                    None | Some(Value::Null) => RdpButton::Left,
+                    Some(Value::String(b)) if b == "left" => RdpButton::Left,
+                    Some(Value::String(b)) if b == "right" => RdpButton::Right,
+                    Some(Value::String(b)) if b == "middle" => RdpButton::Middle,
+                    Some(_) => return Err(at("`button` must be left, right or middle".into())),
+                };
+                let double = match obj.get("double") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(at("`double` must be a boolean".into())),
+                };
+                RdpAction::Click {
+                    x: rdp_coordinate(obj, "x", RDP_DESKTOP_WIDTH).map_err(at)?,
+                    y: rdp_coordinate(obj, "y", RDP_DESKTOP_HEIGHT).map_err(at)?,
+                    button,
+                    double,
+                }
+            }
+            "type" => {
+                let text = obj.get("text").and_then(Value::as_str).ok_or_else(|| at("`text` is required".into()))?;
+                let chars = text.chars().count();
+                if chars == 0 || chars > MAX_RDP_TYPE_CHARS {
+                    return Err(at(format!("`text` is {chars} characters; it must be 1-{MAX_RDP_TYPE_CHARS}")));
+                }
+                if let Some(c) = text.chars().find(|c| c.is_control()).or_else(|| forbidden_command_char(text)) {
+                    return Err(at(format!(
+                        "`text` contains U+{:04X}, a control, bidi, zero-width, tag or other invisible character; \
+                         line breaks and tabs are sent as `key` actions, and typed text is refused rather than \
+                         cleaned",
+                        c as u32
+                    )));
+                }
+                typed_total += chars;
+                if typed_total > MAX_RDP_TYPE_TOTAL_CHARS {
+                    return Err(at(format!("the call types more than {MAX_RDP_TYPE_TOTAL_CHARS} characters in all")));
+                }
+                RdpAction::Type { text: text.to_string() }
+            }
+            "key" => {
+                let keys = obj.get("keys").and_then(Value::as_str).ok_or_else(|| at("`keys` is required".into()))?;
+                RdpAction::Key { keys: check_rdp_keys(keys).map_err(at)? }
+            }
+            "scroll" => {
+                let notches = obj
+                    .get("notches")
+                    .and_then(Value::as_i64)
+                    .filter(|n| (-MAX_RDP_SCROLL_NOTCHES..=MAX_RDP_SCROLL_NOTCHES).contains(n))
+                    .ok_or_else(|| {
+                        at(format!(
+                            "`notches` must be an integer in -{MAX_RDP_SCROLL_NOTCHES}..={MAX_RDP_SCROLL_NOTCHES}"
+                        ))
+                    })?;
+                RdpAction::Scroll {
+                    x: rdp_coordinate(obj, "x", RDP_DESKTOP_WIDTH).map_err(at)?,
+                    y: rdp_coordinate(obj, "y", RDP_DESKTOP_HEIGHT).map_err(at)?,
+                    notches: notches as i32,
+                }
+            }
+            _ => {
+                let ms = obj
+                    .get("ms")
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n <= MAX_RDP_WAIT_MS)
+                    .ok_or_else(|| at(format!("`ms` must be an integer in 0..={MAX_RDP_WAIT_MS}")))?;
+                wait_total += ms;
+                if wait_total > MAX_RDP_TOTAL_WAIT_MS {
+                    return Err(at(format!("the call waits more than {MAX_RDP_TOTAL_WAIT_MS} ms in all")));
+                }
+                RdpAction::Wait { ms: ms as u32 }
+            }
+        };
+        out.push(action);
+    }
+    Ok(out)
+}
+
+/// The actions as the operator reads them (§9 "RDP: the actions one per
+/// line, typed text verbatim"): numbered, one per line. The caller escapes
+/// the result for display; validated text holds no control character, so
+/// every action is exactly one line.
+pub fn render_rdp_actions(actions: &[RdpAction]) -> String {
+    if actions.is_empty() {
+        return "(no actions: a screenshot only)".to_string();
+    }
+    actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let what = match a {
+                RdpAction::Click { x, y, button, double } => {
+                    format!("{} {} at ({x}, {y})", if *double { "double-click" } else { "click" }, button.as_str())
+                }
+                RdpAction::Type { text } => format!("type ({} chars): {text}", text.chars().count()),
+                RdpAction::Key { keys } => format!("key {keys}"),
+                RdpAction::Scroll { x, y, notches } => format!("scroll {notches} notches at ({x}, {y})"),
+                RdpAction::Wait { ms } => format!("wait {ms} ms"),
+            };
+            format!("{}. {what}", i + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The canonical JSON of validated actions: what is routed, handed to the
+/// worker and transcribed.
+pub fn rdp_actions_json(actions: &[RdpAction]) -> Value {
+    serde_json::to_value(actions).unwrap_or(Value::Array(Vec::new()))
+}
+
 /// The optional `timeout_secs`: an integer in 1..=[`MAX_SESSION_TIMEOUT_SECS`].
 fn session_timeout(args: &Map<String, Value>) -> Result<Option<u64>, McpError> {
     match args.get("timeout_secs") {
@@ -1292,6 +1669,28 @@ fn build_tool_request(tool: &str, args: &Map<String, Value>) -> Result<ToolReque
                 scope_subject: Some(format!("resources/secrets/{resource}/")),
             })
         }
+        "bv_resource_rdp_act" => {
+            check_known_args(args, &["resource", "profile", "actions", "timeout_secs"])?;
+            let resource = normalize_component(session_name(args, "resource")?)?;
+            let profile = session_name(args, "profile")?;
+            let actions = check_rdp_actions(args.get("actions")).map_err(McpError::InvalidArgument)?;
+            let mut body = Map::new();
+            body.insert("resource".into(), Value::String(resource.clone()));
+            body.insert("profile_id".into(), Value::String(profile.to_string()));
+            // The canonical form (defaults filled in, key names ordered), so
+            // the operator, the handler and the worker see one call.
+            body.insert("actions".into(), rdp_actions_json(&actions));
+            if let Some(timeout) = session_timeout(args)? {
+                body.insert("timeout_secs".into(), Value::from(timeout));
+            }
+            // As for SSH: the connect path is the scope subject.
+            Ok(ToolRequest {
+                operation: Operation::Write,
+                path: RDP_ACT_PATH.to_string(),
+                body: Some(body),
+                scope_subject: Some(format!("resources/secrets/{resource}/")),
+            })
+        }
         "bv_resource_sql_query" => {
             check_known_args(args, &["resource", "profile", "sql", "timeout_secs"])?;
             let resource = normalize_component(session_name(args, "resource")?)?;
@@ -1314,5 +1713,182 @@ fn build_tool_request(tool: &str, args: &Map<String, Value>) -> Result<ToolReque
             })
         }
         other => Err(McpError::UnknownTool(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod rdp_tests {
+    use super::*;
+
+    fn args(actions: Value) -> Map<String, Value> {
+        json!({ "resource": "win-01", "profile": "agent-ops", "actions": actions }).as_object().cloned().unwrap()
+    }
+
+    fn refused(actions: Value) -> String {
+        match build_tool_request("bv_resource_rdp_act", &args(actions)) {
+            Err(McpError::InvalidArgument(m)) => m,
+            Err(other) => panic!("expected mcp_invalid_argument, got {other:?}"),
+            Ok(_) => panic!("expected a refusal"),
+        }
+    }
+
+    /// The spec's example call (§7.2) passes, is routed to the RDP route with
+    /// the connect path as its scope subject, and in canonical form.
+    #[test]
+    fn the_spec_example_routes_canonically() {
+        let req = build_tool_request(
+            "bv_resource_rdp_act",
+            &args(json!([
+                { "type": "click", "x": 412, "y": 220, "button": "left", "double": false },
+                { "type": "type", "text": "Get-Service W3SVC" },
+                { "type": "key", "keys": "enter" },
+                { "type": "scroll", "x": 640, "y": 400, "notches": -3 },
+                { "type": "wait", "ms": 1500 },
+                { "type": "click", "x": 0, "y": 799 },
+                { "type": "key", "keys": "shift+ctrl+t" },
+            ])),
+        )
+        .unwrap();
+        assert_eq!(req.path, RDP_ACT_PATH);
+        assert_eq!(req.scope_subject(), "resources/secrets/win-01/");
+        let body = req.body.unwrap();
+        assert_eq!(body["profile_id"], json!("agent-ops"));
+        assert_eq!(body["actions"][5], json!({ "type": "click", "x": 0, "y": 799, "button": "left", "double": false }));
+        assert_eq!(
+            body["actions"][6],
+            json!({ "type": "key", "keys": "ctrl+shift+t" }),
+            "modifiers in canonical order"
+        );
+        // Empty: look only.
+        assert!(build_tool_request("bv_resource_rdp_act", &args(json!([]))).is_ok());
+    }
+
+    /// Every malformed shape is refused with `mcp_invalid_argument` and a
+    /// reason naming the action (Testing: "17 actions, coordinates out of
+    /// range, an unknown key name, ctrl+alt+delete, waits or text over the
+    /// caps").
+    #[test]
+    fn the_validation_matrix_refuses_everything_outside_the_spec() {
+        let wait = |ms: u64| json!({ "type": "wait", "ms": ms });
+        let cases: Vec<(Value, &str)> = vec![
+            (json!(vec![wait(1); 17]), "at most 16"),
+            (json!("click"), "must be a list"),
+            (json!([{ "type": "click", "x": 1280, "y": 0 }]), "`x`"),
+            (json!([{ "type": "click", "x": 0, "y": 800 }]), "`y`"),
+            (json!([{ "type": "click", "x": -1, "y": 0 }]), "`x`"),
+            (json!([{ "type": "click", "x": 1.5, "y": 0 }]), "`x`"),
+            (json!([{ "type": "click", "x": 1, "y": 1, "button": "back" }]), "`button`"),
+            (json!([{ "type": "click", "x": 1, "y": 1, "double": "yes" }]), "`double`"),
+            (json!([{ "type": "click", "x": 1, "y": 1, "text": "x" }]), "has no `text`"),
+            (json!([{ "type": "drag", "x": 1, "y": 1 }]), "click, type, key, scroll or wait"),
+            (json!([{ "x": 1, "y": 1 }]), "`type` is required"),
+            (json!([7]), "must be an object"),
+            (json!([{ "type": "type", "text": "" }]), "1-256"),
+            (json!([{ "type": "type", "text": "a".repeat(257) }]), "1-256"),
+            (json!(vec![json!({ "type": "type", "text": "a".repeat(256) }); 5]), "1024"),
+            (json!([{ "type": "type", "text": "dir\nwhoami" }]), "U+000A"),
+            (json!([{ "type": "type", "text": "a\tb" }]), "U+0009"),
+            (json!([{ "type": "type", "text": "\u{1b}[31m" }]), "U+001B"),
+            (json!([{ "type": "type", "text": "evil\u{202E}txt" }]), "U+202E"),
+            (json!([{ "type": "type", "text": "a\u{200B}b" }]), "U+200B"),
+            (json!([{ "type": "type", "text": "a\u{E0041}" }]), "U+E0041"),
+            (json!([{ "type": "key", "keys": "ctrl+alt+delete" }]), "Secure Attention Sequence"),
+            (json!([{ "type": "key", "keys": "alt+ctrl+delete" }]), "Secure Attention Sequence"),
+            (json!([{ "type": "key", "keys": "ctrl+alt+shift+delete" }]), "Secure Attention Sequence"),
+            (json!([{ "type": "key", "keys": "ctrl+alt+end" }]), "Secure Attention Sequence"),
+            (json!([{ "type": "key", "keys": "ctrl+alt+del" }]), "not an allowed key"),
+            (json!([{ "type": "key", "keys": "Enter" }]), "not an allowed key"),
+            (json!([{ "type": "key", "keys": "printscreen" }]), "not an allowed key"),
+            (json!([{ "type": "key", "keys": "f13" }]), "not an allowed key"),
+            (json!([{ "type": "key", "keys": "f01" }]), "not an allowed key"),
+            (json!([{ "type": "key", "keys": "ctrl" }]), "not an allowed key"),
+            (json!([{ "type": "key", "keys": "ctrl+ctrl+c" }]), "repeats"),
+            (json!([{ "type": "key", "keys": "hyper+c" }]), "not a modifier"),
+            (json!([{ "type": "key", "keys": "" }]), "1-64"),
+            (json!([{ "type": "scroll", "x": 1, "y": 1, "notches": 11 }]), "`notches`"),
+            (json!([{ "type": "scroll", "x": 1, "y": 1, "notches": -11 }]), "`notches`"),
+            (json!([{ "type": "scroll", "x": 1, "y": 1 }]), "`notches`"),
+            (json!([wait(5001)]), "0..=5000"),
+            (json!([wait(5000), wait(5000), wait(1)]), "10000 ms"),
+        ];
+        for (actions, needle) in cases {
+            let message = refused(actions.clone());
+            assert!(message.contains(needle), "{actions}: {message}");
+        }
+        // `actions` is required, and nothing rides along unshown.
+        let mut missing = args(json!([]));
+        missing.remove("actions");
+        assert!(matches!(build_tool_request("bv_resource_rdp_act", &missing), Err(McpError::InvalidArgument(_))));
+        let mut extra = args(json!([]));
+        extra.insert("width".into(), json!(1920));
+        assert!(matches!(build_tool_request("bv_resource_rdp_act", &extra), Err(McpError::InvalidArgument(_))));
+        // The bounds themselves pass.
+        let at_bounds = json!([
+            { "type": "type", "text": "é".repeat(256) },
+            { "type": "scroll", "x": 1279, "y": 0, "notches": 10 },
+            { "type": "scroll", "x": 0, "y": 0, "notches": -10 },
+            wait(5000), wait(5000),
+            { "type": "key", "keys": "win+f12" },
+            { "type": "key", "keys": "ctrl+alt+t" },
+            { "type": "key", "keys": "ctrl+delete" },
+        ]);
+        assert!(check_rdp_actions(Some(&at_bounds)).is_ok());
+    }
+
+    /// The gatekeeper shows what the vault routes: the actions, one per line,
+    /// typed text verbatim.
+    #[test]
+    fn the_session_call_renders_the_actions_one_per_line() {
+        let call = session_call(
+            "bv_resource_rdp_act",
+            &args(json!([
+                { "type": "click", "x": 412, "y": 220, "double": true },
+                { "type": "type", "text": "Get-Service W3SVC" },
+                { "type": "key", "keys": "enter" },
+                { "type": "scroll", "x": 640, "y": 400, "notches": -3 },
+                { "type": "wait", "ms": 1500 },
+            ])),
+        )
+        .unwrap();
+        assert_eq!(call.protocol, "rdp");
+        assert_eq!(
+            call.command,
+            "1. double-click left at (412, 220)\n2. type (17 chars): Get-Service W3SVC\n3. key enter\n\
+             4. scroll -3 notches at (640, 400)\n5. wait 1500 ms"
+        );
+        assert_eq!(call.scope_subject, "resources/secrets/win-01/");
+        let empty = session_call("bv_resource_rdp_act", &args(json!([]))).unwrap();
+        assert_eq!(empty.command, "(no actions: a screenshot only)");
+        assert!(
+            session_call("bv_resource_rdp_act", &args(json!([{ "type": "key", "keys": "ctrl+alt+delete" }]))).is_err()
+        );
+    }
+
+    /// The screenshot leaves `structuredContent` and becomes the image block
+    /// after the preamble; a result without a PNG is refused.
+    #[test]
+    fn the_result_carries_the_image_after_the_preamble() {
+        let mut data = Map::new();
+        data.insert("png_base64".into(), json!("iVBORw0KGgoAAAA="));
+        for (k, v) in [("width", 640), ("height", 400), ("png_bytes", 11), ("actions_applied", 1), ("action_count", 1)]
+        {
+            data.insert(k.into(), json!(v));
+        }
+        let result = shape_rdp_result(&args(json!([])), data.clone()).unwrap();
+        let text = result.content[0].as_text().unwrap();
+        assert!(text.starts_with(crate::untrusted::UNTRUSTED_PREAMBLE));
+        assert!(text.contains("downscaled"), "{text}");
+        assert!(
+            matches!(&result.content[1], crate::jsonrpc::ContentBlock::Image { mime_type, .. } if mime_type == "image/png")
+        );
+        let sc = result.structured_content.unwrap();
+        assert!(sc.get("png_base64").is_none());
+        assert_eq!(sc["untrusted"]["protocol"], json!("rdp"));
+
+        for bad in [json!(null), json!("not-a-png"), json!("iVBORw0KGgo<script>")] {
+            let mut d = data.clone();
+            d.insert("png_base64".into(), bad);
+            assert!(matches!(shape_rdp_result(&args(json!([])), d), Err(McpError::Backend(_))));
+        }
     }
 }
