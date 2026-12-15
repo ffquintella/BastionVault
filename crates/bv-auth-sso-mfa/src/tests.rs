@@ -259,6 +259,11 @@ impl SoftKey {
     }
 
     fn attestation(&self, challenge: &str) -> String {
+        self.attestation_with("none", Cbor::Map(vec![]), challenge)
+    }
+
+    /// An attestation in format `fmt` with statement `stmt`.
+    fn attestation_with(&self, fmt: &str, stmt: Cbor, challenge: &str) -> String {
         let cdj =
             serde_json::to_vec(&json!({"type": "webauthn.create", "challenge": challenge, "origin": ORIGIN})).unwrap();
         let mut ad = Sha256::digest(RP_ID.as_bytes()).to_vec();
@@ -269,8 +274,8 @@ impl SoftKey {
         ad.extend_from_slice(&self.cred_id);
         ad.extend_from_slice(&self.cose());
         let att = Cbor::Map(vec![
-            (Cbor::Text("fmt".into()), Cbor::Text("none".into())),
-            (Cbor::Text("attStmt".into()), Cbor::Map(vec![])),
+            (Cbor::Text("fmt".into()), Cbor::Text(fmt.into())),
+            (Cbor::Text("attStmt".into()), stmt),
             (Cbor::Text("authData".into()), Cbor::Bytes(ad)),
         ]);
         let mut att_bytes = Vec::new();
@@ -548,6 +553,24 @@ fn an_admin_can_register_a_key_for_a_user_who_is_not_owed_enrollment() {
     let e = error(block_on(flow::admin_register_complete(&w.env(NOW), "oidc/", "alice", &att, "")));
     assert!(e.contains("already registered"), "{e}");
     assert_eq!(w.record().fido2_credentials.len(), 1);
+}
+
+#[test]
+fn a_yubikey_style_packed_attestation_is_accepted() {
+    // YubiKeys answer with `packed` and a statement (alg, sig, x5c) rather
+    // than `none`; the relying party must take the credential regardless.
+    let w = World::new().with_user().with_rp();
+    let key = SoftKey::new(8);
+    let reg = data(block_on(flow::admin_register_begin(&w.env(NOW), "oidc/", "alice")));
+    let stmt = Cbor::Map(vec![
+        (Cbor::Text("alg".into()), Cbor::Integer((-7).into())),
+        (Cbor::Text("sig".into()), Cbor::Bytes(vec![0x30; 70])),
+        (Cbor::Text("x5c".into()), Cbor::Array(vec![Cbor::Bytes(vec![0x30; 300])])),
+    ]);
+    let att = key.attestation_with("packed", stmt, &challenge_of(&reg));
+    let done = data(block_on(flow::admin_register_complete(&w.env(NOW), "oidc/", "alice", &att, "YubiKey 5")));
+    assert_eq!(done["registered"], json!(true));
+    assert_eq!(w.record().fido2_credentials[0].label, "YubiKey 5");
 }
 
 #[test]

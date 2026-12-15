@@ -578,10 +578,12 @@ export function PermissionValidatorPage() {
           username: ssoUsername.trim(),
           roleName: ssoRole.trim(),
           loginNamespace,
+          machineMount,
+          machineId: machine ? machine.id : null,
           sharePaths,
         });
         setReport(r);
-        setView("sso");
+        setView(r.profiles.some((p) => p.name === "effective") ? "effective" : "sso");
         return;
       }
       if (subjectType === "approle") {
@@ -678,7 +680,7 @@ export function PermissionValidatorPage() {
     ...namespaces.map((n) => ({ value: n, label: n })),
   ];
   const machineOptions = [
-    { value: "", label: subjectType === "approle" ? "None (role only)" : "None (user only)" },
+    { value: "", label: subjectType === "approle" ? "None (role only)" : subjectType === "sso" ? "None (SSO user only)" : "None (user only)" },
     ...machines.map((m) => ({ value: m.id, label: `${m.spiffe_id || m.id} (${m.status})` })),
   ];
   const viewTabs: { id: View; label: string }[] = [
@@ -808,7 +810,7 @@ export function PermissionValidatorPage() {
               onChange={(e) => setLoginNs(e.target.value)}
               options={nsOptions}
             />
-            {options?.machine_auth_available && subjectType !== "sso" && (
+            {options?.machine_auth_available && (
               <Select
                 label="Machine (FerroGate)"
                 value={machineId}
@@ -816,11 +818,13 @@ export function PermissionValidatorPage() {
                 options={machineOptions}
               />
             )}
-            {options?.machine_auth_available && subjectType !== "sso" && machineId && (
+            {options?.machine_auth_available && machineId && (
               <p className="col-span-2 text-xs text-[var(--color-text-muted)]">
                 {subjectType === "approle"
                   ? "The machine alone lands where its namespace assignment sends a login (root without one). The effective session is the role's own policies on that machine; it is refused when the machine is not approved or not bound to the role."
-                  : "The machine alone lands where its namespace assignment sends a login (root without one); the combined session stays in the user's login namespace, and is refused when the machine is not assigned there."}
+                  : subjectType === "sso"
+                    ? "The machine alone lands where its namespace assignment sends a login (root without one). The combined session is the machine's approved policies intersected with the SSO session's, in the login namespace, and is refused when the machine is not approved or not assigned there."
+                    : "The machine alone lands where its namespace assignment sends a login (root without one); the combined session stays in the user's login namespace, and is refused when the machine is not assigned there."}
               </p>
             )}
             <div className="col-span-2">

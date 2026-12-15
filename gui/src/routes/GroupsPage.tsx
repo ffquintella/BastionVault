@@ -14,10 +14,13 @@ import {
   GroupHistoryPanel,
   useToast,
 } from "../components/ui";
-import type { GroupKind, GroupInfo, GroupHistoryEntry } from "../lib/types";
+import type { GroupKind, GroupInfo, GroupHistoryEntry, SsoUserInfo } from "../lib/types";
 import * as api from "../lib/api";
 import { extractError, isMountNotFound } from "../lib/error";
 import { useNamespaceStore } from "../stores/namespaceStore";
+
+/** Member string for an SSO principal (T602); matches `sso_group_member` in bv-auth-audit. */
+const ssoMember = (u: SsoUserInfo) => `sso:${u.mount}:${u.username}`;
 
 export function GroupsPage() {
   const { toast } = useToast();
@@ -36,6 +39,8 @@ export function GroupsPage() {
   // Available policies and source members (usernames or role names) for multi-select.
   const [availablePolicies, setAvailablePolicies] = useState<string[]>([]);
   const [availableMembers, setAvailableMembers] = useState<string[]>([]);
+  // OIDC/SAML principals from the SSO user directory (user groups only).
+  const [availableSso, setAvailableSso] = useState<SsoUserInfo[]>([]);
 
   // Form state
   const [formName, setFormName] = useState("");
@@ -88,6 +93,17 @@ export function GroupsPage() {
           setAvailablePolicies(p.policies.filter((x) => x !== "root"));
         } catch {
           setAvailablePolicies([]);
+        }
+      })(),
+      (async () => {
+        if (kind !== "user") {
+          setAvailableSso([]);
+          return;
+        }
+        try {
+          setAvailableSso(await api.listSsoUsers());
+        } catch {
+          setAvailableSso([]);
         }
       })(),
       (async () => {
@@ -363,14 +379,44 @@ export function GroupsPage() {
                   No {kind === "user" ? "users" : "app roles"} available.
                 </p>
               )}
-              {formMembers.filter((m) => !availableMembers.includes(m)).length > 0 && (
+              {kind === "user" && availableSso.length > 0 && (
+                <div className="mt-3">
+                  <label className="block text-sm text-[var(--color-text-muted)] mb-1">SSO users</label>
+                  <p className="text-xs text-[var(--color-text-muted)] mb-2">
+                    Principals that signed in through OIDC or SAML
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {availableSso.map((u) => {
+                      const m = ssoMember(u);
+                      const sel = formMembers.includes(m);
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => toggleMember(m)}
+                          title={m}
+                          className={`px-3 py-1.5 rounded-lg text-sm border transition-colors ${
+                            sel
+                              ? "bg-[var(--color-primary)] border-[var(--color-primary)] text-white"
+                              : "bg-[var(--color-bg)] border-[var(--color-border)] text-[var(--color-text-muted)] hover:border-[var(--color-text-muted)]"
+                          }`}
+                        >
+                          {u.username}
+                          <span className="ml-1 text-xs opacity-70">({u.mount.replace(/\/$/, "")})</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+              {formMembers.filter((m) => !availableMembers.includes(m) && !availableSso.some((u) => ssoMember(u) === m)).length > 0 && (
                 <div className="mt-2">
                   <p className="text-xs text-[var(--color-text-muted)] mb-1">
                     Other members (not in the current {kind === "user" ? "userpass" : "approle"} mount):
                   </p>
                   <div className="flex flex-wrap gap-1">
                     {formMembers
-                      .filter((m) => !availableMembers.includes(m))
+                      .filter((m) => !availableMembers.includes(m) && !availableSso.some((u) => ssoMember(u) === m))
                       .map((m) => (
                         <button
                           key={m}
@@ -391,7 +437,11 @@ export function GroupsPage() {
                 value={freeformMembers}
                 onChange={(e) => setFreeformMembers(e.target.value)}
                 placeholder="Add extra members, comma-separated"
-                hint="Useful when members live in another auth mount"
+                hint={
+                  kind === "user"
+                    ? "Useful when members live in another auth mount. SSO principals: sso:<mount>:<username>, e.g. sso:oidc/:alice"
+                    : "Useful when members live in another auth mount"
+                }
               />
             </div>
 

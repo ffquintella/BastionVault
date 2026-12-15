@@ -225,7 +225,8 @@ impl OidcBackendInner {
         // assignment that cannot be read refuses the login rather than issue
         // a token without it.
         let policies =
-            bv_auth_audit::sso_users::sso_token_policies(&self.core, "oidc/", &display_name, &role.policies).await?;
+            bv_auth_audit::sso_users::sso_token_policies(&self.core, "oidc/", &display_name, &role.policies, &ns_path)
+                .await?;
 
         // The login is decided. Give the principal an identity entity so shares
         // and owner-scoped rules apply to it (T555); never refuses the login.
@@ -298,8 +299,10 @@ impl OidcBackendInner {
         // A token minted before T571 carries `username` too; without it the
         // expectation is the role's alone, so extra policies cannot survive.
         let username = auth.metadata.get("username").map(String::as_str).unwrap_or_default();
+        let ns_path = crate::kernel_api::namespace::bound_namespace(&auth.metadata)?;
         let expected =
-            bv_auth_audit::sso_users::sso_token_policies(&self.core, "oidc/", username, &role.policies).await?;
+            bv_auth_audit::sso_users::sso_token_policies(&self.core, "oidc/", username, &role.policies, &ns_path)
+                .await?;
         if !equivalent_policies(&auth.policies, &expected) {
             return Err(RvError::ErrString(
                 "oidc renew: the role's or the SSO user's assigned policies changed since the token was minted".into(),

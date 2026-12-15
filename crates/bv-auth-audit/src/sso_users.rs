@@ -857,18 +857,43 @@ pub async fn record_sso_login(core: &dyn VaultCtx, login: &SsoLogin) {
     }
 }
 
+/// The member string identity groups use for an SSO principal (T602):
+/// `sso:<mount>:<username>`, e.g. `sso:oidc/:alice`. The prefix keeps it apart
+/// from a userpass member of the same bare name, so an IdP-controlled
+/// principal name can never inherit the policies of a userpass user.
+pub fn sso_group_member(mount: &str, username: &str) -> Option<String> {
+    Some(format!("sso:{}:{}", normalize_mount(mount)?, validate_username(username)?))
+}
+
 /// The policies an OIDC/SAML token is issued (or renewed) with (T571): the
-/// role's, plus those an admin assigned to `(mount, username)`. Unlike
-/// [`record_sso_login`] this can refuse: a directory that cannot be read
-/// fails the login or renewal rather than silently dropping the assignment.
+/// role's, plus those an admin assigned to `(mount, username)`, plus those of
+/// every identity group of kind `user` listing the principal as
+/// [`sso_group_member`] (T602), resolved in `ns_path`, the namespace the token
+/// is bound to. Unlike [`record_sso_login`] this can refuse: a directory or a
+/// group store that cannot be read fails the login or renewal rather than
+/// silently dropping the assignment.
 #[maybe_async::maybe_async]
 pub async fn sso_token_policies(
     core: &dyn VaultCtx,
     mount: &str,
     username: &str,
     role_policies: &[String],
+    ns_path: &str,
 ) -> Result<Vec<String>, RvError> {
-    SsoUserStore::from_core(core)?.token_policies(mount, username, role_policies).await
+    let direct = SsoUserStore::from_core(core)?.token_policies(mount, username, role_policies).await?;
+    let (Some(identity), Some(member)) = (core.identity(), sso_group_member(mount, username)) else {
+        return Ok(direct);
+    };
+    identity
+        .expand_group_policies(crate::kernel_api::identity::GroupKind::User, &member, &direct, ns_path)
+        .await
+        .map_err(|e| {
+            log::error!(
+                target: "sso",
+                "{mount} login: identity group policies of a principal could not be read; refusing to issue or renew its token without them: {e}"
+            );
+            RvError::ErrString(format!("{mount}: the SSO user's identity group policies could not be read, so no token is issued"))
+        })
 }
 
 /// Resolve or create the SSO principal's identity entity, so the token carries

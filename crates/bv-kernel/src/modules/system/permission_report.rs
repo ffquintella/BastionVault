@@ -379,6 +379,7 @@ impl SystemBackend {
                     &user_policies,
                     (&login_ns, child_visible),
                     &entity_id,
+                    USERPASS_LOGIN_MOUNT,
                 )
                 .await?;
             let field = |k: &str| preview.get(k).cloned().unwrap_or(Value::Null);
@@ -740,10 +741,6 @@ impl SystemBackend {
              modelled"
                 .into(),
         );
-        if machine_auth_available {
-            warnings.push("FerroGate machine identity is not modelled for an SSO login".into());
-        }
-
         let child_visible = token_binding::login_child_visible(&self.core, &login_ns).await;
         let mut auth = Auth {
             display_name: username.clone(),
@@ -760,8 +757,78 @@ impl SystemBackend {
         }
         token_binding::stamp_binding(&mut auth.metadata, &login_ns, &login_ns_record.uuid, child_visible);
 
-        let profiles =
-            vec![Profile { name: "sso", auth, binding_ns: login_ns.clone(), child_visible, refused: root_refusal }];
+        let mut profiles = vec![Profile {
+            name: "sso",
+            auth,
+            binding_ns: login_ns.clone(),
+            child_visible,
+            refused: root_refusal.clone(),
+        }];
+
+        // ── machine (optional) ────────────────────────────────────────────
+        // Like a userpass login, an SSO token can be bound to a FerroGate
+        // machine (`user_token`): the combined session is the intersection of
+        // the machine's approved policies and the token's, keyed by the
+        // `oidc/` or `saml/` assignment. The report adds the machine-only and
+        // the combined (`effective`) sessions.
+        let mut machine_subject = Value::Null;
+        let machine_id = text_field(req, "machine_id").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+        if let Some(machine_id) = machine_id {
+            if !valid_machine_id(&machine_id) {
+                return Err(bv_error_response_status!(400, "`machine_id` must be the machine's 64-character hex id"));
+            }
+            let machine_mount =
+                normalize_mount(&text_field(req, "machine_mount").unwrap_or_else(|| "ferrogate/".to_string()));
+            if !auth_types.iter().any(|(p, t)| *p == machine_mount && t == FERROGATE_TYPE) {
+                return Err(bv_error_response_status!(
+                    400,
+                    &format!(
+                        "machine authentication (FerroGate) is not enabled at auth/{machine_mount}; omit `machine_id` \
+                         to report the SSO user alone"
+                    )
+                ));
+            }
+            let preview = self
+                .machine_login_preview(
+                    req,
+                    &machine_mount,
+                    &machine_id,
+                    &username,
+                    &token_policies,
+                    (&login_ns, child_visible),
+                    &entity_id,
+                    &login_mount,
+                )
+                .await?;
+            let field = |k: &str| preview.get(k).cloned().unwrap_or(Value::Null);
+            let status = field("status").as_str().unwrap_or_default().to_string();
+            let approved = field("approved").as_bool().unwrap_or(false);
+            let require_user_token = field("require_user_token").as_bool().unwrap_or(false);
+            let spiffe_id = field("spiffe_id").as_str().unwrap_or_default().to_string();
+            machine_subject = json!({
+                "mount": machine_mount,
+                "id": machine_id,
+                "spiffe_id": spiffe_id,
+                "status": status,
+                "require_user_token": require_user_token,
+                "approved_policies": field("machine_policies"),
+            });
+            let not_approved = (!approved)
+                .then(|| format!("machine status is {status:?}; FerroGate refuses its logins until it is approved"));
+            let machine_only_refusal = require_user_token
+                .then(|| "the FerroGate mount requires a user token (require_user_token)".to_string());
+            for (name, key, extra_refusal) in [
+                ("machine", "machine_session", machine_only_refusal),
+                ("effective", "combined_session", root_refusal.clone()),
+            ] {
+                profiles.push(machine_session_profile(
+                    name,
+                    &field(key),
+                    &spiffe_id,
+                    not_approved.clone().or(extra_refusal),
+                ));
+            }
+        }
         self.finish_report(
             req,
             policy_store,
@@ -780,7 +847,8 @@ impl SystemBackend {
                     "role_policies": role_policies,
                     "assigned_policies": assigned,
                     "token_policies": token_policies,
-                }
+                },
+                "machine": machine_subject,
             }),
             warnings,
         )
@@ -935,7 +1003,7 @@ impl SystemBackend {
                 ));
             }
             let preview =
-                self.machine_login_preview(req, &machine_mount, &machine_id, "", &[], ("", false), &None).await?;
+                self.machine_login_preview(req, &machine_mount, &machine_id, "", &[], ("", false), &None, "").await?;
             let field = |k: &str| preview.get(k).cloned().unwrap_or(Value::Null);
             let status = field("status").as_str().unwrap_or_default().to_string();
             let approved = field("approved").as_bool().unwrap_or(false);
@@ -1146,6 +1214,7 @@ impl SystemBackend {
         user_policies: &[String],
         user_binding: (&str, bool),
         user_entity_id: &Option<String>,
+        user_mount: &str,
     ) -> Result<Map<String, Value>, RvError> {
         let path = format!("auth/{mount}v2/machines/{machine_id}/login-preview");
         let (user_namespace, user_child_visible) = user_binding;
@@ -1155,9 +1224,10 @@ impl SystemBackend {
         body.insert("user_namespace".into(), Value::String(user_namespace.to_string()));
         body.insert("user_child_visible".into(), Value::Bool(user_child_visible));
         body.insert("user_entity_id".into(), Value::String(user_entity_id.clone().unwrap_or_default()));
-        // The mount a userpass login stamps, so the combined session is keyed
-        // by the same user assignment as the `user` profile (T575).
-        body.insert("user_mount".into(), Value::String(USERPASS_LOGIN_MOUNT.to_string()));
+        // The mount the user's own login stamps (`userpass/`, `oidc/`, `saml/`),
+        // so the combined session is keyed by the same user assignment as the
+        // user's profile (T575).
+        body.insert("user_mount".into(), Value::String(user_mount.to_string()));
         let mut sub = Request::new(path.clone());
         sub.operation = Operation::Write;
         sub.client_token = caller.client_token.clone();
@@ -2179,6 +2249,37 @@ mod tests {
         assert!(caps(mount(&r, "", "secret/"), "sso").contains(&"read".to_string()), "role policy");
         assert!(caps(mount(&r, "", "grp/"), "sso").contains(&"read".to_string()), "assigned policy");
         assert_eq!(namespace(&r, "")["profiles"]["sso"]["via"], "binding");
+    }
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn an_sso_report_can_add_a_machine_and_the_combined_session() {
+        let (_bv, core, root) = sso_vault("permission_report_sso_machine", &["p-group"]).await;
+        ok(&core, &root, Operation::Write, "sys/auth/ferrogate", None, json!({ "type": "ferrogate" })).await;
+        let id = register_machine(&core, &root, "a", Some("p-user,p-machine")).await;
+
+        let body = json!({ "subject_type": "sso", "sso_mount": "oidc/", "username": SSO_USER, "machine_id": id });
+        let r = report(&core, &root, body).await.unwrap();
+        let profile_names: Vec<&str> =
+            r["profiles"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+        assert_eq!(profile_names, ["sso", "machine", "effective"]);
+        assert_eq!(r["subject"]["machine"]["status"], "approved");
+        let profile = |n: &str| r["profiles"].as_array().unwrap().iter().find(|p| p["name"] == n).unwrap();
+        let effective = names(&profile("effective")["policies"]);
+        assert!(effective.contains(&"p-user".to_string()), "{effective:?}");
+        assert!(!effective.contains(&"p-machine".to_string()), "the token lacks p-machine: {effective:?}");
+        assert!(
+            !names(&r["warnings"]).iter().any(|w| w.contains("machine identity is not modelled")),
+            "{}",
+            r["warnings"]
+        );
+        let mkv = mount(&r, "", "mkv/");
+        assert!(caps(mkv, "machine").contains(&"read".to_string()));
+        assert_eq!(caps(mkv, "effective"), vec!["deny"]);
+
+        // Without a machine the report is the SSO session alone.
+        let alone = json!({ "subject_type": "sso", "sso_mount": "oidc/", "username": SSO_USER });
+        let r = report(&core, &root, alone).await.unwrap();
+        assert!(r["subject"]["machine"].is_null());
     }
 
     #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]

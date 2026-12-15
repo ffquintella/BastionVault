@@ -63,6 +63,14 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### Permission Validator: machines for SSO users
+
+- **Add an optional FerroGate machine when validating an SSO (OIDC/SAML) user** (T603, S124) -- Pick a machine to also see what the machine alone and the combined machine+SSO session may do; the combined session is the intersection of the machine's approved policies and the SSO token's, as a login binding the two would mint.
+
+#### Identity groups: SSO users as members
+
+- **Identity user groups accept OIDC and SAML principals as members, and their policies now reach the SSO token** (T602, S125) -- A member is written `sso:<mount>:<username>` (e.g. `sso:oidc/:alice`); the prefix keeps it apart from a userpass user of the same name. OIDC and SAML logins and renewals add the policies of every user group the principal belongs to, resolved in the token's bound namespace, and refuse the login if the group store cannot be read. The Identity Groups editor lists SSO users from the SSO directory next to the userpass ones. Groups written before this change never named an SSO principal, so nothing changes for existing tokens.
+
 #### SSO users: admin-registered security keys
 
 - **Register a security key for an SSO user from the Edit SSO User dialog, as for local users** (T601, S125)

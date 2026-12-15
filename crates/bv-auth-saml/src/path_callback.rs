@@ -211,7 +211,8 @@ impl SamlBackendInner {
         // assignment that cannot be read refuses the login rather than issue
         // a token without it.
         let policies =
-            bv_auth_audit::sso_users::sso_token_policies(&self.core, "saml/", &principal, &role.policies).await?;
+            bv_auth_audit::sso_users::sso_token_policies(&self.core, "saml/", &principal, &role.policies, &ns_path)
+                .await?;
 
         // The login is decided. Give the principal an identity entity so shares
         // and owner-scoped rules apply to it (T555); never refuses the login.
@@ -266,8 +267,13 @@ impl SamlBackendInner {
         // The directory key the callback used; a token without it (minted
         // before the mount_path/username stamping) expects the role's alone.
         let username = req.auth.as_ref().and_then(|a| a.metadata.get("username").cloned()).unwrap_or_default();
+        let ns_path = match req.auth.as_ref() {
+            Some(a) => crate::kernel_api::namespace::bound_namespace(&a.metadata)?,
+            None => String::new(),
+        };
         let expected =
-            bv_auth_audit::sso_users::sso_token_policies(&self.core, "saml/", &username, &role.policies).await?;
+            bv_auth_audit::sso_users::sso_token_policies(&self.core, "saml/", &username, &role.policies, &ns_path)
+                .await?;
 
         let want_policies: std::collections::BTreeSet<&str> = expected.iter().map(|s| s.as_str()).collect();
         let have_policies: std::collections::BTreeSet<&str> =

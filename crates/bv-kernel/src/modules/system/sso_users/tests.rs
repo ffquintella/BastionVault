@@ -271,7 +271,7 @@ async fn test_sso_assigned_policies_reach_login_and_gate_renewal() {
         let path = format!("auth/{kind}/callback");
 
         // No assignment: the role's policies, and a role-only token renews.
-        let login = sso_token_policies(server.core.as_ref(), &mount, user, &role).await.unwrap();
+        let login = sso_token_policies(server.core.as_ref(), &mount, user, &role, "").await.unwrap();
         assert_eq!(login, role, "{kind}");
         let before: Vec<&str> = vec!["default", "dev"];
         let renewed = renew(&server, &path, sso_auth("dev", user, &mount, &before)).await;
@@ -282,7 +282,7 @@ async fn test_sso_assigned_policies_reach_login_and_gate_renewal() {
             .write(&format!("v2/sys/sso/users/{kind}/{user}"), body(json!({ "policies": ["ops-extra"] })), Some(&root))
             .unwrap();
         assert_eq!(s, 200, "{r:?}");
-        let login = sso_token_policies(server.core.as_ref(), &mount, user, &role).await.unwrap();
+        let login = sso_token_policies(server.core.as_ref(), &mount, user, &role, "").await.unwrap();
         assert_eq!(login, vec!["default", "dev", "ops-extra"], "{kind}");
         let minted: Vec<&str> = login.iter().map(String::as_str).collect();
         let renewed = renew(&server, &path, sso_auth("dev", user, &mount, &minted)).await;
@@ -306,6 +306,41 @@ async fn test_sso_assigned_policies_reach_login_and_gate_renewal() {
         let err = renew(&server, &path, sso_auth("dev", user, &mount, &minted)).await.unwrap_err();
         assert!(err.contains("assigned policies changed"), "{kind}: {err}");
     }
+}
+
+/// T602: an identity group lists an SSO principal as `sso:<mount>:<name>` and
+/// its policies reach the token; a group naming the bare username (a userpass
+/// member) never does, and the member form is bound to the mount.
+#[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+async fn test_sso_identity_group_policies_reach_the_token() {
+    let mut server = TestHttpServer::new("test_sso_identity_group_policies", true).await;
+    let root = server.root_token.clone();
+    server.token = root.clone();
+    server.url_prefix = server.url_prefix.trim_end_matches("/v1").to_string();
+
+    let (s, r) = server.write("v1/sys/auth/oidc", body(json!({ "type": "oidc" })), Some(&root)).unwrap();
+    assert!((200..300).contains(&s), "{s} {r:?}");
+    for (name, members, policy) in [
+        ("sso-grp", "sso:oidc/:alice", "grp-pol"),
+        ("bare-grp", "alice", "bare-pol"),
+        ("other-mount", "sso:saml/:alice", "saml-pol"),
+    ] {
+        let (s, r) = server
+            .write(
+                &format!("v1/identity/group/user/{name}"),
+                body(json!({ "members": members, "policies": policy })),
+                Some(&root),
+            )
+            .unwrap();
+        assert!((200..300).contains(&s), "group {name}: {s} {r:?}");
+    }
+
+    let role: Vec<String> = vec!["default".into()];
+    let core = server.core.as_ref();
+    let alice = sso_token_policies(core, "oidc/", "alice", &role, "").await.unwrap();
+    assert_eq!(alice, vec!["default", "grp-pol"]);
+    let bob = sso_token_policies(core, "oidc/", "bob", &role, "").await.unwrap();
+    assert_eq!(bob, role);
 }
 
 /// T590: the second-factor fields on the admin route — validated, applied,
