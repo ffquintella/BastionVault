@@ -61,6 +61,8 @@ export function FilesPage() {
   const [folderDialog, setFolderDialog] = useState<
     "new" | "rename" | "delete" | null
   >(null);
+  // Folder the "new folder" dialog creates under ("" = top level).
+  const [newParent, setNewParent] = useState("");
 
   // Union of the server's list and what the loaded files imply, so the
   // tree still works for a caller who may not list folders.
@@ -210,7 +212,10 @@ export function FilesPage() {
             <Button
               size="sm"
               variant="secondary"
-              onClick={() => setFolderDialog("new")}
+              onClick={() => {
+                setNewParent(currentFolder ?? "");
+                setFolderDialog("new");
+              }}
             >
               New Folder
             </Button>
@@ -237,6 +242,10 @@ export function FilesPage() {
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-[16rem_minmax(0,1fr)]">
         <Card title="Folders">
           <FileFolderTree
+            onCreateChild={(parent) => {
+              setNewParent(parent);
+              setFolderDialog("new");
+            }}
             folders={folders}
             counts={counts}
             total={metas.length}
@@ -425,7 +434,7 @@ export function FilesPage() {
       {(folderDialog === "new" || folderDialog === "rename") && (
         <FolderNameModal
           mode={folderDialog}
-          parent={currentFolder ?? ""}
+          parent={folderDialog === "new" ? newParent : (currentFolder ?? "")}
           onClose={() => setFolderDialog(null)}
           onSubmit={async (path) => {
             try {

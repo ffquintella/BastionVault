@@ -51,4 +51,26 @@ describe("FileFolderTree", () => {
     });
     expect(onDropFile).toHaveBeenCalledWith("file-1", "infra/prod");
   });
+
+  it("expands and collapses everything", () => {
+    render(<FileFolderTree {...base} />);
+    fireEvent.click(screen.getByText("Collapse all"));
+    expect(screen.queryByText("prod")).toBeNull();
+    fireEvent.click(screen.getByText("Expand all"));
+    expect(screen.getByText("prod")).toBeTruthy();
+  });
+
+  it("re-expands ancestors when a nested folder becomes current", () => {
+    const { rerender } = render(<FileFolderTree {...base} />);
+    fireEvent.click(screen.getByLabelText("Collapse infra"));
+    rerender(<FileFolderTree {...base} current="infra/prod" />);
+    expect(screen.getByText("prod")).toBeTruthy();
+  });
+
+  it("creates a subfolder from a row", () => {
+    const onCreateChild = vi.fn();
+    render(<FileFolderTree {...base} onCreateChild={onCreateChild} />);
+    fireEvent.click(screen.getByLabelText("New subfolder in infra"));
+    expect(onCreateChild).toHaveBeenCalledWith("infra");
+  });
 });

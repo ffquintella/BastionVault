@@ -498,6 +498,11 @@ EXAMPLE ENTRY:
 
 ### Changed
 
+#### Files: folder tree
+
+- **Make the Files folder tree easier to use: folder icons, a New subfolder button on each folder, Expand all / Collapse all, and a selected folder is never hidden inside a collapsed parent** (T600, S14)
+  -- GUI only; no API or stored-format change.
+
 #### MCP catalogue: `bv_resource_rdp_act`
 
 - **Re-pin `catalogue_pin`: the MCP catalogue gained `bv_resource_rdp_act`, so its hash is now `9fc1e2d8da23fea9aa28ea63e310102f8bb4f96198fcf8a45012c9817d8c4cff`** (T138, S111)
