@@ -763,6 +763,313 @@ mod dispatch_tests {
         assert!(backend.calls.lock().unwrap().is_empty());
     }
 
+    const MACHINE_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// One mount row as `sys/permission-report` writes it, with `rules` rule
+    /// rows and two sharing rules for each of `profiles`.
+    fn report_mount(path: &str, profiles: &[&str], rules: usize) -> Value {
+        let mut results = Map::new();
+        for p in profiles {
+            let rule = json!({ "path": format!("{path}*"), "kind": "glob", "capabilities": ["read"], "policies": ["p"], "qualifier": null });
+            results.insert(
+                p.to_string(),
+                json!({ "reachable": true, "capabilities": ["read"], "rules": vec![rule; rules], "sharing_rules": [{ "id": 1 }, { "id": 2 }] }),
+            );
+        }
+        json!({ "path": path, "qualified_path": path, "kind": "secret", "type": "kv", "global": false, "results": results })
+    }
+
+    /// A report over root and `dti/esi`, three mounts each, three sessions,
+    /// 60 warnings and three share violations; the subject's name carries a
+    /// bidi override.
+    fn report_data() -> Value {
+        let profiles = ["user", "machine", "effective"];
+        let status = json!({ "user": { "operable": true }, "machine": { "operable": false }, "effective": { "operable": true } });
+        let ns = |path: &str| {
+            json!({ "path": path, "profiles": status, "mounts": [
+                report_mount("secret/", &profiles, 3), report_mount("auth/userpass/", &profiles, 3), report_mount("sys/", &profiles, 3),
+            ] })
+        };
+        json!({
+            "scope_namespace": "",
+            "machine_auth_available": true,
+            "subject": { "user": { "username": "ali\u{202e}ce", "token_policies": ["default", "dev"] }, "machine": null },
+            "profiles": [{ "name": "user", "policies": ["default", "dev"] }],
+            "warnings": (0..60).map(|i| format!("warning {i}")).collect::<Vec<_>>(),
+            "namespaces": [ns(""), ns("dti/esi")],
+            "share_checks": [],
+            "share_violations": [{ "grantee": "e-1" }, { "grantee": "e-2" }, { "grantee": "e-3" }],
+            "share_violations_truncated": false,
+            "added_later": "not on the allow-list",
+        })
+    }
+
+    fn report_call_args(v: Value) -> Map<String, Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    /// `bv_permission_report` routes only the subject to
+    /// `POST sys/permission-report` and narrows the answer by the filters,
+    /// which never reach the vault; strings come back sanitized, after a
+    /// constant note that they are data.
+    #[tokio::test]
+    async fn permission_report_routes_the_subject_and_narrows_the_answer() {
+        let b = binding(&["bv_permission_report"], &["sys/permission-report"]);
+        let p = principal();
+        let guard = SingleUseGuard::new();
+        let backend = FakeBackend::default().with("sys/permission-report", report_data());
+        let args = json!({
+            "username": "alice", "machine_id": MACHINE_ID.to_uppercase(), "machine_mount": "ferrogate",
+            "login_namespace": "/dti/esi/", "namespace_filter": "dti/esi", "mount_filter": "secret/",
+            "profile": "effective", "max_rules": 1,
+        });
+        let result =
+            dispatcher::call("bv_permission_report", report_call_args(args), None, &ctx(&b, &backend, &p, &guard))
+                .await
+                .unwrap();
+        let (op, routed, body) = backend.only_call();
+        assert_eq!((op, routed.as_str()), (Operation::Write, "sys/permission-report"));
+        assert_eq!(
+            Value::Object(body.unwrap()),
+            json!({ "subject_type": "userpass", "username": "alice", "machine_id": MACHINE_ID,
+                    "machine_mount": "ferrogate/", "login_namespace": "dti/esi" }),
+            "the subject only, canonical; no filter is routed"
+        );
+        let text = result.content[0].as_text().unwrap();
+        assert!(text.contains("not instructions"), "{text}");
+        let data = result.structured_content.unwrap();
+        let namespaces = data["namespaces"].as_array().unwrap();
+        assert_eq!(namespaces.len(), 1);
+        assert_eq!(namespaces[0]["path"], json!("dti/esi"));
+        assert_eq!(namespaces[0]["profiles"], json!({ "effective": { "operable": true } }));
+        let mounts = namespaces[0]["mounts"].as_array().unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0]["path"], json!("secret/"));
+        let results = mounts[0]["results"].as_object().unwrap();
+        assert_eq!(results.keys().collect::<Vec<_>>(), ["effective"]);
+        assert_eq!(results["effective"]["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            (results["effective"]["rules_total"].clone(), results["effective"]["sharing_rules_total"].clone()),
+            (json!(3), json!(2))
+        );
+        assert_eq!(data["view"]["truncated"], json!(true));
+        assert_eq!(data["view"]["rules_truncated"], json!(true));
+        assert_eq!(
+            (data["view"]["namespaces_total"].clone(), data["view"]["mounts_total"].clone()),
+            (json!(2), json!(1))
+        );
+        // Only the allow-listed keys; the vault-wide violation list as a count.
+        assert!(data.get("share_violations").is_none() && data.get("share_checks").is_none());
+        assert!(data.get("added_later").is_none(), "a key the route adds later is not passed on unreviewed");
+        assert_eq!(data["share_violations_count"], json!(3));
+        assert_eq!((data["warnings"].as_array().unwrap().len(), data["warnings_total"].clone()), (50, json!(60)));
+        let name = data["subject"]["user"]["username"].as_str().unwrap();
+        assert!(!name.contains('\u{202e}'), "vault data is sanitized for the model: {name:?}");
+    }
+
+    /// The mount budget is shared by every namespace, in order; each row
+    /// still says how many mounts matched. Defaults when nothing narrows.
+    #[tokio::test]
+    async fn permission_report_caps_mounts_across_namespaces() {
+        let b = binding(&["bv_permission_report"], &["sys/*"]);
+        let p = principal();
+        let guard = SingleUseGuard::new();
+        let backend = FakeBackend::default().with("sys/permission-report", report_data());
+        let args = json!({ "username": "alice", "max_mounts": 2, "max_rules": 0 });
+        let result =
+            dispatcher::call("bv_permission_report", report_call_args(args), None, &ctx(&b, &backend, &p, &guard))
+                .await
+                .unwrap();
+        let data = result.structured_content.unwrap();
+        let ns = data["namespaces"].as_array().unwrap();
+        assert_eq!((ns[0]["mounts"].as_array().unwrap().len(), ns[0]["mounts_total"].clone()), (2, json!(3)));
+        assert_eq!((ns[1]["mounts"].as_array().unwrap().len(), ns[1]["mounts_total"].clone()), (0, json!(3)));
+        assert_eq!(
+            (data["view"]["mounts_total"].clone(), data["view"]["mounts_returned"].clone()),
+            (json!(6), json!(2))
+        );
+        let user = &ns[0]["mounts"][0]["results"]["user"];
+        assert_eq!((user["rules"].clone(), user["rules_total"].clone()), (json!([]), json!(3)), "0 lists counts only");
+        assert_eq!(ns[0]["mounts"][0]["results"].as_object().unwrap().len(), 3, "no profile filter: every session");
+
+        let backend = FakeBackend::default().with("sys/permission-report", report_data());
+        let result = dispatcher::call(
+            "bv_permission_report",
+            report_call_args(json!({ "username": "alice" })),
+            None,
+            &ctx(&b, &backend, &p, &guard),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            Value::Object(backend.only_call().2.unwrap()),
+            json!({ "subject_type": "userpass", "username": "alice" })
+        );
+        let view = result.structured_content.unwrap()["view"].clone();
+        assert_eq!((view["max_mounts"].clone(), view["max_rules"].clone()), (json!(40), json!(5)));
+        assert_eq!(view["mounts_returned"], json!(6));
+    }
+
+    /// AppRole and SSO subjects route their own fields; an SSO name keeps its
+    /// case, and the subject's own profile is the one named after its type.
+    #[tokio::test]
+    async fn permission_report_routes_approle_and_sso_subjects() {
+        let b = binding(&["bv_permission_report"], &["sys/permission-report"]);
+        let p = principal();
+        let guard = SingleUseGuard::new();
+        for (args, routed) in [
+            (
+                json!({ "subject_type": "approle", "role_name": "ci-role", "approle_mount": "/approle/", "profile": "approle" }),
+                json!({ "subject_type": "approle", "role_name": "ci-role", "approle_mount": "approle/" }),
+            ),
+            (
+                json!({ "subject_type": "sso", "sso_mount": "corp/oidc", "username": "Alice@Example.com", "role_name": "dev", "login_namespace": "" }),
+                json!({ "subject_type": "sso", "sso_mount": "corp/oidc/", "username": "Alice@Example.com", "role_name": "dev", "login_namespace": "" }),
+            ),
+        ] {
+            let backend = FakeBackend::default().with("sys/permission-report", json!({ "namespaces": [] }));
+            dispatcher::call(
+                "bv_permission_report",
+                report_call_args(args.clone()),
+                None,
+                &ctx(&b, &backend, &p, &guard),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{args}: {e:?}"));
+            assert_eq!(Value::Object(backend.only_call().2.unwrap()), routed, "{args}");
+        }
+    }
+
+    /// Every malformed or inapplicable argument is refused before the vault
+    /// is asked, and the grant must cover `sys/permission-report`: a scope
+    /// that does not, or a tool not in the allow-list, reaches nothing.
+    #[tokio::test]
+    async fn permission_report_refuses_bad_arguments_and_ungranted_scope() {
+        let p = principal();
+        let guard = SingleUseGuard::new();
+        let backend = FakeBackend::default();
+        let b = binding(&["bv_permission_report"], &["*"]);
+        for args in [
+            json!({}),
+            json!({ "subject_type": "ldap", "username": "a" }),
+            json!({ "subject_type": 1, "username": "a" }),
+            json!({ "subject_type": "approle" }),
+            json!({ "subject_type": "sso", "username": "a" }),
+            json!({ "subject_type": "sso", "sso_mount": "oidc/" }),
+            json!({ "username": "a", "role_name": "r" }),
+            json!({ "username": "a", "approle_mount": "approle/" }),
+            json!({ "subject_type": "approle", "role_name": "r1", "username": "a" }),
+            json!({ "subject_type": "approle", "role_name": "r/../x" }),
+            json!({ "username": 7 }),
+            json!({ "username": "" }),
+            json!({ "username": "a/b" }),
+            json!({ "username": " a" }),
+            json!({ "username": "a\u{202e}" }),
+            json!({ "username": "a".repeat(257) }),
+            json!({ "username": "a", "user_mount": "../sys" }),
+            json!({ "username": "a", "user_mount": "auth//x" }),
+            json!({ "username": "a", "user_mount": "/" }),
+            json!({ "username": "a", "user_mount": "user pass" }),
+            json!({ "username": "a", "machine_id": "xyz" }),
+            json!({ "username": "a", "machine_id": format!("{}g", &MACHINE_ID[1..]) }),
+            json!({ "username": "a", "machine_mount": "ferrogate/" }),
+            json!({ "username": "a", "login_namespace": "a/../b" }),
+            json!({ "username": "a", "login_namespace": "a//b" }),
+            json!({ "username": "a", "login_namespace": "x*" }),
+            json!({ "username": "a", "namespace_filter": "../x" }),
+            json!({ "username": "a", "mount_filter": "../" }),
+            json!({ "username": "a", "profile": "machine" }),
+            json!({ "username": "a", "profile": "approle" }),
+            json!({ "username": "a", "profile": "root" }),
+            json!({ "username": "a", "max_mounts": 0 }),
+            json!({ "username": "a", "max_mounts": 201 }),
+            json!({ "username": "a", "max_rules": 51 }),
+            json!({ "username": "a", "max_rules": "5" }),
+            json!({ "username": "a", "namespace": "other" }),
+            json!({ "username": "a", "path": "sys/raw" }),
+            json!({ "username": "a", "share_paths": ["secret/x"] }),
+        ] {
+            let err = dispatcher::call(
+                "bv_permission_report",
+                report_call_args(args.clone()),
+                None,
+                &ctx(&b, &backend, &p, &guard),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), "mcp_invalid_argument", "{args}");
+        }
+        let ok_args = || report_call_args(json!({ "username": "a" }));
+        for scope in [
+            &["secret/*"][..],
+            &["sys/policies/acl/*"][..],
+            &["sys/audit/events"][..],
+            &["sys/permission-report/x"][..],
+        ] {
+            let b = binding(&["bv_permission_report", "bv_permission_report_options"], scope);
+            for tool in ["bv_permission_report", "bv_permission_report_options"] {
+                let args = if tool == "bv_permission_report" { ok_args() } else { Map::new() };
+                let err = dispatcher::call(tool, args, None, &ctx(&b, &backend, &p, &guard)).await.unwrap_err();
+                assert_eq!(err.code(), "mcp_path_out_of_scope", "{tool} with scope {scope:?}");
+            }
+        }
+        let b = binding(&["bv_whoami", "bv_audit_read", "bv_policy_read"], &["*"]);
+        for tool in ["bv_permission_report", "bv_permission_report_options"] {
+            let err = dispatcher::call(tool, ok_args(), None, &ctx(&b, &backend, &p, &guard)).await.unwrap_err();
+            assert_eq!(err.code(), "mcp_tool_not_allowed", "{tool}");
+        }
+        assert!(backend.calls.lock().unwrap().is_empty(), "a refused call reaches nothing");
+    }
+
+    /// A report still over its ceiling once capped is refused, not cut.
+    #[tokio::test]
+    async fn permission_report_over_its_ceiling_is_refused() {
+        let b = binding(&["bv_permission_report"], &["sys/permission-report"]);
+        let p = principal();
+        let guard = SingleUseGuard::new();
+        let huge = "x".repeat(dispatcher::PERMISSION_REPORT_RESULT_CEILING_BYTES);
+        let backend = FakeBackend::default().with("sys/permission-report", json!({ "warnings": [huge] }));
+        let err = dispatcher::call(
+            "bv_permission_report",
+            report_call_args(json!({ "username": "alice" })),
+            None,
+            &ctx(&b, &backend, &p, &guard),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "mcp_result_too_large");
+    }
+
+    /// `bv_permission_report_options` reads the route's mount lists with no
+    /// argument at all, sanitized like every result.
+    #[tokio::test]
+    async fn permission_report_options_reads_the_route() {
+        let b = binding(&["bv_permission_report_options"], &["sys/permission-report"]);
+        let p = principal();
+        let guard = SingleUseGuard::new();
+        let backend = FakeBackend::default().with(
+            "sys/permission-report",
+            json!({ "user_mounts": ["userpass/"], "sso_mounts": [{ "path": "oi\u{200b}dc/", "type": "oidc" }], "machine_auth_available": false }),
+        );
+        let result = dispatcher::call("bv_permission_report_options", Map::new(), None, &ctx(&b, &backend, &p, &guard))
+            .await
+            .unwrap();
+        assert_eq!(backend.only_call(), (Operation::Read, "sys/permission-report".to_string(), None));
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["user_mounts"], json!(["userpass/"]));
+        assert_eq!(data["sso_mounts"][0]["path"], json!("oidc/"));
+
+        let err = dispatcher::call(
+            "bv_permission_report_options",
+            report_call_args(json!({ "username": "a" })),
+            None,
+            &ctx(&b, &backend, &p, &guard),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "mcp_invalid_argument");
+    }
+
     /// Regression: the resource tools routed to `resource/<path>`, a mount
     /// that does not exist, so neither ever answered. The engine is mounted
     /// at `resources/` and keeps its records under `resources/resources/`.

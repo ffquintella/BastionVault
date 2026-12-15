@@ -210,6 +210,18 @@ response shapes.
 | 4 | SSO subject (T584): `subject_type: "sso"`, `sso_mounts`, directory picker in the GUI | Complete |
 | 5 | Sharing verdict (T588): `sharing`, `unsharable_below`, the `share` / `unsharable` capabilities | Complete; `unsharable` retired by phase 6 |
 | 6 | Sharing rules and locks (T591): `sharing_rules`, rule-derived `refused` / `unsharable_below`, `share_paths` → `share_checks`, `share_violations`, retired-capability warnings | Complete |
+| 7 | MCP tools (T604): opt-in `bv_permission_report` (POST) and `bv_permission_report_options` (GET) for paired assistants, see below | Complete |
+
+**MCP (T604).** A paired assistant reaches the route through two opt-in,
+read-only tools ([docs/mcp.md](../docs/mcp.md#validating-a-users-permissions)).
+The grant's `path_scope` must cover `sys/permission-report`; the route's own
+gates (sudo, `read` on the subject's record) then decide on the MCP token,
+which carries the issuing user's policies, in the token's namespace. Only the
+subject fields are routed; `share_paths` is not offered. The dispatcher
+narrows the answer (`namespace_filter`, `mount_filter`, `profile`), caps it
+(`max_mounts` ≤ 200, `max_rules` ≤ 50, 50 warnings, 512 KiB), keeps only the
+known top-level keys, reduces `share_violations` to a count, and sanitizes
+every string.
 
 - Rust tests: `bv-kernel` `modules::system::permission_report::tests` (user,
   group policies, deny precedence, user+machine intersection, pending and
@@ -225,6 +237,11 @@ response shapes.
   the retired `unsharable` warning (T588, T591))
   and `policy::acl::rules_under_mount_tests`;
   `bv-auth-userpass` `login_token_policies_tests`.
+- MCP tests (T604): `bv-mcp` `dispatch_tests::permission_report_*` (routing,
+  filters, caps, refusals, scope, ceiling) and
+  `catalogue::tests::permission_report_tools_*`; end to end through the MCP
+  endpoint, `bastion_vault`
+  `test_mcp_permission_report_follows_the_issuers_policies`.
 - GUI test: `gui/src/routes/PermissionValidatorPage.test.tsx`.
 
 ### What Is Not Yet Implemented

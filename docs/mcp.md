@@ -25,7 +25,9 @@ normal vault token presented to `/v2/mcp` is refused too. There is no way to
 `bv_capabilities`, `bv_kv_list`, `bv_kv_read_metadata`, `bv_kv_read`,
 `bv_resource_list`, `bv_resource_describe`, `bv_transit_encrypt|decrypt|sign|verify`,
 `bv_totp_code`, `bv_pki_list_certs`, `bv_pki_read_cert`, and the opt-in `bv_policy_read`
-(see [Reading a policy](#reading-a-policy)) and `bv_audit_read` (see [Reading the audit trail](#reading-the-audit-trail)). The write tools:
+(see [Reading a policy](#reading-a-policy)), `bv_audit_read` (see [Reading the audit trail](#reading-the-audit-trail)),
+and `bv_permission_report` with `bv_permission_report_options` (see
+[Validating a user's permissions](#validating-a-users-permissions)). The write tools:
 `bv_kv_write`, `bv_kv_delete` (soft-delete only), `bv_pki_issue`, `bv_ssh_sign`.
 The session tools: `bv_resource_ssh_exec`, which runs one command on a server
 over an SSH session the vault opens (see
@@ -55,6 +57,7 @@ prefix ending in `*`:
 | `bv_capabilities` (`path`) | the `path` asked about, not `sys/capabilities-self` |
 | `bv_policy_read` (`name`) | `sys/policies/acl/<name>` |
 | `bv_audit_read` (optional `from`, `to`, `limit`) | `sys/audit/events` |
+| `bv_permission_report` (the subject, optional filters), `bv_permission_report_options` (no arguments) | `sys/permission-report` |
 | `bv_resource_ssh_exec` (`resource`, `profile`, `command`) | `resources/secrets/<resource>/`, the path the `connect` capability is checked on |
 | `bv_resource_web_fetch` (`resource`, `profile`, `path`, optional `method`) | `resources/secrets/<resource>/`, likewise |
 | `bv_resource_sql_query` (`resource`, `profile`, `sql`) | `resources/secrets/<resource>/`, likewise |
@@ -68,6 +71,16 @@ prefix ending in `*`:
 - **Your own permissions apply.** The endpoint is sudo-gated and the call runs on the assistant's token, which carries your policies. If your sign-in may not read the audit trail, the vault refuses and the assistant gets the refusal.
 - **Bounded reads.** Optional `from` and `to` (RFC3339) set the window; without `from` it is the 24 hours before `to` (or now). `limit` is 1-200 and defaults to 100. Nothing else is an argument, and there is no namespace argument: it reads in the token's own namespace.
 - **Untrusted content.** Event fields record other users' activity (targets, summaries). They are sanitized like every tool result and are data, not instructions.
+
+### Validating a user's permissions
+
+`bv_permission_report` is the [Permission Validator](../features/permission-validator.md) as a tool: for one userpass user, AppRole role or SSO (OIDC/SAML) principal, optionally with a FerroGate machine, it returns the subject's configuration (direct, group and token policies, login namespace, entity, disabled or locked) and what the session a login would get may do on every mount of every namespace from the token's namespace down, with the rules that decide it. It models the login; it never performs one. `bv_permission_report_options` lists the userpass, AppRole, SSO and FerroGate mounts the report can model (mounts, not users). Both are read-only.
+
+- **Opt-in.** Neither is in the default tool list. Tick them when you approve a pairing (or name them in `bvault mcp pair`), and give the pairing a path scope that covers `sys/permission-report`.
+- **Your own permissions apply.** The route is sudo-gated and the call runs on the assistant's token, which carries your policies: you need `sudo` (and `update`, or `read` for the options) on `sys/permission-report`, and `read` on the subject's record (`auth/<mount>users/<name>`, `auth/<mount>role/<role>`, or `sys/sso/users/<method>/<name>`); a machine also needs `sudo` on the FerroGate machine routes. These records are authorized by the vault on your token, not by the path scope. Without them the vault refuses and the assistant gets the refusal.
+- **Arguments.** `subject_type` (`userpass` by default, `approle` or `sso`), then `username` (userpass, sso), `role_name` (approle; optional for sso), `user_mount`, `approle_mount`, `sso_mount` (required for sso), `login_namespace`, and `machine_id` with optional `machine_mount`. An argument that does not apply to the subject type is refused, not ignored. There is no namespace argument: the report covers the token's namespace and its descendants.
+- **Small answers.** `namespace_filter` (one namespace, exact path, `""` for root), `mount_filter` (mount path prefix, such as `secret/` or `auth/`) and `profile` (`user`, `approle` or `sso` for the subject's own session, `machine` or `effective` with a machine) narrow the answer; `max_mounts` (1-200, default 40, all namespaces together) and `max_rules` (0-50, default 5, per mount and session; 0 gives counts only) cap it. The filters are applied by the dispatcher to the vault's answer and never sent to the vault. `view` in the answer says what was applied and what was left out (`mounts_total`, `rules_truncated`, `truncated`). The vault-wide list of existing shares that break a sharing rule is reduced to `share_violations_count`. A shaped answer over 512 KiB is refused (`mcp_result_too_large`): narrow it.
+- **Untrusted content.** User names, policy names, warnings and paths in the report are stored in the vault by other people. They are sanitized like every tool result, `content[0].text` is a constant note saying they are data, and the tool's description says so too.
 
 ### Reading a policy
 
@@ -85,8 +98,10 @@ covers both resource tools.
 Secret **values** come back only when the grant allows `reveal` *and* the call
 asks for it; by default "read a secret" returns its metadata. A tool that
 returns plaintext or a private key (`bv_transit_decrypt`, `bv_totp_code`,
-`bv_pki_issue`) counts as a reveal. There is no tool for `sys/`, `auth/`,
-`kv metadata destroy`, `pki/root/*` or file downloads.
+`bv_pki_issue`) counts as a reveal. Apart from the opt-in read tools above
+(`bv_policy_read`, `bv_audit_read`, `bv_permission_report`,
+`bv_permission_report_options`, each on one fixed `sys/` route), there is no
+tool for `sys/`, `auth/`, `kv metadata destroy`, `pki/root/*` or file downloads.
 
 **Earlier versions of this guide said no tool would ever open a network
 connection. That is no longer true, and the statement is withdrawn.**

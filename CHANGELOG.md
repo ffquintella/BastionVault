@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### MCP: permission validation
+
+- **Let a paired AI assistant validate what a user's, AppRole role's or SSO principal's login would get, only when you grant it and only if your own sign-in may run the Permission Validator** (T604, S26, S124)
+  -- The opt-in tool `bv_permission_report` models the login (optionally with a FerroGate machine) and returns the subject's configuration (direct, group and token policies, login namespace, disabled or locked) and what each session may do on every mount of every namespace from the token's namespace down; `bv_permission_report_options` lists the mounts it can model. Both read only `sys/permission-report`, are read-only, are left out of a pairing's default tools, and are refused unless the grant's path scope covers `sys/permission-report`; the route stays sudo-gated and needs `read` on the subject's record, decided on your policies. `namespace_filter`, `mount_filter`, `profile`, `max_mounts` (1-200, default 40) and `max_rules` (0-50, default 5) narrow the answer in the dispatcher, never in the vault; existing share violations are reduced to a count, every string is sanitized and marked as data, and an answer over 512 KiB is refused. The catalogue hash is now `91a409ccd6608ae8e7cb0c4026c48ceae4b4de5535f659b8b76f2465b438c8b9`; an operator who pinned the previous hash in `sys/mcp/config` must pin this one.
+
 #### Permission Validator: machines for SSO users
 
 - **Add an optional FerroGate machine when validating an SSO (OIDC/SAML) user** (T603, S124) -- Pick a machine to also see what the machine alone and the combined machine+SSO session may do; the combined session is the intersection of the machine's approved policies and the SSO token's, as a login binding the two would mint.

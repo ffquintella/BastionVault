@@ -2341,6 +2341,83 @@ mod mod_test {
         assert!(refused["error"].is_object(), "a user without the audit policy must be refused: {refused}");
     }
 
+    /// The Permission Validator tools through the real endpoint (T604): the
+    /// vault's own sudo gate on `sys/permission-report` and `read` on the
+    /// subject's record decide, so a signed-in user without them is refused
+    /// whatever the pairing grants, and a grant whose path scope does not
+    /// cover the route reaches nothing.
+    #[tokio::test]
+    async fn test_mcp_permission_report_follows_the_issuers_policies() {
+        let (_bvault, core_arc, root) = new_unseal_test_bastion_vault("test_mcp_permission_report").await;
+        let core: &crate::core::Core = &core_arc;
+        tenants(core, &root).await;
+        let reader = r#"
+            path "sys/permission-report" { capabilities = ["read", "update", "sudo"] }
+            path "auth/userpass/users/*" { capabilities = ["read"] }
+        "#;
+        let body = json!({ "policy": reader }).as_object().cloned();
+        let _ = test_write_api(core, &root, "sys/policy/mcp-permission-reader", true, body).await;
+        for (user, policies) in [("felipe", "mcp-root,mcp-permission-reader"), ("bob", "mcp-root")] {
+            let body = json!({ "password": "pw", "policies": policies }).as_object().cloned();
+            let _ = test_write_api(core, &root, &format!("auth/userpass/users/{user}"), true, body).await;
+        }
+        let guard = SingleUseGuard::new();
+        let ep = McpEndpoint {
+            core: &core_arc,
+            client_ip: "",
+            tool_timeout: std::time::Duration::from_secs(30),
+            server_version: "9.9",
+            request_state_key: b"permission-report-key",
+            single_use_guard: &guard,
+        };
+        let pair = |user: String, id: &'static str, scope: Value| async move {
+            let mut body = tenant_pairing(id).unwrap();
+            body["pairing"]["tool_allowlist"] = json!(["bv_permission_report", "bv_permission_report_options"]);
+            body["pairing"]["path_scope"] = scope;
+            let data =
+                test_write_api(core, &user, "sys/mcp/token", true, Some(body)).await.unwrap().unwrap().data.unwrap();
+            data["auth"]["client_token"].as_str().unwrap().to_string()
+        };
+
+        let felipe = login_in(core, "felipe", "").await;
+        let token = pair(felipe.clone(), "pr-report-felipe", json!(["sys/permission-report"])).await;
+
+        let options = ok(tool_call(&ep, &token, "bv_permission_report_options", json!({})).await);
+        assert!(options["user_mounts"].as_array().unwrap().contains(&json!("userpass/")), "{options}");
+
+        let report =
+            ok(tool_call(&ep, &token, "bv_permission_report", json!({ "username": "alice", "max_rules": 0 })).await);
+        assert_eq!(report["subject"]["user"]["username"], json!("alice"), "{report}");
+        let policies = report["subject"]["user"]["token_policies"].as_array().unwrap();
+        assert!(policies.contains(&json!("mcp-alice")) && policies.contains(&json!("default")), "{report}");
+        let paths: Vec<&str> =
+            report["namespaces"].as_array().unwrap().iter().map(|n| n["path"].as_str().unwrap()).collect();
+        assert!(paths.contains(&"") && paths.contains(&"tenant-a"), "the token's namespace and below: {paths:?}");
+
+        let narrowed = ok(tool_call(
+            &ep,
+            &token,
+            "bv_permission_report",
+            json!({ "username": "alice", "namespace_filter": "tenant-a", "profile": "user" }),
+        )
+        .await);
+        let rows = narrowed["namespaces"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{narrowed}");
+        assert_eq!(rows[0]["path"], json!("tenant-a"));
+        assert_eq!(narrowed["view"]["namespace_filter"], json!("tenant-a"));
+
+        // Not the issuer's to read: refused by the vault, not by the pairing.
+        let bob = login_in(core, "bob", "").await;
+        let bob_token = pair(bob, "pr-report-bob", json!(["sys/permission-report"])).await;
+        let refused = tool_call(&ep, &bob_token, "bv_permission_report", json!({ "username": "alice" })).await;
+        assert_eq!(refusal_code(&refused), "mcp_backend_error", "{refused}");
+
+        // A grant whose scope does not cover the route.
+        let narrow = pair(felipe, "pr-report-scope", json!(["resources/*"])).await;
+        let out = tool_call(&ep, &narrow, "bv_permission_report", json!({ "username": "alice" })).await;
+        assert_eq!(refusal_code(&out), "mcp_path_out_of_scope", "{out}");
+    }
+
     // ── MCP namespace selection: app tokens ───────────────────────────────
 
     /// A login as AppRole `tenant-app-role`, bound to namespace `ns` by the

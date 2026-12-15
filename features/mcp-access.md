@@ -199,6 +199,14 @@ and list as *unassigned* and are never used until the operator re-binds one
 (desktop app, or `bvault mcp pairings rebind`) or revokes it. The desktop
 page groups assistants by vault. `make test-release` has not been run for it.
 
+On 2026-12-15 the Permission Validator became two opt-in read tools (T604):
+`bv_permission_report` models what a userpass user's, AppRole role's or SSO
+principal's login (optionally with a FerroGate machine) would get, with the
+subject's configuration, and `bv_permission_report_options` lists the mounts it
+can model. Both read only `sys/permission-report`, on the token's policies and
+in its namespace; the report's filters and caps are applied to the answer by
+the dispatcher, never sent to the vault. Catalogue hash `91a409cc…38c8b9`.
+
 Deviations from the design below, all deliberate and disclosed:
 
 - **`bv_capabilities` is scoped by the path asked about.** The § 6 rule
@@ -744,9 +752,13 @@ BLAKE3 over the canonical JSON of the full `tools/list` result.
 | `bv_ssh_sign` | `ssh/sign/<role>` | | ✓ | | Phase 6; requires `destructive_allowed` |
 | `bv_resource_ssh_exec` | `resources/v2/connect/agent/ssh/exec` (scope subject `resources/secrets/<name>/`) | | ✓ | | Brokered sessions Phase 1 ([spec](mcp-brokered-sessions.md) §5); `openWorldHint: true`; requires `connect_allowed` on a local pairing and the operator's confirmation of every call, never `destructive_allowed` |
 | `bv_resource_sql_query` | `resources/v2/connect/agent/sql/query` (scope subject `resources/secrets/<name>/`) | | ✓ | | MCP SQL ([spec](mcp-sql.md), T592); `openWorldHint: true`; gated like `bv_resource_ssh_exec`, plus the resource's `mcp_enabled` and the operator's per-call delegation; runs as the confirming operator |
+| `bv_permission_report` | `POST sys/permission-report` (the subject only; filters and caps applied to the answer by the dispatcher) | ✓ | | ✓ | opt-in (T604, [Permission Validator](permission-validator.md)); `path_scope` must cover `sys/permission-report`; the vault's sudo gate and `read` on the subject's record decide; answer key-allow-listed, sanitized, capped at 512 KiB |
+| `bv_permission_report_options` | `GET sys/permission-report` (mount lists only) | ✓ | | ✓ | opt-in (T604); same scope and sudo gate |
 
 Deliberately **absent**, permanently: anything under `sys/` or `auth/`
-(mounts, policies, tokens, seal, plugins, backup), `kv metadata destroy`,
+(mounts, policies, tokens, seal, plugins, backup) other than the opt-in read
+tools on one fixed route each (`bv_policy_read`, `bv_audit_read`,
+`bv_permission_report`, `bv_permission_report_options`), `kv metadata destroy`,
 `pki/root/*`, `transit/keys/*` writes, file-resource downloads. An agent that
 needs those needs an operator.
 
