@@ -168,8 +168,11 @@ ACL and verdict code (`finish_report`).
   callbacks do not call `expand_group_policies`; a policy reachable only through
   an identity group is not part of the token, and the report says so as a warning.
 - **Not modelled.** The IdP's claims (`bound_claims`, `bound_audiences`) decide
-  whether a login succeeds, not what its token holds. FerroGate machine identity
-  is not modelled for an SSO login (`machine_id` is ignored).
+  whether a login succeeds, not what its token holds.
+- **Machine (T603).** An optional `machine_id` (and `machine_mount`) adds the
+  `machine` and `effective` profiles, as for userpass: FerroGate's
+  `login-preview` is called with the SSO principal, its token policies and
+  `user_mount` set to the method's own mount (`oidc/`, `saml/`).
 - **Authorization.** The caller needs `read` on `sys/sso/users/<method>/<name>`
   (the directory record, which holds the assigned policies) and on
   `auth/<mount>role/<role>`.
