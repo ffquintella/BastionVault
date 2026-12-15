@@ -4,6 +4,7 @@ import {
   serializePolicyModel,
   lintPolicyModel,
   previewCapability,
+  builtinGatedListPaths,
   generateHelperCases,
   helperConcretePath,
   envRestrictionOf,
@@ -374,6 +375,26 @@ describe("policyHcl — environment restriction", () => {
     expect(restricted.requiredParameters?.sort()).toEqual(["env", "region"]);
     const cleared = { ...restricted, ...withEnvRestriction(restricted, []) };
     expect(cleared.requiredParameters).toEqual(["region"]);
+  });
+});
+
+describe("generateHelperCases with built-in gated list rules", () => {
+  const hcl = `path "dti/esi/resources/resources/search" {\n capabilities = ["update"]\n}\n`;
+  const list = (r: ReturnType<typeof generateHelperCases>) =>
+    r.cases.find((c) => c.path === "dti/esi/resources/resources/search" && c.capability === "list");
+  it("does not expect list denied where default / namespace-self grant it gated", () => {
+    const p = parsePolicyHcl(hcl);
+    expect(p.ok).toBe(true);
+    expect(list(generateHelperCases(p.model.blocks))?.expect).toBe("deny");
+    const r = generateHelperCases(p.model.blocks, [], 200, builtinGatedListPaths("dti/esi"));
+    expect(list(r)).toBeUndefined();
+    const read = r.cases.find((c) => c.path === "dti/esi/resources/resources/search" && c.capability === "read");
+    expect(read?.expect).toBe("deny");
+  });
+  it("still expects list denied outside those prefixes", () => {
+    const p = parsePolicyHcl(`path "dti/esi/other/x" {\n capabilities = ["update"]\n}\n`);
+    const r = generateHelperCases(p.model.blocks, [], 200, builtinGatedListPaths("dti/esi"));
+    expect(r.cases.find((c) => c.path === "dti/esi/other/x" && c.capability === "list")?.expect).toBe("deny");
   });
 });
 

@@ -647,6 +647,11 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### Policy test Helper
+
+- **The policy test Helper no longer proposes `deny` for `list` on paths where the built-in `default` and namespace policies already grant it** (T605, S26)
+  -- Those rules are gated by `scopes = ["shared"]`, and LIST waives the gate, so every such case failed on Run. The Helper now leaves those cases out; the draft's rules and all other capabilities are unchanged.
+
 #### Resource types: SQL types can opt in to MCP agent sessions
 
 - **The resource type editor now shows "MCP agent sessions" for a type with SQL enabled, such as Database, not only for SSH and Web** (T596)

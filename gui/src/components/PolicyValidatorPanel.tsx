@@ -3,6 +3,7 @@ import { Button, Card, Input, Select, Badge, CollapsibleSection } from "./ui";
 import {
   parsePolicyHcl,
   lintPolicyModel,
+  builtinGatedListPaths,
   generateHelperCases,
   HELPER_MAX_CASES,
   ALL_CAPABILITIES,
@@ -127,7 +128,7 @@ export function PolicyValidatorPanel({ name, hcl, savedCases, onSavedCasesChange
    */
   function addHelperCases() {
     const existing = rows.filter((r) => r.path.trim());
-    const res = generateHelperCases(helperBlocks, existing);
+    const res = generateHelperCases(helperBlocks, existing, HELPER_MAX_CASES, builtinGatedListPaths(activeNamespace));
     if (res.cases.length) {
       // A lone untouched blank row is the placeholder, not a case to keep.
       const kept = rows.filter((r) => r.path.trim() || r.note?.trim() || r.expect_key || r.expect_value);

@@ -983,6 +983,20 @@ export function previewCapability(
 export const HELPER_MAX_CASES = 200;
 
 /** Sample segment standing in for a `*` / `+` wildcard in a generated path. */
+/**
+ * Paths where the built-in `default` and namespace-self policies grant `list`
+ * behind `scopes = ["shared"]`. LIST waives the gate, so a draft that withholds
+ * `list` there still lists (narrowed to shared entries) when run with them.
+ * Mirrors DEFAULT_POLICY / SELF_NAMESPACE_POLICY in `policy_store.rs`.
+ */
+export const BUILTIN_GATED_LIST_PATHS = ["secret/*", "secret/data/*", "secret/metadata/*", "resources/*"];
+
+/** {@link BUILTIN_GATED_LIST_PATHS} bare (root `default`) and under `namespace` when one is active. */
+export function builtinGatedListPaths(namespace?: string | null): string[] {
+  const ns = (namespace ?? "").replace(/^\/+|\/+$/g, "");
+  return ns ? [...BUILTIN_GATED_LIST_PATHS, ...BUILTIN_GATED_LIST_PATHS.map((p) => `${ns}/${p}`)] : [...BUILTIN_GATED_LIST_PATHS];
+}
+
 export const HELPER_SAMPLE_SEGMENT = "helper-sample";
 
 /** Segment used to build paths that no rule of the policy should reach. */
@@ -1058,6 +1072,7 @@ export function generateHelperCases(
   blocks: PolicyBlock[],
   existing: Pick<PolicyTestCase, "path" | "capability">[] = [],
   max: number = HELPER_MAX_CASES,
+  attachedGatedListPaths: string[] = [],
 ): HelperCaseResult {
   const model: PolicyModel = { blocks };
   const seen = new Set(existing.map((c) => caseKey(c.path, c.capability)));
@@ -1073,6 +1088,12 @@ export function generateHelperCases(
     .filter((b) => (b.groups?.length || b.scopes?.length) && b.path.trim())
     .filter((b) => b.capabilities.includes("list") || b.capabilities.includes("root"))
     .map((b) => ({ ...classifyPath(b.path), path: b.path, capabilities: b.capabilities, policies: [] }));
+  // The same waiver applies to scope-gated `list` rules of the policies a case
+  // runs with besides the draft (`default` and the implicit namespace-self
+  // policy): the server attaches them, the draft does not contain them.
+  for (const path of attachedGatedListPaths) {
+    gatedListRules.push({ ...classifyPath(path), path, capabilities: ["list"], policies: [] });
+  }
 
   const push = (path: string, capability: string, expect: "allow" | "deny", env?: string) => {
     const key = caseKey(path, capability);
