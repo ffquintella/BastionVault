@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   Badge,
   Button,
@@ -96,6 +97,30 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
   const [totpMount, setTotpMount] = useState("");
   const [totpKey, setTotpKey] = useState("");
   const [revoked, setRevoked] = useState<string[]>([]);
+  const [keyLabel, setKeyLabel] = useState("");
+  const [registering, setRegistering] = useState(false);
+  const [keyStatus, setKeyStatus] = useState<string | null>(null);
+
+  // Progress of the key ceremony. The PIN prompt is the Users page's own.
+  useEffect(() => {
+    if (!registering) {
+      setKeyStatus(null);
+      return;
+    }
+    const unlisten = listen<string>("fido2-status", (event) => {
+      const s = event.payload;
+      if (s === "insert-key") setKeyStatus("Insert the security key...");
+      else if (s === "os-prompt") setKeyStatus("Follow the Windows security prompt...");
+      else if (s === "tap-key") setKeyStatus("Tap the security key now...");
+      else if (s === "pin-required") setKeyStatus("PIN required...");
+      else if (s.startsWith("invalid-pin")) setKeyStatus("Wrong PIN...");
+      else if (s === "processing") setKeyStatus("Processing...");
+      else setKeyStatus(null);
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, [registering]);
 
   async function load() {
     setState({ kind: "loading" });
@@ -128,7 +153,27 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
     setTotpMount(u.totp_mount ?? "");
     setTotpKey(u.totp_key ?? "");
     setRevoked([]);
+    setKeyLabel("");
     setEditing(u);
+  }
+
+  /** Register a key for the user now; it takes effect immediately, not on Save. */
+  async function handleRegisterKey() {
+    if (!editing) return;
+    setRegistering(true);
+    try {
+      await api.ssoUserRegisterKey(editing.mount, editing.username, keyLabel.trim());
+      toast("success", `Security key registered for ${editing.username}`);
+      setKeyLabel("");
+      const all = await api.listSsoUsers();
+      setUsers(all);
+      const fresh = all.find((x) => rowKey(x) === rowKey(editing));
+      if (fresh) setEditing(fresh);
+    } catch (e) {
+      toast("error", extractError(e));
+    } finally {
+      setRegistering(false);
+    }
   }
 
   function toggleRevoked(id: string) {
@@ -387,8 +432,9 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
                 <p className="text-sm">Security keys</p>
                 {(editing.fido2_credentials ?? []).length === 0 ? (
                   <p className="text-xs text-[var(--color-text-muted)]">
-                    None registered. Users register their own key: with MFA required and no
-                    TOTP key bound, the next sign-in asks them to register one and then use it.
+                    None registered. Register one here with the key in hand, or the user can
+                    register their own: with MFA required and no TOTP key bound, the next
+                    sign-in asks them to register one and then use it.
                   </p>
                 ) : (
                   <ul className="space-y-1">
@@ -411,6 +457,26 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
                       );
                     })}
                   </ul>
+                )}
+                <div className="flex items-end gap-2">
+                  <div className="min-w-0 flex-1">
+                    <Input
+                      label="New key name (optional)"
+                      value={keyLabel}
+                      onChange={(e) => setKeyLabel(e.target.value)}
+                      placeholder="e.g. YubiKey"
+                      maxLength={64}
+                    />
+                  </div>
+                  <Button size="sm" onClick={handleRegisterKey} loading={registering} data-testid="sso-register-key">
+                    {(editing.fido2_credentials ?? []).length === 0 ? "Register Security Key" : "Register Another Key"}
+                  </Button>
+                </div>
+                {registering && keyStatus && (
+                  <div className="flex items-center gap-2 text-sm text-[var(--color-text-muted)]">
+                    <span className="w-4 h-4 border-2 border-[var(--color-primary)] border-t-transparent rounded-full animate-spin" />
+                    {keyStatus}
+                  </div>
                 )}
                 {revoked.length > 0 && (
                   <p className="text-xs text-[var(--color-danger)]">

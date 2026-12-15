@@ -94,6 +94,8 @@ before the `Auth` is returned (single use).
 | `v2/mfa/fido2/complete` | `mfa_token`, `credential` (assertion JSON) | unauth |
 | `v2/mfa/fido2/register/begin` | `mfa_token`, only when `needs_enrollment` | unauth |
 | `v2/mfa/fido2/register/complete` | `mfa_token`, `credential` (attestation JSON), `label` | unauth |
+| `v2/mfa/admin/register/begin` | `username` → `{publicKey, rp_id, rp_origin, rp_name}`; an existing user, any MFA state (T601) | ACL (admin) |
+| `v2/mfa/admin/register/complete` | `username`, `credential` (attestation JSON), `label` | ACL (admin) |
 | `v2/mfa/config` | `rp_id`, `rp_origin`, `rp_name` (read/write/delete) | ACL (admin) |
 
 A token issued by a factor path is minted by the token store like the

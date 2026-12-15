@@ -1726,6 +1726,13 @@ export const ssoMfaFido2 = (mount: string, mfaToken: string) =>
 export const ssoMfaEnroll = (mount: string, mfaToken: string, label: string) =>
   invoke<{ factors: string[]; needsEnrollment: boolean }>("sso_mfa_enroll", { mount, mfaToken, label });
 
+/**
+ * An administrator registers a security key for an SSO user, with the key at
+ * this machine (the `v2/mfa/admin/register/*` paths, ACL-gated).
+ */
+export const ssoUserRegisterKey = (mount: string, username: string, label: string) =>
+  invoke<void>("sso_user_register_key", { mount, username, label });
+
 // Bridges the system browser to the vault's `oidc` auth backend.
 // Three-command shape matches the Cloud Storage Targets flow so the
 // frontend can shell-open the auth URL in the real browser between

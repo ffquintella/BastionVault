@@ -711,6 +711,41 @@ impl SsoUserStore {
         Ok(true)
     }
 
+    /// Add a security key an administrator enrolled for the principal, under
+    /// the record lock. Unlike [`enroll_first_fido2_credential`], this does not
+    /// need the principal to be owed enrollment. `Ok(false)` when there is no
+    /// record to attach it to; a duplicate id or a full record is refused.
+    pub async fn add_fido2_credential(
+        &self,
+        mount: &str,
+        username: &str,
+        credential: SsoFido2Credential,
+    ) -> Result<bool, RvError> {
+        let (Some(mount), Some(username)) = (normalize_mount(mount), validate_username(username)) else {
+            return Ok(false);
+        };
+        let _lock = self.lock_record(&mount, &username).await?;
+        let Some(mut record) = self.get_normalized(&mount, &username).await? else {
+            return Ok(false);
+        };
+        if record.version > SSO_USER_RECORD_VERSION {
+            return Err(newer_version_error(record.version));
+        }
+        if record.fido2_credentials.iter().any(|c| c.id == credential.id) {
+            return Err(RvError::ErrResponseStatus(400, "that security key is already registered".into()));
+        }
+        if record.fido2_credentials.len() >= MAX_SSO_FIDO2_CREDENTIALS {
+            return Err(RvError::ErrResponseStatus(
+                400,
+                format!("a user may hold at most {MAX_SSO_FIDO2_CREDENTIALS} security keys"),
+            ));
+        }
+        record.fido2_credentials.push(credential);
+        record.version = SSO_USER_RECORD_VERSION;
+        self.put(&record).await?;
+        Ok(true)
+    }
+
     /// Run `update` on the stored security key `id`, under the record lock,
     /// and write the record back when it returns `Ok`. `Ok(false)` when the
     /// record or the key is gone. The caller checks the signature counter in

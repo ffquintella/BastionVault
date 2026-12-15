@@ -63,6 +63,11 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### SSO users: admin-registered security keys
+
+- **Register a security key for an SSO user from the Edit SSO User dialog, as for local users** (T601, S125)
+  -- New ACL-gated paths `v2/mfa/admin/register/begin` and `v2/mfa/admin/register/complete` on every OIDC and SAML mount. Unlike the user's own enrollment at sign-in, they work for any existing SSO user, whether or not MFA is required and whatever second factor is already set up. The challenge is single use and lasts 5 minutes, keys the user already holds are excluded, and a user holds at most 16. The dialog's Security keys list gains a name field and a Register Security Key button; the key is stored at once, without pressing Save.
+
 #### Files: folders
 
 - **Organise files into folders: create, rename and delete folders, and move files between them, from the Files page** (T600, S14)

@@ -144,6 +144,47 @@ pub async fn sso_mfa_enroll(
     })
 }
 
+/// An administrator registers a security key for an existing SSO user
+/// (the Edit SSO User dialog). Runs the same ceremony as the user's own
+/// enrollment, but against the signed-in operator's token and the mount's
+/// ACL-gated `v2/mfa/admin/register/*` paths, with the key held by whoever is
+/// at this machine. Needs no pending login and works whether or not the user
+/// is required to use MFA.
+#[tauri::command]
+pub async fn sso_user_register_key(
+    state: State<'_, AppState>,
+    app_handle: AppHandle,
+    mount: String,
+    username: String,
+    label: String,
+) -> CmdResult<()> {
+    use bv_client::Operation;
+
+    let username = username.trim().to_string();
+    let call = |step: &'static str, extra: Vec<(&'static str, String)>| {
+        let path = mfa_path(&mount, &format!("admin/register/{step}"));
+        let mut b = Map::new();
+        b.insert("username".into(), Value::String(username.clone()));
+        for (k, v) in extra {
+            b.insert(k.to_string(), Value::String(v));
+        }
+        (path, b)
+    };
+
+    let (path, b) = call("begin", vec![]);
+    let challenge = crate::commands::make_request(&state, Operation::Write, path?, Some(b))
+        .await?
+        .and_then(|r| r.data)
+        .ok_or_else(|| CommandError::from("sso mfa: the vault returned no registration challenge"))?;
+    let (rp_id, rp_origin, rp_name) = reply_rp(&challenge)?;
+    let credential =
+        register_webauthn(&state, &app_handle, &Value::Object(challenge), &username, rp_id, rp_name, rp_origin).await?;
+    let (path, b) = call("complete", vec![("credential", credential), ("label", label.trim().to_string())]);
+    crate::commands::make_request(&state, Operation::Write, path?, Some(b)).await?;
+    let _ = app_handle.emit("fido2-status", "complete");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

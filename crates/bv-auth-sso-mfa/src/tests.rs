@@ -526,6 +526,49 @@ fn a_user_without_a_factor_must_enroll_a_key_and_then_still_sign_with_it() {
 }
 
 #[test]
+fn an_admin_can_register_a_key_for_a_user_who_is_not_owed_enrollment() {
+    // MFA is not required and a TOTP key is bound: the login-time path is closed.
+    let w = World::new().with_user().bind_totp().with_rp();
+    let key = SoftKey::new(6);
+    let reg = data(block_on(flow::admin_register_begin(&w.env(NOW), "oidc/", "alice")));
+    assert_eq!(reg["publicKey"]["rp"]["id"], json!(RP_ID));
+    let att = key.attestation(&challenge_of(&reg));
+    let done = data(block_on(flow::admin_register_complete(&w.env(NOW), "oidc/", "alice", &att, " Desk key ")));
+    assert_eq!(done["registered"], json!(true));
+    assert_eq!(w.record().fido2_credentials.len(), 1);
+    assert_eq!(w.record().fido2_credentials[0].label, "Desk key");
+
+    // The challenge is single use.
+    let e = error(block_on(flow::admin_register_complete(&w.env(NOW), "oidc/", "alice", &att, "")));
+    assert!(e.contains("no enrollment is in progress"), "{e}");
+
+    // The same authenticator cannot be added twice.
+    let reg = data(block_on(flow::admin_register_begin(&w.env(NOW), "oidc/", "alice")));
+    let att = key.attestation(&challenge_of(&reg));
+    let e = error(block_on(flow::admin_register_complete(&w.env(NOW), "oidc/", "alice", &att, "")));
+    assert!(e.contains("already registered"), "{e}");
+    assert_eq!(w.record().fido2_credentials.len(), 1);
+}
+
+#[test]
+fn admin_enrollment_needs_an_existing_user_a_relying_party_and_a_fresh_challenge() {
+    let w = World::new().with_rp();
+    assert!(error(block_on(flow::admin_register_begin(&w.env(NOW), "oidc/", "alice"))).contains("no such SSO user"));
+
+    let w = World::new().with_user();
+    assert!(error(block_on(flow::admin_register_begin(&w.env(NOW), "oidc/", "alice"))).contains("relying party"));
+
+    let w = World::new().with_user().with_rp();
+    let key = SoftKey::new(7);
+    let reg = data(block_on(flow::admin_register_begin(&w.env(NOW), "oidc/", "alice")));
+    let att = key.attestation(&challenge_of(&reg));
+    let later = NOW + PENDING_TTL_SECS + 1;
+    let e = error(block_on(flow::admin_register_complete(&w.env(later), "oidc/", "alice", &att, "")));
+    assert!(e.contains("expired"), "{e}");
+    assert!(w.record().fido2_credentials.is_empty());
+}
+
+#[test]
 fn enrollment_without_a_relying_party_refuses_the_login() {
     let w = World::new().with_user().require();
     let e = w.begin(NOW).unwrap_err().to_string();

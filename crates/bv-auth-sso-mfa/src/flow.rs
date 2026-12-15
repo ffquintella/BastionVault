@@ -483,3 +483,101 @@ pub(crate) async fn register_complete(env: &Env<'_>, token: &str, credential: &s
     data.insert("needs_enrollment".into(), Value::Bool(false));
     Ok(Step::Data(data))
 }
+
+/// Storage prefix, in the SSO mount's view, of an administrator's outstanding
+/// enrollment challenge for one principal.
+const ADMIN_ENROLL_PREFIX: &str = "mfa/admin-enroll/";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct AdminEnrollment {
+    expires_at: u64,
+    state: bv_auth_fido2::rp::RegistrationState,
+}
+
+fn admin_enroll_key(mount: &str, username: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"bastionvault/sso-mfa-admin-enroll/v1\0");
+    h.update(mount.as_bytes());
+    h.update([0u8]);
+    h.update(username.as_bytes());
+    let digest: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{ADMIN_ENROLL_PREFIX}{digest}")
+}
+
+/// `v2/mfa/admin/register/begin`: an administrator starts enrolling a
+/// security key for an existing SSO user. The caller's ACL, not a pending
+/// login, authorises it. The user's current keys are excluded so the same
+/// authenticator cannot be added twice.
+#[maybe_async::maybe_async]
+pub(crate) async fn admin_register_begin(env: &Env<'_>, mount: &str, username: &str) -> FlowResult {
+    let user = username.trim();
+    let record = env.users.get(mount, user).await.map_err(|e| FlowError::new(user, e))?;
+    if record.is_none() {
+        return Err(FlowError::msg(user, "no such SSO user"));
+    }
+    let rp = rp_for(env, user).await?;
+    let settings = env.users.mfa_settings(mount, user).await.map_err(|e| FlowError::new(user, e))?;
+    let existing = passkeys(user, &settings.fido2_credentials)?;
+    let exclude: Vec<Vec<u8>> = existing.iter().filter_map(|p| p.cred_id_bytes().ok()).collect();
+    let mut handle = [0u8; 16];
+    rand::rng().fill_bytes(&mut handle);
+    let (challenge, state) = rp.rp().begin_registration(user, user, handle, &exclude).map_err(|e| rp_error(user, e))?;
+    let entry = AdminEnrollment { expires_at: env.now.saturating_add(PENDING_TTL_SECS), state };
+    let value = serde_json::to_vec(&entry).map_err(|e| FlowError::new(user, e.into()))?;
+    env.storage
+        .put(&crate::storage::StorageEntry { key: admin_enroll_key(mount, user), value })
+        .await
+        .map_err(|e| FlowError::new(user, e))?;
+    let challenge = serde_json::to_value(&challenge).map_err(|e| FlowError::new(user, e.into()))?;
+    Ok(Step::Data(challenge_data(challenge, &rp)))
+}
+
+/// `v2/mfa/admin/register/complete`: verify the attestation against the
+/// challenge `admin_register_begin` left (single use) and add the key.
+#[maybe_async::maybe_async]
+pub(crate) async fn admin_register_complete(
+    env: &Env<'_>,
+    mount: &str,
+    username: &str,
+    credential: &str,
+    label: &str,
+) -> FlowResult {
+    let user = username.trim();
+    let key = admin_enroll_key(mount, user);
+    let none = || FlowError::msg(user, "no enrollment is in progress for this user; start it again");
+    let entry = env.storage.get(&key).await.map_err(|e| FlowError::new(user, e))?.ok_or_else(none)?;
+    // Single use: the challenge is gone before the response is looked at.
+    env.storage.delete(&key).await.map_err(|e| FlowError::new(user, e))?;
+    let pending: AdminEnrollment = serde_json::from_slice(&entry.value).map_err(|e| FlowError::new(user, e.into()))?;
+    if env.now >= pending.expires_at {
+        return Err(FlowError::msg(user, "the enrollment expired; start it again"));
+    }
+    let label = bv_auth_audit::sso_users::normalize_fido2_label(label)
+        .map_err(|e| FlowError::new(user, RvError::ErrResponse(e)))?;
+    let rp = rp_for(env, user).await?;
+    let attestation: PublicKeyCredentialAttestation =
+        serde_json::from_str(credential).map_err(|_| FlowError::msg(user, "the security-key response is malformed"))?;
+    let passkey = rp
+        .rp()
+        .finish_registration(&attestation, &pending.state)
+        .map_err(|e| FlowError::new(user, RvError::ErrResponse(format!("security key enrollment failed: {e}"))))?;
+    let credential = SsoFido2Credential {
+        id: passkey.cred_id.clone(),
+        label,
+        created: chrono::Utc::now().to_rfc3339(),
+        last_used: String::new(),
+        passkey: serde_json::to_value(&passkey).map_err(|e| FlowError::new(user, e.into()))?,
+    };
+    let added = env.users.add_fido2_credential(mount, user, credential).await.map_err(|e| FlowError::new(user, e))?;
+    if !added {
+        return Err(FlowError::msg(user, "no such SSO user"));
+    }
+    log::warn!(
+        target: "security",
+        "sso mfa: an administrator registered a security key for a {mount} principal"
+    );
+    let mut data = Map::new();
+    data.insert("registered".into(), Value::Bool(true));
+    Ok(Step::Data(data))
+}

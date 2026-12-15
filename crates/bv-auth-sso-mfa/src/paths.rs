@@ -39,6 +39,8 @@ pub fn register(backend: &mut LogicalBackend, core: Arc<dyn VaultCtx>, mount: &s
     backend.paths.push(Arc::new(fido2_complete_path(this.clone())));
     backend.paths.push(Arc::new(register_begin_path(this.clone())));
     backend.paths.push(Arc::new(register_complete_path(this.clone())));
+    backend.paths.push(Arc::new(admin_register_begin_path(this.clone())));
+    backend.paths.push(Arc::new(admin_register_complete_path(this.clone())));
     backend.paths.push(Arc::new(config_path(this)));
     let mut unauth: Vec<String> = backend.unauth_paths.as_ref().clone();
     unauth.extend(MFA_UNAUTH_PATHS.iter().map(|p| p.to_string()));
@@ -106,6 +108,30 @@ fn register_complete_path(this: Arc<SsoMfaHandlers>) -> Path {
         },
         operations: [{op: Operation::Write, handler: this.handle_register_complete}],
         help: "Enroll the first security key of a pending SSO login; it must then sign through v2/mfa/fido2/*."
+    })
+}
+
+fn admin_register_begin_path(this: Arc<SsoMfaHandlers>) -> Path {
+    new_path!({
+        pattern: r"v2/mfa/admin/register/begin$",
+        fields: {
+            "username": { field_type: FieldType::Str, required: true, description: "The SSO user to register a security key for." }
+        },
+        operations: [{op: Operation::Write, handler: this.handle_admin_register_begin}],
+        help: "Administrator: get a FIDO2 registration challenge for an existing SSO user. ACL-gated, not an unauthenticated path."
+    })
+}
+
+fn admin_register_complete_path(this: Arc<SsoMfaHandlers>) -> Path {
+    new_path!({
+        pattern: r"v2/mfa/admin/register/complete$",
+        fields: {
+            "username": { field_type: FieldType::Str, required: true, description: "The SSO user to register a security key for." },
+            "credential": { field_type: FieldType::Str, required: true, description: "JSON-encoded PublicKeyCredentialAttestation." },
+            "label": { field_type: FieldType::Str, required: false, description: "Name for the key, shown to admins." }
+        },
+        operations: [{op: Operation::Write, handler: this.handle_admin_register_complete}],
+        help: "Administrator: finish registering a security key for an existing SSO user."
     })
 }
 
@@ -244,6 +270,37 @@ impl SsoMfaHandlers {
             flow::register_complete(&env, &field(req, "mfa_token"), &field(req, "credential"), &field(req, "label"))
                 .await;
         self.finish(req, "fido2-enroll", true, result).await
+    }
+
+    pub async fn handle_admin_register_begin(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let storage = mount_storage(req)?;
+        let users = self.users().await?;
+        let env = Env { storage: storage.as_ref(), users: &users, totp: None, now: flow::unix_now() };
+        let result = flow::admin_register_begin(&env, &self.mount, &field(req, "username")).await;
+        self.finish(req, "fido2-admin-enroll", false, result).await
+    }
+
+    pub async fn handle_admin_register_complete(
+        &self,
+        _backend: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let storage = mount_storage(req)?;
+        let users = self.users().await?;
+        let env = Env { storage: storage.as_ref(), users: &users, totp: None, now: flow::unix_now() };
+        let result = flow::admin_register_complete(
+            &env,
+            &self.mount,
+            &field(req, "username"),
+            &field(req, "credential"),
+            &field(req, "label"),
+        )
+        .await;
+        self.finish(req, "fido2-admin-enroll", false, result).await
     }
 
     pub async fn handle_config_read(

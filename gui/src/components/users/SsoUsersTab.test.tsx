@@ -369,4 +369,35 @@ describe("SsoUsersTab — multi-factor (T590)", () => {
       revokeFido2: [KEY.id],
     });
   });
+
+  it("lets an admin register a key for the user and shows it without saving", async () => {
+    let listed = { ...FELIPE, fido2_credentials: [] as unknown[] };
+    mockInvoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case "list_sso_users":
+          return Promise.resolve([listed]);
+        case "get_ns_assignment":
+          return Promise.resolve({ namespaces: [] });
+        case "sso_user_register_key":
+          listed = { ...FELIPE, fido2_credentials: [KEY] };
+          return Promise.resolve(null);
+        default:
+          return Promise.resolve(null);
+      }
+    });
+    renderWithProviders(<SsoUsersTab availableNamespaces={[]} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+
+    await userEvent.type(screen.getByLabelText("New key name (optional)"), "YubiKey");
+    await userEvent.click(screen.getByTestId("sso-register-key"));
+
+    await waitFor(() => expect(calls("sso_user_register_key")).toHaveLength(1));
+    expect(calls("sso_user_register_key")[0][1]).toEqual({
+      mount: "oidc/",
+      username: FELIPE.username,
+      label: "YubiKey",
+    });
+    expect(await screen.findByTestId(`sso-fido2-${KEY.id}`)).toHaveTextContent("desk key");
+    expect(calls("update_sso_user")).toHaveLength(0);
+  });
 });
