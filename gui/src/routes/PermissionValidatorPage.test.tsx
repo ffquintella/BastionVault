@@ -493,8 +493,8 @@ describe("PermissionValidatorPage", () => {
     expect(within(user).queryByText("bob")).not.toBeInTheDocument();
     fireEvent.change(user, { target: { value: "felipe@fgv.br" } });
     expect(screen.getByLabelText("Login role")).toHaveValue("staff");
-    // A machine is not modelled for an SSO login.
-    expect(screen.queryByLabelText("Machine (FerroGate)")).not.toBeInTheDocument();
+    // A machine is optional for an SSO login and defaults to none.
+    expect(screen.getByLabelText("Machine (FerroGate)")).toHaveValue("");
     fireEvent.click(screen.getByRole("button", { name: "Validate" }));
 
     await screen.findByText("Namespace (root)");
