@@ -265,6 +265,8 @@ pub fn run() {
             commands::sso_mfa::sso_mfa_fido2,
             commands::sso_mfa::sso_mfa_enroll,
             commands::sso_mfa::sso_user_register_key,
+            commands::sso_mfa::sso_mfa_rp_read,
+            commands::sso_mfa::sso_mfa_rp_write,
             commands::oidc::oidc_login_cancel,
             commands::oidc::oidc_test_complete,
             // Saved vault profiles (multi-vault chooser)

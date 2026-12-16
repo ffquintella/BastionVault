@@ -181,8 +181,8 @@ only to principals that have logged in once.
 
 * Setting MFA before a principal's first login (no record yet), as for
   policies.
-* GUI fields for the mount's relying party (`v2/mfa/config`); set it through
-  the API or CLI. SAML sign-in from the desktop app (it has none).
+* SAML sign-in from the desktop app (it has none). The mount's relying party
+  (`v2/mfa/config`) is set from the Edit SSO User dialog (T606).
 * A per-principal failure lockout across pending logins.
 * A CLI TOTP prompt for SSO logins (the CLI has no SSO login method).
 * Users enrolling or replacing keys outside a login.

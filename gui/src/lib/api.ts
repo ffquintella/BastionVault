@@ -1733,6 +1733,18 @@ export const ssoMfaEnroll = (mount: string, mfaToken: string, label: string) =>
 export const ssoUserRegisterKey = (mount: string, username: string, label: string) =>
   invoke<void>("sso_user_register_key", { mount, username, label });
 
+/** The mount's FIDO2 relying party (`v2/mfa/config`). */
+export interface SsoMfaRp {
+  rp_id: string;
+  rp_origin: string;
+  rp_name: string;
+}
+/** The mount's relying party, or null when none is configured yet. */
+export const ssoMfaRpRead = (mount: string) => invoke<SsoMfaRp | null>("sso_mfa_rp_read", { mount });
+/** Set the mount's relying party; security keys cannot be registered without one. */
+export const ssoMfaRpWrite = (mount: string, rpId: string, rpOrigin: string, rpName: string) =>
+  invoke<void>("sso_mfa_rp_write", { mount, rpId, rpOrigin, rpName });
+
 // Bridges the system browser to the vault's `oidc` auth backend.
 // Three-command shape matches the Cloud Storage Targets flow so the
 // frontend can shell-open the auth URL in the real browser between

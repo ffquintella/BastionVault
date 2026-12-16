@@ -185,6 +185,46 @@ pub async fn sso_user_register_key(
     Ok(())
 }
 
+/// The mount's FIDO2 relying party (`v2/mfa/config`), as the dialog edits it.
+#[derive(Debug, Serialize, Default)]
+pub struct SsoMfaRp {
+    pub rp_id: String,
+    pub rp_origin: String,
+    pub rp_name: String,
+}
+
+/// Read the mount's relying party; `None` when none is configured yet.
+#[tauri::command]
+pub async fn sso_mfa_rp_read(state: State<'_, AppState>, mount: String) -> CmdResult<Option<SsoMfaRp>> {
+    use bv_client::Operation;
+
+    let path = mfa_path(&mount, "config")?;
+    let data = crate::commands::make_request(&state, Operation::Read, path, None).await?.and_then(|r| r.data);
+    let Some(data) = data else { return Ok(None) };
+    let get = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    Ok(Some(SsoMfaRp { rp_id: get("rp_id"), rp_origin: get("rp_origin"), rp_name: get("rp_name") }))
+}
+
+/// Set the mount's relying party. The vault validates it (origin host must
+/// be `rp_id` or a subdomain of it); the call is ACL-gated.
+#[tauri::command]
+pub async fn sso_mfa_rp_write(
+    state: State<'_, AppState>,
+    mount: String,
+    rp_id: String,
+    rp_origin: String,
+    rp_name: String,
+) -> CmdResult<()> {
+    use bv_client::Operation;
+
+    let mut b = Map::new();
+    b.insert("rp_id".into(), Value::String(rp_id.trim().to_string()));
+    b.insert("rp_origin".into(), Value::String(rp_origin.trim().to_string()));
+    b.insert("rp_name".into(), Value::String(rp_name.trim().to_string()));
+    crate::commands::make_request(&state, Operation::Write, mfa_path(&mount, "config")?, Some(b)).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

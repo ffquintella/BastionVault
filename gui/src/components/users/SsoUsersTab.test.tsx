@@ -378,6 +378,8 @@ describe("SsoUsersTab — multi-factor (T590)", () => {
           return Promise.resolve([listed]);
         case "get_ns_assignment":
           return Promise.resolve({ namespaces: [] });
+        case "sso_mfa_rp_read":
+          return Promise.resolve({ rp_id: "vault.example.com", rp_origin: "https://vault.example.com", rp_name: "" });
         case "sso_user_register_key":
           listed = { ...FELIPE, fido2_credentials: [KEY] };
           return Promise.resolve(null);
@@ -399,5 +401,42 @@ describe("SsoUsersTab — multi-factor (T590)", () => {
     });
     expect(await screen.findByTestId(`sso-fido2-${KEY.id}`)).toHaveTextContent("desk key");
     expect(calls("update_sso_user")).toHaveLength(0);
+  });
+  it("asks for the relying party when the mount has none, and registers keys only after it is saved", async () => {
+    let rp: unknown = null;
+    mockInvoke.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case "list_sso_users":
+          return Promise.resolve([FELIPE]);
+        case "get_ns_assignment":
+          return Promise.resolve({ namespaces: [] });
+        case "sso_mfa_rp_read":
+          return Promise.resolve(rp);
+        case "sso_mfa_rp_write":
+          rp = { rp_id: "vault.example.com", rp_origin: "https://vault.example.com", rp_name: "" };
+          return Promise.resolve(null);
+        default:
+          return Promise.resolve(null);
+      }
+    });
+    renderWithProviders(<SsoUsersTab availableNamespaces={[]} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Edit" }));
+
+    expect(await screen.findByTestId("sso-rp-form")).toBeInTheDocument();
+    expect(screen.getByTestId("sso-register-key")).toBeDisabled();
+
+    await userEvent.type(screen.getByLabelText("Relying party ID"), "vault.example.com");
+    await userEvent.type(screen.getByLabelText("Origin"), "https://vault.example.com");
+    await userEvent.click(screen.getByTestId("sso-rp-save"));
+
+    await waitFor(() => expect(calls("sso_mfa_rp_write")).toHaveLength(1));
+    expect(calls("sso_mfa_rp_write")[0][1]).toEqual({
+      mount: "oidc/",
+      rpId: "vault.example.com",
+      rpOrigin: "https://vault.example.com",
+      rpName: "",
+    });
+    await waitFor(() => expect(screen.queryByTestId("sso-rp-form")).not.toBeInTheDocument());
+    expect(screen.getByTestId("sso-register-key")).toBeEnabled();
   });
 });

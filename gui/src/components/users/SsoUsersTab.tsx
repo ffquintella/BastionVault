@@ -98,6 +98,10 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
   const [totpKey, setTotpKey] = useState("");
   const [revoked, setRevoked] = useState<string[]>([]);
   const [keyLabel, setKeyLabel] = useState("");
+  /** The mount's relying party: undefined while loading, null when none is set. */
+  const [rp, setRp] = useState<api.SsoMfaRp | null | undefined>(undefined);
+  const [rpForm, setRpForm] = useState({ id: "", origin: "", name: "" });
+  const [savingRp, setSavingRp] = useState(false);
   const [registering, setRegistering] = useState(false);
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
 
@@ -154,7 +158,32 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
     setTotpKey(u.totp_key ?? "");
     setRevoked([]);
     setKeyLabel("");
+    setRp(undefined);
+    setRpForm({ id: "", origin: "", name: "" });
     setEditing(u);
+    try {
+      const cfg = await api.ssoMfaRpRead(u.mount);
+      setRp(cfg);
+      if (cfg) setRpForm({ id: cfg.rp_id, origin: cfg.rp_origin, name: cfg.rp_name });
+    } catch (e) {
+      setRp(null);
+      toast("error", `Could not read the FIDO2 relying party: ${extractError(e)}`);
+    }
+  }
+
+  /** Save the mount's relying party; registering keys needs one. */
+  async function handleSaveRp() {
+    if (!editing) return;
+    setSavingRp(true);
+    try {
+      await api.ssoMfaRpWrite(editing.mount, rpForm.id, rpForm.origin, rpForm.name);
+      setRp(await api.ssoMfaRpRead(editing.mount));
+      toast("success", "FIDO2 relying party saved");
+    } catch (e) {
+      toast("error", extractError(e));
+    } finally {
+      setSavingRp(false);
+    }
   }
 
   /** Register a key for the user now; it takes effect immediately, not on Save. */
@@ -175,6 +204,8 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
       setRegistering(false);
     }
   }
+
+  const rpMissing = rp === null;
 
   function toggleRevoked(id: string) {
     setRevoked((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]));
@@ -458,6 +489,46 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
                     })}
                   </ul>
                 )}
+                {rpMissing && (
+                  <div className="space-y-2 rounded border border-[var(--color-border)] p-3" data-testid="sso-rp-form">
+                    <p className="text-xs text-[var(--color-text-muted)]">
+                      This mount has no FIDO2 relying party yet, so no security key can be registered.
+                      Set it once for the mount: the ID is the domain users reach the vault on, and the
+                      origin is its full address (its host must be the ID or a subdomain of it).
+                    </p>
+                    <div className="grid grid-cols-2 gap-3">
+                      <Input
+                        label="Relying party ID"
+                        value={rpForm.id}
+                        onChange={(e) => setRpForm({ ...rpForm, id: e.target.value })}
+                        placeholder="e.g. vault.example.com"
+                      />
+                      <Input
+                        label="Origin"
+                        value={rpForm.origin}
+                        onChange={(e) => setRpForm({ ...rpForm, origin: e.target.value })}
+                        placeholder="e.g. https://vault.example.com"
+                      />
+                      <div className="col-span-2">
+                        <Input
+                          label="Display name (optional)"
+                          value={rpForm.name}
+                          onChange={(e) => setRpForm({ ...rpForm, name: e.target.value })}
+                          placeholder="BastionVault"
+                        />
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      onClick={handleSaveRp}
+                      loading={savingRp}
+                      disabled={!rpForm.id.trim() || !rpForm.origin.trim()}
+                      data-testid="sso-rp-save"
+                    >
+                      Save relying party
+                    </Button>
+                  </div>
+                )}
                 <div className="flex items-end gap-2">
                   <div className="min-w-0 flex-1">
                     <Input
@@ -468,7 +539,13 @@ export function SsoUsersTab({ availableNamespaces }: { availableNamespaces: stri
                       maxLength={64}
                     />
                   </div>
-                  <Button size="sm" onClick={handleRegisterKey} loading={registering} data-testid="sso-register-key">
+                  <Button
+                    size="sm"
+                    onClick={handleRegisterKey}
+                    loading={registering}
+                    disabled={rpMissing}
+                    data-testid="sso-register-key"
+                  >
                     {(editing.fido2_credentials ?? []).length === 0 ? "Register Security Key" : "Register Another Key"}
                   </Button>
                 </div>

@@ -647,6 +647,10 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### SSO users: security keys
+
+- **Set the SSO mount's FIDO2 relying party from the Edit SSO User dialog, so registering a security key no longer fails with "this mount has no FIDO2 relying party configured"** (T606, S125, S123) -- When the mount has none, the dialog's Security keys section asks for the relying party ID, origin and display name (written to `v2/mfa/config`) and keeps Register Security Key disabled until it is saved.
+
 #### Policy test Helper
 
 - **The policy test Helper no longer proposes `deny` for `list` on paths where the built-in `default` and namespace policies already grant it** (T605, S26)
