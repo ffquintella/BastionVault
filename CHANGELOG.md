@@ -653,6 +653,7 @@ EXAMPLE ENTRY:
 
 #### SSO users: security keys
 
+- **Require the security key at SSO login for any user who has one enrolled** (T609, S125) -- An OIDC/SAML user with a YubiKey registered but the admin "MFA required" switch off was issued a token straight from the callback, never asked for the key. An enrolled security key now always requires verification; if the mount has no FIDO2 relying party the login is refused rather than skipped.
 - **Stop the Edit SSO User dialog from showing "HTTP 404" when the mount has no FIDO2 relying party yet** (T608, S125) -- Over HTTP an unset `v2/mfa/config` reads as a bare 404, which the dialog reported as an error toast instead of opening the relying party form. A plain 404 now means "not configured"; a "mount not found" 404 is still an error.
 - **Set the SSO mount's FIDO2 relying party from the Edit SSO User dialog, so registering a security key no longer fails with "this mount has no FIDO2 relying party configured"** (T606, S125, S123) -- When the mount has none, the dialog's Security keys section asks for the relying party ID, origin and display name (written to `v2/mfa/config`) and keeps Register Security Key disabled until it is saved.
 

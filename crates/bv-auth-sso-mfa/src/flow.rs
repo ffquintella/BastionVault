@@ -131,7 +131,7 @@ pub(crate) async fn begin(
             "{mount}: the SSO user's MFA settings could not be read, so no token is issued: {e}"
         ))
     })?;
-    if !settings.required {
+    if !settings.is_required() {
         return Ok(None);
     }
     let rp = MfaRpConfig::load(env.storage).await?;
