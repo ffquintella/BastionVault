@@ -86,6 +86,7 @@ With hiqlite, a BastionVault cluster **is** the Raft cluster. Each vault node em
   `sys/cluster/remove-node`.
 - `POST /v1/sys/cluster/leave` -- graceful cluster exit. ACL-gated on `sys/cluster/leave`.
 - `POST /v1/sys/cluster/failover` -- force an election. ACL-gated on `sys/cluster/failover`.
+- `POST /v2/sys/cluster/transfer-leader` -- hand leadership to the voter named in the body (`{"node_id": N}`); v2 only. Must run on the leader; the target must be another voter. ACL-gated on `sys/cluster/transfer-leader`. CLI: `bvault cluster transfer-leader --node-id N` (T607).
 
 **Phase 2 -- Client SDK** (`src/api/sys.rs`):
 - `cluster_status()` method for SDK-based cluster queries.
@@ -369,6 +370,7 @@ Expose cluster state through the existing `/v1/sys/health` and new `/v1/sys/clus
 | `bvault cluster leave` | Gracefully remove this node | `client.shutdown()` + config update |
 | `bvault cluster remove-node <id>` | Remove a failed node | Raft membership change via openraft |
 | `bvault cluster failover` | Trigger leader step-down | Raft leadership transfer |
+| `bvault cluster transfer-leader --node-id N` | Hand leadership to a named voter | `Client::transfer_leadership(N)` after checking N is another voter |
 | `bvault cluster recover` | Recover from quorum loss | Force new cluster from surviving nodes |
 
 ### Migration from Existing Backends (Phase 5)

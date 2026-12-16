@@ -1313,6 +1313,14 @@ LIST /v2/sys/mcp/tokens/x -> 405 | allow: DELETE | content-length: 0 ||
 PATCH /v2/sys/mcp/tokens/x -> 405 | allow: DELETE | content-length: 0 || 
 HEAD /v2/sys/mcp/tokens/x -> 405 | allow: DELETE | content-length: 0 || 
 OPTIONS /v2/sys/mcp/tokens/x -> 405 | allow: DELETE | content-length: 0 || 
+GET /v2/sys/cluster/transfer-leader -> 405 | allow: POST | content-length: 0 || 
+POST /v2/sys/cluster/transfer-leader -> 403 | content-length: 30 | content-type: application/json || {"error":"Permission denied."}
+PUT /v2/sys/cluster/transfer-leader -> 405 | allow: POST | content-length: 0 || 
+DELETE /v2/sys/cluster/transfer-leader -> 405 | allow: POST | content-length: 0 || 
+LIST /v2/sys/cluster/transfer-leader -> 405 | allow: POST | content-length: 0 || 
+PATCH /v2/sys/cluster/transfer-leader -> 405 | allow: POST | content-length: 0 || 
+HEAD /v2/sys/cluster/transfer-leader -> 405 | allow: POST | content-length: 0 || 
+OPTIONS /v2/sys/cluster/transfer-leader -> 405 | allow: POST | content-length: 0 || 
 GET /v2/sys/batch -> 405 | allow: POST | content-length: 0 || 
 POST /v2/sys/batch -> 400 | content-length: 18 | content-type: text/plain; charset=utf-8 || Content type error
 PUT /v2/sys/batch -> 405 | allow: POST | content-length: 0 || 

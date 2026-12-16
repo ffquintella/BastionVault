@@ -338,6 +338,8 @@ pub(crate) const SHARED: &[ResourceSpec] = &[
 
 /// Served under `/v2/sys` only, after [`SHARED`].
 pub(crate) const V2_ONLY: &[ResourceSpec] = &[
+    // Hand leadership to a named voter (new route, so v2 only; v1 is frozen).
+    resource!("/cluster/transfer-leader" => [route!(privileged SysClusterTransferLeader: Post => sys_cluster_transfer_leader_request_handler)]),
     // The body-size limit is enforced by the per-route `JsonConfig`; when
     // `Config` is not available (tests without a loaded config) the default
     // 32 MiB plus the handler-level operation-count check applies.

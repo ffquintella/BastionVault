@@ -28,6 +28,7 @@ pub mod cluster_leave;
 pub mod cluster_members;
 pub mod cluster_remove_node;
 pub mod cluster_status;
+pub mod cluster_transfer_leader;
 pub mod delete;
 #[cfg(any(unix, windows))]
 pub mod ferrogate;

@@ -5087,6 +5087,7 @@ spelling out:
 | `POST /v1/sys/cluster/remove-node` | `sys/cluster/remove-node` | `create`/`update` |
 | `POST /v1/sys/cluster/leave` | `sys/cluster/leave` | `create`/`update` |
 | `POST /v1/sys/cluster/failover` | `sys/cluster/failover` | `create`/`update` |
+| `POST /v2/sys/cluster/transfer-leader` | `sys/cluster/transfer-leader` | `create`/`update` |
 | `GET`/`POST` `/v1/sys/plugins…` | `sys/plugins…` | per method |
 | `GET`/`PUT`/`DELETE` `/v2/sys/plugins/{name}/grants/credential-provider` | `sys/plugins/{name}/grants/credential-provider` | `read` / `update` / `delete` |
 | `GET`/`PUT`/`DELETE` `/v2/sys/plugins/{name}/grants/sql-gate` | `sys/plugins/{name}/grants/sql-gate` | `read` / `update` / `delete` |

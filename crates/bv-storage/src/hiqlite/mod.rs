@@ -868,30 +868,57 @@ impl HiqliteBackend {
     /// because a target whose log is behind ignores the transfer. A transfer
     /// that did not move leadership is an error, never a silent success.
     pub async fn trigger_failover(&self) -> Result<(), RvError> {
+        self.transfer_leadership(None).await
+    }
+
+    /// Hand leadership to the voter `target`, or to the best follower when
+    /// `target` is `None`. Must be called on the leader.
+    ///
+    /// A named target is validated against the live membership first: it must
+    /// be a voter other than this node, so a learner, a removed node or a typo
+    /// is refused with a message instead of being sent to Raft. The transfer
+    /// itself is a request: a target that is unreachable or whose log is
+    /// behind ignores it, and that is reported as an error.
+    pub async fn transfer_leadership(&self, target: Option<u64>) -> Result<(), RvError> {
         let metrics = self.client.metrics_db().await.map_err(map_hiqlite_error)?;
         let leader_id = metrics.current_leader.ok_or(RvError::ErrClusterNoLeader)?;
         if leader_id != self.node_id {
             return Err(RvError::ErrCluster(format!(
-                "this node ({}) is not the leader ({leader_id}); run failover against the leader",
+                "this node ({}) is not the leader ({leader_id}); run this against the leader",
                 self.node_id
             )));
         }
 
-        let matched = |id: &u64| {
-            metrics.replication.as_ref().and_then(|r| r.get(id)).and_then(|log| log.as_ref()).map(|log| log.index)
+        let voters: Vec<u64> = metrics.membership_config.voter_ids().collect();
+        let target = match target {
+            Some(requested) => {
+                check_transfer_target(leader_id, &voters, requested)?;
+                requested
+            }
+            None => {
+                let matched = |id: &u64| {
+                    metrics
+                        .replication
+                        .as_ref()
+                        .and_then(|r| r.get(id))
+                        .and_then(|log| log.as_ref())
+                        .map(|log| log.index)
+                };
+                voters
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != leader_id)
+                    .max_by_key(|id| (matched(id), std::cmp::Reverse(*id)))
+                    .ok_or_else(|| {
+                        RvError::ErrCluster("no follower voter available to take over leadership".to_string())
+                    })?
+            }
         };
-        let target = metrics
-            .membership_config
-            .voter_ids()
-            .filter(|id| *id != leader_id)
-            .max_by_key(|id| (matched(id), std::cmp::Reverse(*id)))
-            .ok_or_else(|| RvError::ErrCluster("no follower voter available to take over leadership".to_string()))?;
 
         let members = self.client.transfer_leadership(target).await.map_err(map_hiqlite_error)?;
         if members.sqlite.leader == Some(self.node_id) {
             return Err(RvError::ErrCluster(format!(
-                "failover: leadership did not move to node {target}; its log is most likely behind, or it is \
-                 unreachable"
+                "leadership did not move to node {target}; its log is most likely behind, or it is unreachable"
             )));
         }
         Ok(())
@@ -972,8 +999,32 @@ impl Drop for HiqliteBackend {
     }
 }
 
+/// Refuse a leadership-transfer target that cannot take over: this node
+/// itself, or anything that is not a current voter (a learner, a node that
+/// was removed, an id that never existed).
+fn check_transfer_target(leader_id: u64, voters: &[u64], target: u64) -> Result<(), RvError> {
+    if target == leader_id {
+        return Err(RvError::ErrCluster(format!("node {target} is already the leader")));
+    }
+    if !voters.contains(&target) {
+        return Err(RvError::ErrCluster(format!(
+            "node {target} is not a voting member of the cluster (voters: {voters:?})"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "storage_hiqlite"))]
 mod test {
+    #[test]
+    fn transfer_target_must_be_another_voter() {
+        use super::check_transfer_target;
+        assert!(check_transfer_target(1, &[1, 2, 3], 2).is_ok());
+        assert!(check_transfer_target(1, &[1, 2, 3], 1).is_err(), "the leader cannot be its own target");
+        assert!(check_transfer_target(1, &[1, 2, 3], 9).is_err(), "unknown or learner ids are refused");
+        assert!(check_transfer_target(1, &[1], 2).is_err());
+    }
+
     use std::{collections::HashMap, env, fs};
 
     use serde_json::Value;

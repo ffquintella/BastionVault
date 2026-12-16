@@ -259,6 +259,7 @@ DELETE /v2/sys/mcp/apps/{name}/machine-waiver [routed] -> sys/mcp/apps/{name}/ma
 LIST   /v2/sys/mcp/tokens [routed] -> sys/mcp/tokens
 GET    /v2/sys/mcp/tokens [routed] -> sys/mcp/tokens
 DELETE /v2/sys/mcp/tokens/{accessor} [routed] -> sys/mcp/tokens/{accessor}
+POST   /v2/sys/cluster/transfer-leader [privileged] write sys/cluster/transfer-leader (SysClusterTransferLeader; denial not audited)
 POST   /v2/sys/batch [dispatch] -- carries caller-chosen logical operations; each is judged by pre_route on its own path through Core::handle_request
 GET    /v2/sys/audit-retention [routed] -> sys/audit-retention
 POST   /v2/sys/audit-retention [routed] -> sys/audit-retention

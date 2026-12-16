@@ -2088,6 +2088,8 @@ sys_route! {
     SysClusterLeave { op: Write, path: "sys/cluster/leave", body: NoBody, denial: NotRecorded }
     /// `POST /v{1,2}/sys/cluster/failover` — hand leadership away.
     SysClusterFailover { op: Write, path: "sys/cluster/failover", body: NoBody, denial: NotRecorded }
+    /// `POST /v2/sys/cluster/transfer-leader` — hand leadership to a named voter.
+    SysClusterTransferLeader { op: Write, path: "sys/cluster/transfer-leader", body: WithBody, denial: NotRecorded }
     /// `POST /v{1,2}/sys/backup` — full BVBK backup stream.
     SysBackup { op: Write, path: "sys/backup", body: NoBody, denial: NotRecorded }
     /// `POST /v{1,2}/sys/restore` — overwrite storage from a BVBK backup.
@@ -2143,6 +2145,25 @@ async fn sys_cluster_failover_request_handler(
     _core: web::Data<Arc<Core>>,
 ) -> Result<HttpResponse, HttpError> {
     if let Some(result) = crate::storage::cluster::failover(_core.physical().as_ref()).await {
+        result?;
+        return Ok(response_ok(None, None));
+    }
+
+    Ok(response_error(StatusCode::BAD_REQUEST, "cluster operations require hiqlite storage backend"))
+}
+
+async fn sys_cluster_transfer_leader_request_handler(
+    authz: Authorized<SysClusterTransferLeader>,
+    _core: web::Data<Arc<Core>>,
+) -> Result<HttpResponse, HttpError> {
+    #[derive(Deserialize)]
+    struct TransferLeaderRequest {
+        node_id: u64,
+    }
+
+    let payload = serde_json::from_slice::<TransferLeaderRequest>(&authz.into_body())?;
+
+    if let Some(result) = crate::storage::cluster::transfer_leader(_core.physical().as_ref(), payload.node_id).await {
         result?;
         return Ok(response_ok(None, None));
     }
@@ -6597,5 +6618,34 @@ mod seal_bootstrap_window_tests {
         let status = crate::transport::ResponseError::error_response(&err).status();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(!core.inited().await.unwrap(), "a refused init must not write anything");
+    }
+}
+
+#[cfg(test)]
+mod cluster_transfer_leader_route_tests {
+    //! `POST /v2/sys/cluster/transfer-leader` is a privileged route, registered under `V2_ONLY`.
+
+    use serde_json::json;
+
+    use crate::test_utils::TestHttpServer;
+
+    const ANON: Option<&str> = Some("");
+
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn transfer_leader_is_privileged_and_v2_only() {
+        let mut server = TestHttpServer::new("test_sys_cluster_transfer_leader", true).await;
+        server.token = server.root_token.clone();
+        let root = server.root_token.clone();
+        let body = json!({ "node_id": 2 }).as_object().cloned();
+
+        server.url_prefix = server.url_prefix.replace("/v1", "/v2");
+
+        // No credential, no transfer.
+        let (status, resp) = server.request("POST", "sys/cluster/transfer-leader", body.clone(), ANON, None).unwrap();
+        assert_eq!(status, 403, "an anonymous caller must be refused: {resp:?}");
+
+        // An authorised caller on a non-clustered backend gets a clear refusal.
+        let (status, resp) = server.request("POST", "sys/cluster/transfer-leader", body, Some(&root), None).unwrap();
+        assert_eq!(status, 400, "{resp:?}");
     }
 }

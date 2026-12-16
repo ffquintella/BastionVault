@@ -154,6 +154,21 @@ pub async fn failover(backend: &dyn Backend) -> Option<Result<(), RvError>> {
     }
 }
 
+/// Ask the Raft engine to hand leadership to the voter `target`. `None` when
+/// not clustered.
+pub async fn transfer_leader(backend: &dyn Backend, target: u64) -> Option<Result<(), RvError>> {
+    #[cfg(all(not(feature = "sync_handler"), feature = "storage_hiqlite"))]
+    {
+        let cluster = cluster_backend(backend)?;
+        return Some(cluster.transfer_leadership(Some(target)).await);
+    }
+    #[cfg(not(all(not(feature = "sync_handler"), feature = "storage_hiqlite")))]
+    {
+        let _ = (backend, target);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

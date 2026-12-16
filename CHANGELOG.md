@@ -63,6 +63,10 @@ EXAMPLE ENTRY:
 
 ### Added
 
+#### Cluster: leadership transfer
+
+- **Hand cluster leadership to a node you name with `bvault cluster transfer-leader --node-id N`** (T607, S16) -- Unlike `cluster failover`, which lets the cluster pick the follower with the most replicated log, this moves leadership to the node you choose, e.g. before maintenance on the leader. Run it against the current leader with the new `POST /v2/sys/cluster/transfer-leader` (`sys/cluster/transfer-leader`, body `{"node_id": N}`, v2 only). The target must be another voting member: the leader itself, a learner, a removed node or an unknown id is refused with a clear message, and a transfer the target ignored (unreachable, log behind) fails instead of reporting success.
+
 #### MCP: permission validation
 
 - **Let a paired AI assistant validate what a user's, AppRole role's or SSO principal's login would get, only when you grant it and only if your own sign-in may run the Permission Validator** (T604, S26, S124)

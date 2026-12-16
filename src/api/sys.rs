@@ -181,6 +181,14 @@ impl Sys<'_> {
         self.request_write(format!("{}/sys/cluster/failover", self.api_prefix()), None)
     }
 
+    /// `POST /v2/sys/cluster/transfer-leader`: hand leadership to the voter
+    /// `node_id`. The route exists under `/v2` only, whatever the client's
+    /// version.
+    pub fn cluster_transfer_leader(&self, node_id: u64) -> Result<HttpResponse, RvError> {
+        let data = serde_json::json!({ "node_id": node_id });
+        self.request_write("/v2/sys/cluster/transfer-leader".to_string(), data.as_object().cloned())
+    }
+
     pub fn seal(&self) -> Result<HttpResponse, RvError> {
         self.request_put(format!("{}/sys/seal", self.api_prefix()), None)
     }

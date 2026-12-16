@@ -335,6 +335,35 @@ mod ha_tests {
     }
 
     // ──────────────────────────────────────────────────────────────────────
+    // Test 3b: Leadership transfer to a named node
+    // ──────────────────────────────────────────────────────────────────────
+
+    #[serial]
+    #[tokio::test]
+    async fn test_leader_transfer_to_named_node() {
+        if !should_run() {
+            eprintln!("Skipping HA test (set CARGO_TEST_HIQLITE=1 to enable)");
+            return;
+        }
+
+        let cluster = TestCluster::new("transfer_named").await;
+
+        let old_leader_id = cluster.find_leader().await.expect("No leader");
+        let followers = cluster.find_followers().await;
+        let target = *followers.iter().max().expect("No followers found");
+
+        // Refused before reaching Raft: the leader itself, and an unknown id.
+        assert!(cluster.node(old_leader_id).transfer_leadership(Some(old_leader_id as u64)).await.is_err());
+        assert!(cluster.node(old_leader_id).transfer_leadership(Some(9999)).await.is_err());
+        assert_eq!(cluster.find_leader().await, Some(old_leader_id), "a refused transfer must not move leadership");
+
+        cluster.node(old_leader_id).transfer_leadership(Some(target as u64)).await.unwrap();
+
+        let new_leader_id = cluster.wait_for_leader(10).await.expect("No leader after transfer");
+        assert_eq!(new_leader_id, target, "leadership must land on the named node");
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
     // Test 4: Follower restart without data loss
     // ──────────────────────────────────────────────────────────────────────
 

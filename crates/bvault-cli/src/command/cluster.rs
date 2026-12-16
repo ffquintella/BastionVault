@@ -3,7 +3,7 @@ use sysexits::ExitCode;
 
 use super::{
     cluster_discover, cluster_failover, cluster_health, cluster_leader, cluster_leave, cluster_members,
-    cluster_remove_node, cluster_status,
+    cluster_remove_node, cluster_status, cluster_transfer_leader,
 };
 use crate::{command::CommandExecutor, EXIT_CODE_INSUFFICIENT_PARAMS};
 
@@ -43,6 +43,10 @@ Remove a failed node from the cluster:
 
   $ bvault cluster remove-node --node-id 3
 
+Hand leadership to a specific node (run against the current leader):
+
+  $ bvault cluster transfer-leader --node-id 2
+
 Gracefully leave the cluster and shut down this node:
 
   $ bvault cluster leave"#
@@ -59,6 +63,8 @@ pub enum Commands {
     Members(cluster_members::ClusterMembers),
     Leave(cluster_leave::ClusterLeave),
     Failover(cluster_failover::ClusterFailover),
+    #[command(name = "transfer-leader")]
+    TransferLeader(cluster_transfer_leader::ClusterTransferLeader),
     #[command(name = "remove-node")]
     RemoveNode(cluster_remove_node::ClusterRemoveNode),
     Discover(cluster_discover::ClusterDiscover),
@@ -73,6 +79,7 @@ impl Commands {
             Commands::Members(members) => members.execute(),
             Commands::Leave(leave) => leave.execute(),
             Commands::Failover(failover) => failover.execute(),
+            Commands::TransferLeader(transfer) => transfer.execute(),
             Commands::RemoveNode(remove_node) => remove_node.execute(),
             Commands::Discover(discover) => discover.execute(),
             Commands::Health(health) => health.execute(),
