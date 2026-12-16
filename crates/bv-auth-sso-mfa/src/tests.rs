@@ -438,28 +438,16 @@ fn a_totp_misconfiguration_refuses_without_counting() {
 
 // ── FIDO2 ──────────────────────────────────────────────────────────────
 
-/// Regression: an enrolled security key made no difference while the admin
-/// `mfa_required` switch was off, so an SSO user with a YubiKey got a token
-/// from the callback without ever being asked for it.
+/// The admin `mfa_required` switch alone decides whether an SSO login owes a
+/// second factor: a registered key with the switch off does not gate the login.
 #[test]
-fn an_enrolled_security_key_is_required_even_when_the_admin_switch_is_off() {
+fn an_enrolled_security_key_does_not_gate_the_login_while_the_admin_switch_is_off() {
     let w = World::new().with_user().require().with_rp();
     enroll_directly(&w, &SoftKey::new(7), 3);
     let w = w.edit(SsoUserEdit { mfa_required: Some(false), ..Default::default() });
     assert!(!w.record().mfa_required && !w.record().fido2_credentials.is_empty());
-    let d = w.begin(NOW).unwrap().expect("a token must not be issued without the key");
-    assert_eq!(d["mfa_required"], json!(true));
-    assert_eq!(d["factors"], json!(["fido2"]));
-    assert_eq!(w.pending_count(), 1);
-}
-
-#[test]
-fn an_enrolled_security_key_without_a_relying_party_refuses_instead_of_skipping() {
-    let w = World::new().with_user().require().with_rp();
-    enroll_directly(&w, &SoftKey::new(7), 3);
-    let w = w.edit(SsoUserEdit { mfa_required: Some(false), ..Default::default() });
-    w.mount.map.lock().unwrap().remove(crate::config::MFA_CONFIG_KEY);
-    assert!(w.begin(NOW).is_err(), "no token without a verifiable key");
+    assert!(w.begin(NOW).unwrap().is_none());
+    assert_eq!(w.pending_count(), 0);
 }
 
 #[test]

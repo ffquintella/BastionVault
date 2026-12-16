@@ -172,14 +172,6 @@ pub struct SsoMfaSettings {
 }
 
 impl SsoMfaSettings {
-    /// A second factor is owed at login: the admin switch is on, or the
-    /// principal has a security key enrolled. An enrolled key is never
-    /// optional, so turning the switch off (or never turning it on) cannot
-    /// let a login past a key the user has registered.
-    pub fn is_required(&self) -> bool {
-        self.required || !self.fido2_credentials.is_empty()
-    }
-
     /// Required, with nothing to verify: the principal may only enroll a
     /// security key, and must then still sign with it.
     pub fn needs_enrollment(&self) -> bool {

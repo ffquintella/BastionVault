@@ -297,8 +297,8 @@ Next-up list recorded before the migration, in its order:
   - note: new ACL-gated `v2/mfa/admin/register/{begin,complete}` on every OIDC/SAML mount, for an existing directory record whether or not MFA is required or a TOTP key is bound; the challenge is single use and expires in 5 minutes, existing keys are excluded, 16 keys per user. GUI: name field and Register Security Key button in the dialog's Security keys list; takes effect at once, not on Save. Verified by flow tests (software authenticator) and a GUI test; not run against a hardware key.
 - [x] T606 Let an admin set the SSO mount's FIDO2 relying party from the Edit SSO User dialog, so registering a security key no longer fails with "no FIDO2 relying party" (S125, S123)
 - [x] T608 Stop the Edit SSO User dialog from reporting "HTTP 404" when the mount has no FIDO2 relying party yet (S125)
-- [x] T609 Require the security key at SSO login for any user who has one enrolled, whatever the admin MFA switch says (S125)
-  - note: `SsoMfaSettings::is_required()` = admin switch OR a FIDO2 credential on record; the callback's `begin` now uses it, so a user with a key can no longer get a token without it. A key with no relying party on the mount refuses the login. A TOTP binding alone still does not require MFA.
+- [-] T609 Require the security key at SSO login for any user who has one enrolled, whatever the admin MFA switch says (S125)
+  - note: abandoned on 2026-12-16: the maintainer restored the earlier rule, an SSO user is asked for the security key only when "MFA required" is set; an enrolled key with the switch off does not gate the login. `is_required()` was removed.
 - [x] T602 Let identity user groups contain SSO (OIDC/SAML) users and apply their policies at SSO login (S125)
   - note: member form `sso:<mount>:<username>`; `sso_token_policies` takes the token's namespace and expands `GroupKind::User` groups on login and renewal; GUI Groups page lists SSO directory users
 - [x] T603 Let the Permission Validator add an optional FerroGate machine to an SSO user (S124)

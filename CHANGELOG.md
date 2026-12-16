@@ -653,7 +653,6 @@ EXAMPLE ENTRY:
 
 #### SSO users: security keys
 
-- **Require the security key at SSO login for any user who has one enrolled** (T609, S125) -- An OIDC/SAML user with a YubiKey registered but the admin "MFA required" switch off was issued a token straight from the callback, never asked for the key. An enrolled security key now always requires verification; if the mount has no FIDO2 relying party the login is refused rather than skipped.
 - **Stop the Edit SSO User dialog from showing "HTTP 404" when the mount has no FIDO2 relying party yet** (T608, S125) -- Over HTTP an unset `v2/mfa/config` reads as a bare 404, which the dialog reported as an error toast instead of opening the relying party form. A plain 404 now means "not configured"; a "mount not found" 404 is still an error.
 - **Set the SSO mount's FIDO2 relying party from the Edit SSO User dialog, so registering a security key no longer fails with "this mount has no FIDO2 relying party configured"** (T606, S125, S123) -- When the mount has none, the dialog's Security keys section asks for the relying party ID, origin and display name (written to `v2/mfa/config`) and keeps Register Security Key disabled until it is saved.
 
@@ -1154,6 +1153,8 @@ EXAMPLE ENTRY:
 
 ### Abandoned
 
+- Abandon requiring the security key at SSO login for a user who has one enrolled while the admin MFA switch is off: the maintainer decided on 2026-12-16 to restore the earlier rule, the key is required only when "MFA required" is set on the SSO user (T609, S125)
+  -- An OIDC/SAML user with a registered YubiKey and "MFA required" unchecked gets a token from the callback without being asked for the key, as before T609. (T609)
 - Abandon the Kubernetes integration (`kubernetes` auth backend, CSI driver, agent injector): the maintainer decided on 2026-12-14 that it will not be built (T74, S22)
   -- Nothing changes in the product: no Kubernetes auth method, CSI provider or injector ships, and `features/kubernetes-integration.md` stays as the record of what was designed. (T74)
 - Abandon keying userpass identity by the mount a user logs in through: the maintainer decided on 2026-11-18 to keep T500's model, one username is one principal across all userpass mounts, because a path-keyed alias does not survive `sys/remount`, a per-mount token `mount_path` would make step-up and connect-MFA refuse those users and could leave an assigned user unrestricted, and the user groups, namespace assignments, notifications, default accounts and SSH keys stay keyed by bare username (T521, S47, S61)
