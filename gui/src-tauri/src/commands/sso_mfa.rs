@@ -193,13 +193,25 @@ pub struct SsoMfaRp {
     pub rp_name: String,
 }
 
+/// `true` for the bare 404 a read of an unset `v2/mfa/config` returns over
+/// HTTP. A 404 that says the *mount* is missing is a real error, not "unset".
+fn is_rp_not_configured(msg: &str) -> bool {
+    (msg.contains("HTTP 404") || msg.contains("404 (no body)")) && !msg.to_lowercase().contains("mount not found")
+}
+
 /// Read the mount's relying party; `None` when none is configured yet.
 #[tauri::command]
 pub async fn sso_mfa_rp_read(state: State<'_, AppState>, mount: String) -> CmdResult<Option<SsoMfaRp>> {
     use bv_client::Operation;
 
     let path = mfa_path(&mount, "config")?;
-    let data = crate::commands::make_request(&state, Operation::Read, path, None).await?.and_then(|r| r.data);
+    // A remote vault answers "nothing configured" with a bare 404 (the
+    // embedded one with an empty response); both mean "none yet".
+    let data = match crate::commands::make_request(&state, Operation::Read, path, None).await {
+        Ok(r) => r.and_then(|r| r.data),
+        Err(e) if is_rp_not_configured(&e.message) => None,
+        Err(e) => return Err(e),
+    };
     let Some(data) = data else { return Ok(None) };
     let get = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
     Ok(Some(SsoMfaRp { rp_id: get("rp_id"), rp_origin: get("rp_origin"), rp_name: get("rp_name") }))
@@ -232,6 +244,9 @@ mod tests {
     #[test]
     fn mfa_paths_take_one_mount_name() {
         assert_eq!(mfa_path("oidc", "totp").unwrap(), "auth/oidc/v2/mfa/totp");
+        assert!(is_rp_not_configured("HTTP 404: HTTP 404 (no body)"));
+        assert!(!is_rp_not_configured("HTTP 404: Router mount not found."));
+        assert!(!is_rp_not_configured("HTTP 403: permission denied"));
         assert_eq!(mfa_path(" okta/ ", "fido2/begin").unwrap(), "auth/okta/v2/mfa/fido2/begin");
         for bad in ["", "/", "a/b", "..", "sys/../oidc"] {
             assert!(mfa_path(bad, "totp").is_err(), "{bad:?}");
