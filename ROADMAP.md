@@ -299,6 +299,7 @@ Next-up list recorded before the migration, in its order:
 - [x] T608 Stop the Edit SSO User dialog from reporting "HTTP 404" when the mount has no FIDO2 relying party yet (S125)
 - [-] T609 Require the security key at SSO login for any user who has one enrolled, whatever the admin MFA switch says (S125)
   - note: abandoned on 2026-12-16: the maintainer restored the earlier rule, an SSO user is asked for the security key only when "MFA required" is set; an enrolled key with the switch off does not gate the login. `is_required()` was removed.
+- [x] T610 Stop a hidden RDP session tab from shrinking the remote desktop to 200x200 when the user switches tabs (S51)
 - [x] T602 Let identity user groups contain SSO (OIDC/SAML) users and apply their policies at SSO login (S125)
   - note: member form `sso:<mount>:<username>`; `sso_token_policies` takes the token's namespace and expands `GroupKind::User` groups on login and renewal; GUI Groups page lists SSO directory users
 - [x] T603 Let the Permission Validator add an optional FerroGate machine to an SSO user (S124)

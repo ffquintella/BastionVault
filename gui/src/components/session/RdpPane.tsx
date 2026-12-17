@@ -256,6 +256,14 @@ export function RdpPane({
     const observer = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (!entry) return;
+      // A hidden pane (inactive tab, display:none) measures 0x0. Clamping
+      // that to the 200px minimum would shrink the remote desktop and
+      // rearrange its windows, so a hidden pane never asks for a resize.
+      if (entry.contentRect.width < 1 || entry.contentRect.height < 1) {
+        if (resizeTimer !== undefined) window.clearTimeout(resizeTimer);
+        resizeTimer = undefined;
+        return;
+      }
       const w = Math.max(200, Math.floor(entry.contentRect.width));
       const h = Math.max(200, Math.floor(entry.contentRect.height));
       if (resizeTimer !== undefined) window.clearTimeout(resizeTimer);

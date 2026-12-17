@@ -651,6 +651,10 @@ EXAMPLE ENTRY:
 
 ### Fixed
 
+#### RDP sessions
+
+- **Stop switching session tabs from shrinking the remote desktop and rearranging its windows** (T610, S51) -- An inactive tab's RDP pane is hidden and measures 0x0; the 200 px minimum turned that into a 200x200 DisplayControl resize sent to the server. A hidden pane no longer asks for a resize.
+
 #### SSO users: security keys
 
 - **Stop the Edit SSO User dialog from showing "HTTP 404" when the mount has no FIDO2 relying party yet** (T608, S125) -- Over HTTP an unset `v2/mfa/config` reads as a bare 404, which the dialog reported as an error toast instead of opening the relying party form. A plain 404 now means "not configured"; a "mount not found" 404 is still an error.
