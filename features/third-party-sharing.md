@@ -328,8 +328,9 @@ reveal, lock and exhaustion. Delivery events are audited too:
 
 ### Viewer container
 
-Follows the pattern of the downloads website: `cmd/bv-share-viewer`,
-[`deploy/share-viewer/`](../deploy/share-viewer), Wolfi base, non-root, no shell,
+Follows the pattern of the downloads website: `crates/bv-share-viewer` (under
+`crates/`, not `cmd/`, because it links the engine's token and request
+formats), [`deploy/share-viewer/`](../deploy/share-viewer), Wolfi base, non-root, no shell,
 no outbound connection except to the configured vault. TLS is mandatory (the
 viewer refuses to start without it). Response headers: `Cache-Control: no-store`,
 `Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, strict CSP, no third-party
@@ -352,7 +353,7 @@ with the *Send test* button.
 |---|---|---|
 | 0 | This spec, research, roadmap rows | Done |
 | 1 | `bv-engine-third-party`: viewer registry, grant model, token seal/open, redeem with atomic counters, audit, `share-external` capability, API tests (old/malformed tokens, replay, wrong viewer, limits at 1/100 and 1 day/30 days) | Done (T611) |
-| 2 | `bv-share-viewer` binary + container: enrollment, PIN, lockout, reveal page, hardening headers | Planned (T612) |
+| 2 | `bv-share-viewer` binary + container: enrollment, PIN, lockout, reveal page, hardening headers | Done (T612); image not yet built in CI |
 | 3 | Dynamic credentials per reveal, lease revocation at grant end, static-risk warning and acknowledgement, sharing-rule integration | Planned (T613) |
 | 4 | GUI: share dialog, shares page, viewer registry; sender notifications | Planned (T614) |
 | 5 | Offline (sealed) mode, opt-in per viewer and per grant | Planned (T615) |
@@ -386,8 +387,9 @@ this spec left room, each the stricter reading:
   vault's clock, with a single-use nonce, and addressed to the mount by its
   grant-signing key fingerprint (`audience`), so a captured request cannot
   be replayed against another mount or vault. The clock, viewer and
-  audience checks run before the signature is verified. mTLS comes with
-  T612.
+  audience checks run before the signature is verified. The signature
+  remains the authentication after T612; see "Phase 2 as built" for what
+  the vault enforces of the viewer's TLS client certificate.
 - **Viewer rotation and disabling** revoke the viewer's live grants under
   the same lock: `revoked`, on its revocation list, audited as
   `grant.revoke` with `cause` `viewer_rotated` or `viewer_disabled`.
@@ -401,6 +403,66 @@ this spec left room, each the stricter reading:
 - **Not yet:** the vault grant-signing key has no rotation endpoint (it is
   created on first use and kept, and it is also the request audience);
   rotating a viewer ends its open grants rather than re-sealing them.
+
+### Phase 2 as built (T612)
+
+The operator's guide is [`deploy/share-viewer/README.md`](../deploy/share-viewer/README.md);
+the routes are also in `docs/api.md` ("Share Viewer"). Choices made where this
+spec left room:
+
+- **Crate:** `crates/bv-share-viewer`, Tier 4, `publish = false`. It reuses
+  the engine's `token::open`, `viewer_request::sign` and fingerprints rather
+  than a second copy of either format. HTTP is plain `hyper` (no router, no
+  client that reads proxy settings or follows redirects).
+- **Operator key:** a file or `BV_SHARE_VIEWER_KEY` (removed from the
+  process environment at start), at least 32 bytes; Argon2id (64 MiB, t=3)
+  derives the ChaCha20-Poly1305 key of `keystore.bin`, which holds both
+  seeds, the PIN pepper and the local store's MAC key. A keystore asking for
+  weaker KDF parameters is refused. The unseal-style prompt is not built.
+- **Local store:** `store.bin`, CBOR with a format version (1) and a
+  generation counter, HMAC-SHA256 over all of it, written to a temporary
+  file, fsynced, renamed and the directory fsynced. Truncation, tampering,
+  another viewer's store, an unknown version, or the generation going
+  backwards under a running viewer fail closed. A store restored across a
+  restart is accepted; the vault's count bounds what that gains, because the
+  viewer adopts the vault's higher failure count at the first failure. A
+  missing store where one existed refuses to start without
+  `--accept-empty-store`; with it, every share already enrolled there
+  answers `410` for good (its PIN is lost and the vault activates a grant
+  only once).
+- **PIN:** Argon2id 19 MiB, t=2, per-grant 16-byte salt, the pepper as
+  Argon2's secret input. The duplicate-guess check keeps the last wrong
+  PIN's hash, as strong as the PIN hash itself, and never applies to the
+  right PIN: an attempt cut short between the provisional write and its
+  reversal leaves the right PIN's hash there, and that PIN still unlocks.
+- **Lockout:** the failure is written durably before the comparison and
+  taken back by a correct PIN (two writes per correct attempt). The delay
+  runs on consecutive failures, the lock on the total. A failure the vault
+  has not acknowledged is kept and resent; a reveal waits until none is
+  pending, and `/healthz` reports how many are.
+- **Enrollment** is recorded locally only after the vault confirmed
+  `activate`. A wrong claim code is told apart from every other `403` by the
+  engine's error text, pinned by a test against the engine.
+- **Reveal** needs a single-use, grant-bound nonce issued on a correct PIN
+  (5 minutes). An item the vault cannot read (`409`) shows the uniform
+  `410` and changes nothing locally.
+- **TLS:** both sides TLS 1.3. The listener offers `X25519MLKEM768` only;
+  `--allow-classical-tls` adds X25519 and P-256 for older browsers. The
+  vault link offers `X25519MLKEM768` only, trusts only the configured CA and
+  always presents the viewer's client certificate.
+- **mTLS, vault side, as it is:** the vault checks client certificates only
+  listener-wide (`tls_require_and_verify_client_cert`, for every client of
+  that listener). The third-party engine does not bind the certificate to
+  the viewer record, and the single-use enrollment token for the viewer's
+  first mTLS credential (step 2 of "Viewer enrollment") is not built. The
+  signed request stays the authentication.
+- **Abuse limits:** 30 POSTs per minute per IPv4 address or IPv6 /64, 128
+  KiB forms, 512 connections, 4 concurrent Argon2id computations, header and
+  body timeouts. `/healthz` is public on the recipient listener.
+- **Not yet (T619):** the image is not built or published by CI and has no
+  make target; there is no binding of the client certificate to the viewer
+  and no enrollment token. Rotating the viewer's keys means a new data
+  directory.
 
 ## Decisions (2026-12-21)
 

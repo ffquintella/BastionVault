@@ -2358,6 +2358,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "bv-share-viewer"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "async-trait",
+ "base64 0.23.1",
+ "bv-engine-third-party",
+ "bv-errors",
+ "bv-kernel-api",
+ "bv-storage",
+ "bv_crypto",
+ "bytes",
+ "ciborium",
+ "clap",
+ "form_urlencoded",
+ "hex",
+ "hmac 0.13.0",
+ "http-body-util",
+ "humantime",
+ "hyper",
+ "hyper-util",
+ "log",
+ "maybe-async",
+ "rand 0.10.4",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "zeroize",
+]
+
+[[package]]
 name = "bv-sql-classify"
 version = "0.41.3"
 dependencies = [

@@ -110,6 +110,10 @@ members = [
     "crates/bv-plugin-pack",
     "crates/bv-plugin-manifest",
     "crates/bv_plugin_surface",
+    # Tier 4: the Share Viewer binary (T612, S128). Under `crates/`, not
+    # `cmd/`, because unlike the downloads site it links the workspace: the
+    # third-party engine's token and request formats.
+    "crates/bv-share-viewer",
     # Tier 4, and deliberately outside `crates/`: the downloads site is a
     # standalone binary that links none of the workspace (see
     # features/packaging-distribution-website.md § Module Architecture).

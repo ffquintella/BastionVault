@@ -3796,9 +3796,11 @@ POST   /v2/third-party/revocations                   # viewer only, no vault tok
   request more than 300 s off the vault's clock, for an unknown, disabled or
   rotated-away viewer, for another audience, that does not verify, or that
   repeats a nonce is refused (`403`); the checks run in that order, so the
-  signature is verified only for a request that passed the cheap ones. mTLS
-  between viewer and vault comes with the Share Viewer (T612); until then
-  this signature is the viewer's only authentication.
+  signature is verified only for a request that passed the cheap ones. This
+  signature is what authenticates the viewer. The Share Viewer (T612)
+  always connects with a client certificate, but the vault checks one only
+  listener-wide (`tls_require_and_verify_client_cert`, for every client of
+  that listener) and does not bind it to the viewer record.
 - **Redeem** `action`: `activate` (an `issued` grant; checks the claim code),
   `reveal` (an activated grant with uses left; returns `payload`, the field
   or the whole map read at that moment, and counts one use; an item that
@@ -3828,6 +3830,40 @@ POST   /v2/third-party/revocations                   # viewer only, no vault tok
   `viewer_epoch`, `kind`, `state`, `uses`, `max_uses` and `not_after`;
   never the secret, the token, its nonce, a PIN or a claim code. An event
   that cannot be recorded fails the request.
+
+#### Share Viewer (recipient-facing, T612)
+
+Not a vault route: the separate `bv-share-viewer` binary
+([`deploy/share-viewer/README.md`](../deploy/share-viewer/README.md)) serves
+these over TLS only and calls `redeem` and `revocations` above. No route
+reads anything from the URL; the share link carries the token in the
+fragment (`/s#<token>`), which the browser never sends.
+
+~~~
+GET    /s              # start page: paste the token, or receive it from the fragment
+POST   /s/open         # token -> the set-PIN or enter-PIN form; consumes nothing
+POST   /s/pin          # token, pin [, pin_confirm, claim_code] -> reveal page with a single-use nonce
+POST   /s/reveal       # token, nonce -> the secret, once; uses one access at the vault
+GET    /healthz        # "ok", unreported_failures N, revocation_sync_age_secs S|never
+~~~
+
+`/healthz` is public: it is served on the recipient-facing listener without
+authentication and tells nothing about any grant.
+
+- Forms are `application/x-www-form-urlencoded`, at most 128 KiB, with no
+  unknown or repeated field (`400`, `415` for another type); a cross-site
+  `Sec-Fetch-Site` is `403`; more than 30 POSTs a minute from one IPv4
+  address or IPv6 /64 is `429`. Another method on a known path is `405` with `Allow`, so `GET
+  /s/reveal` consumes nothing; an unknown path is `404`.
+- A share that cannot be opened, for any reason, answers the same `410` page
+  with the same headers. A PIN delay answers `429` with `Retry-After`; the
+  vault or the local store being unusable answers `503` and consumes nothing.
+- Every response: `Cache-Control: no-store, max-age=0`, `Referrer-Policy:
+  no-referrer`, `X-Robots-Tag: noindex, nofollow, noarchive`,
+  `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, HSTS,
+  `Cross-Origin-Opener-Policy` and `-Resource-Policy: same-origin`, and a CSP
+  of `default-src 'none'` with the page's one inline script and style
+  allowed by hash, `form-action 'self'` and `frame-ancestors 'none'`.
 
 ## Authentication Endpoints
 

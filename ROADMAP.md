@@ -907,8 +907,8 @@ Next-up list recorded before the migration, in its order:
 
 - [x] T611 Let an operator share a secret with someone outside the vault through a signed, viewer-encrypted token with a use limit and an expiry (S128)
   - initiative: Phase 1 of [Third Party Sharing](features/third-party-sharing.md). New engine `bv-engine-third-party` at `v2/third-party/`: viewer registry, grant model (1 to 100 uses, default 1; up to 30 days, default 1 day), token sealed with ML-DSA-65 and ML-KEM-768, atomic use counters, audit, a `share-external` capability and the optional out-of-band claim code. Crypto, a new authz capability and a persisted format: `make test-release` before release.
-- [ ] T612 Ship the Share Viewer container with recipient PIN enrollment, lockout and a hardened reveal page (S128)
-  - initiative: Phase 2 of [Third Party Sharing](features/third-party-sharing.md). `cmd/bv-share-viewer` + `deploy/share-viewer/`: key generation and fingerprint, mTLS redeem, 8-digit PIN with Argon2id and a persisted failure counter (5 failures delay, 10 lock), POST-only reveal, uniform `410`.
+- [x] T612 Ship the Share Viewer container with recipient PIN enrollment, lockout and a hardened reveal page (S128)
+  - initiative: Phase 2 of [Third Party Sharing](features/third-party-sharing.md). `crates/bv-share-viewer` + `deploy/share-viewer/` (binary and Containerfile): key generation and fingerprint, an encrypted keystore and an authenticated local store, signed redeem over TLS 1.3 with `X25519MLKEM768` that presents the viewer's client certificate, 8-digit PIN with Argon2id and a durable failure counter (5 failures delay, 10 lock), POST-only reveal behind a single-use nonce, uniform `410`. The vault-side certificate binding, the enrollment token and the CI image build are T619.
 - [ ] T613 Share static or dynamic passwords, mint dynamic credentials per reveal, and warn that static ones are less safe (S128, S13, S126)
   - initiative: Phase 3 of [Third Party Sharing](features/third-party-sharing.md). Static sharing needs `acknowledge_static_risk`; dynamic leases are revoked when the grant ends; sharing rules may forbid static or cap the limits.
 - [ ] T614 Add the external-share dialog, shares page and viewer registry to the GUI, with sender notifications (S128)
@@ -921,6 +921,8 @@ Next-up list recorded before the migration, in its order:
   - initiative: Phase 7 of [Third Party Sharing](features/third-party-sharing.md). Reuses the notifications engine and the e-mail channel; locales `pt-BR`, `en`, `es` with fallback, escaped sender text, operator-overridable templates, `grant.deliver` audit.
 - [ ] T618 Add a generic REST notification channel, configured in the GUI, to send the share's second factor by SMS or WhatsApp (S28, S128)
   - initiative: Phase 7 of [Third Party Sharing](features/third-party-sharing.md). URL, method, headers from encrypted secrets, body template with placeholders, success rule, idempotency key, host allow-list and SSRF checks, redacted code, capped resends, a *Send test* button. The two channels of a share must differ.
+- [ ] T619 Bind the Share Viewer's client certificate to its viewer record, enroll it with a single-use token, and build its image in CI (S128)
+  - initiative: Follow-up to T612 in [Third Party Sharing](features/third-party-sharing.md). The third-party engine checks that the redeem's client certificate belongs to the signing viewer (today only the listener-wide `tls_require_and_verify_client_cert` applies), a single-use enrollment token issues the viewer's first mTLS credential (step 2 of "Viewer enrollment"), and CI plus a make target build and publish the `deploy/share-viewer` image. Authn and TLS: `make test-release` before release.
 
 ## [M9] Packaging and distribution
 > outcome: Done when the signed server image, native client installers and the downloads website with a signed manifest are published by release CI.

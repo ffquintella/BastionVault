@@ -1,0 +1,110 @@
+# BastionVault Share Viewer: official OCI image (T612, S128).
+#
+# The standalone page a person outside the vault opens a share token on
+# (features/third-party-sharing.md, Phase 2). Recipient-facing over TLS,
+# outbound only to the vault over mTLS. No admin surface, no API beyond
+# the five routes in deploy/share-viewer/README.md.
+
+# Build context is the repository root:
+#   docker buildx build -f deploy/share-viewer/Containerfile --platform linux/amd64 \
+#       -t bastionvault-share-viewer:dev --load .
+# Same two-stage, cross-compiling shape as deploy/downloads/Containerfile and
+# the same deploy/container/cross-env.sh, so the images cannot drift. No
+# cargo-chef: the graph is ~370 crates, a few minutes cold.
+
+# ---------- Stage 1: builder (runs on BUILDPLATFORM) ----------
+FROM --platform=$BUILDPLATFORM docker.io/library/rust:1-slim-bookworm AS builder
+
+ARG BUILDPLATFORM
+ARG TARGETPLATFORM
+ARG TARGETARCH
+# Empty = one job per core.
+ARG CARGO_BUILD_JOBS=""
+
+# Unlike the downloads server this binary compiles C: aws-lc-sys (the rustls
+# provider, already in the workspace graph through bv-errors) and the PQ
+# crates' build scripts. Same toolchain set as deploy/container/Containerfile:
+# clang + cmake, the g++ cross compilers, binutils for `readelf`.
+# APT::Sandbox::User "root": rootless podman builds block apt's privilege drop.
+RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99-no-sandbox \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+        binutils \
+        ca-certificates \
+        clang \
+        cmake \
+        gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
+        gcc-x86-64-linux-gnu g++-x86-64-linux-gnu libc6-dev-amd64-cross \
+        git \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --chmod=0755 deploy/container/cross-env.sh /usr/local/bin/bv-cross-env
+
+WORKDIR /src
+
+# The pinned toolchain in its own layer, keyed on one file.
+COPY rust-toolchain.toml ./
+RUN rustup show
+
+# The whole tree: `-p` still has to resolve every workspace member manifest.
+COPY . .
+
+RUN set -eux; \
+    . /usr/local/bin/bv-cross-env; \
+    rustup target add "$RUST_TARGET"; \
+    cargo build --release --locked --target "$RUST_TARGET" -p bv-share-viewer; \
+    install -D "target/$RUST_TARGET/release/bv-share-viewer" /out/bv-share-viewer
+
+# Self-contained apart from glibc, and never linked against OpenSSL: the
+# runtime stage has no package manager to add anything it turns out to need.
+RUN if readelf -d /out/bv-share-viewer | grep -E 'NEEDED.*(libssl|libcrypto)'; then \
+        echo "ERROR: bv-share-viewer is linked against openssl; some new dependency has pulled it in."; \
+        exit 1; \
+    fi
+
+# ---------- Stage 2: runtime (pulled for TARGETPLATFORM) ----------
+# Wolfi, the base every BastionVault image runs on, with busybox and apk
+# stripped by default (`--build-arg INCLUDE_SHELL=1` keeps them for debugging):
+# a container that holds recipients' PIN records has nothing to drop into.
+FROM --platform=$TARGETPLATFORM cgr.dev/chainguard/wolfi-base:latest AS runtime
+
+ARG INCLUDE_SHELL=0
+
+LABEL org.opencontainers.image.title="BastionVault Share Viewer" \
+      org.opencontainers.image.description="Recipient-facing page for BastionVault third-party shares: PIN enrollment, lockout, one-time reveal" \
+      org.opencontainers.image.source="https://github.com/ffquintella/BastionVault" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.vendor="BastionVault" \
+      org.opencontainers.image.base.name="cgr.dev/chainguard/wolfi-base:latest"
+
+COPY --from=builder /out/bv-share-viewer /usr/local/bin/bv-share-viewer
+
+# The data directory (encrypted keystore, HMAC-sealed local store) is owned
+# by the runtime UID and private to it. No ca-certificates: the viewer trusts
+# only the vault CA it is given (BV_SHARE_VIEWER_VAULT_CA) and nothing else.
+# `mkdir`/`chown`/`chmod` are busybox applets, so stripping comes last.
+RUN set -eux; \
+    mkdir -p /var/lib/bv-share-viewer /etc/bv-share-viewer; \
+    chown 65532:65532 /var/lib/bv-share-viewer; \
+    chmod 0700 /var/lib/bv-share-viewer; \
+    if [ "${INCLUDE_SHELL}" = "0" ]; then \
+        rm -rf /bin/busybox /bin/sh /usr/bin/busybox \
+               /sbin/apk /usr/bin/apk /lib/apk /etc/apk /var/cache/apk; \
+    fi
+
+# nonroot UID shipped by the Wolfi base, same as the other images.
+USER 65532:65532
+
+ENV BV_SHARE_VIEWER_DATA_DIR=/var/lib/bv-share-viewer \
+    BV_SHARE_VIEWER_LISTEN=0.0.0.0:8443
+
+VOLUME ["/var/lib/bv-share-viewer"]
+WORKDIR /var/lib/bv-share-viewer
+
+EXPOSE 8443
+
+# No HEALTHCHECK: there is no shell or curl inside. `GET /healthz` answers
+# 200 with the count of PIN failures not yet delivered to the vault and the
+# age of the last revocation sync; probe it from outside the container.
+ENTRYPOINT ["/usr/local/bin/bv-share-viewer"]
+CMD ["serve"]
