@@ -6,9 +6,9 @@ the tree, not yet run end to end; Phase 6 (T127) closed by the maintainer with
 review gates open; Phase 7 (T128) in the tree with deviations awaiting the
 maintainer; Phase 8 (T129) in the tree with a hand-written session layer
 awaiting a second reviewer; Phase 9 (T130) blocked; Phase 10 (T598, SQL
-sessions through Rustion with recording, §6.6) is in progress: the vault side
-and the plugin are in the tree, and nothing has run against a real Rustion
-database relay.** Proposed
+sessions through Rustion with recording, §6.6) closed by the maintainer
+2026-12-21 with the live gate open: the vault side and the plugin are in the
+tree, and nothing has run against a real Rustion database relay.** Proposed
 2026-10-13. Tracked as ROADMAP
 T124–T130 and T598 under M5 (see *Tracking*). Written against the tree at 0.44.31; every
 "today" statement below was verified by reading the code on that date and
@@ -194,7 +194,7 @@ Oracle AI Database 26ai Free test over TCPS under `make test-dbms`, not with
 `make test-release`, a fuzz campaign, a registered plugin or a second
 review of the session layer; its decisions and limits are in *Phase 8,
 Oracle*.
-Phase 10 (T598) is in progress: a profile can require or record its session
+Phase 10 (T598) is closed by the maintainer (2026-12-21) with its live gate open: a profile can require or record its session
 through a Rustion bastion (`sql.rustion`), the host opens a Rustion SQL relay
 session for a plugin that declares ABI 1.6 and hands it the relay address and a
 single-use ticket in place of the database password, and the GUI, the
@@ -216,7 +216,7 @@ The Phase table maps each phase to its ROADMAP task.
 | Phase 7 — Microsoft SQL Server | T128 | Complete (unit and live SQL Server 2022 tests pass; `make test-release`, fuzzing and a registered-plugin run not done; deviations await the maintainer) |
 | Phase 8 — Oracle Database | T129 | Complete (unit and live Oracle 26ai Free tests over TCPS pass; `make test-release`, fuzzing, a registered-plugin run and a second review of the session layer not done; 23ai or later only) |
 | Phase 9 — dynamic database credentials | T130 | Blocked by T62 |
-| Phase 10 — SQL sessions through Rustion, with recording | T598 | In progress (vault side, plugin ABI 1.6, plugin and GUI in the tree; tested against a mock bastion and mock relay openers; blocked on the Rustion database relay for live verification) |
+| Phase 10 — SQL sessions through Rustion, with recording | T598 | Complete (closed by the maintainer 2026-12-21; vault side, plugin ABI 1.6, plugin and GUI in the tree, tested against a mock bastion and mock relay openers; NOT done: a live run through a real Rustion database relay, which does not exist yet, and `make test-release`) |
 
 ### Context this feature builds on (verified 2026-10-13)
 
