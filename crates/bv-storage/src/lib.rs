@@ -84,6 +84,17 @@ pub trait Storage: Send + Sync {
         Ok(Box::new(true))
     }
 
+    /// `get` from the physical store itself, never from the per-node read
+    /// cache (`features/caching.md`), which another node's write does not
+    /// invalidate. For a read-check-write under [`Storage::lock`] that must
+    /// see every node's last write: a use counter, a sequence number.
+    ///
+    /// The default refuses instead of falling back to `get`, so a wrapper
+    /// that forgot to forward this fails loudly rather than reading stale.
+    async fn get_uncached(&self, _key: &str) -> Result<Option<StorageEntry>, RvError> {
+        Err(RvError::ErrString("this storage cannot read past its read cache; refusing an uncached read".into()))
+    }
+
     /// Bulk-read every entry under `prefix` (recursively), optionally
     /// restricted to keys `>= start_key`. Semantically equivalent to a
     /// `list` walk plus a `get` per key, but implementors backed by a
@@ -139,6 +150,15 @@ pub trait Backend: Send + Sync + std::any::Any {
     /// `Send` guard, for the same reason as [`Storage::lock`].
     async fn lock(&self, _lock_name: &str) -> Result<Box<dyn Any + Send>, RvError> {
         Ok(Box::new(true))
+    }
+
+    /// Physical-layer counterpart of [`Storage::get_uncached`]: `get`, past
+    /// any read cache. A backend that keeps no cache of its own reads through
+    /// `get`, which is the default; a decorator that caches
+    /// ([`cache::CachingBackend`]) must override it and go to the backend it
+    /// wraps.
+    async fn get_uncached(&self, key: &str) -> Result<Option<BackendEntry>, RvError> {
+        self.get(key).await
     }
 
     /// Stable label for *which* backend this is -- the same strings

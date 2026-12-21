@@ -3713,6 +3713,122 @@ POST   /v2/idp/ldap/passcode/{environment}    # {"ttl"}  (self-service)
   `cache_credentials = false`): with the directory unreachable, an offline
   cache would accept an already-used passcode outside the live check.
 
+### Third Party Sharing (`v2` only, root namespace)
+
+Phase 1 of [`features/third-party-sharing.md`](../features/third-party-sharing.md)
+(T611): publish one KV secret to a person outside the vault through a
+registered Share Viewer, under a grant with a use limit and an expiry. Not
+mounted by default; enable it once in the root namespace:
+
+~~~
+POST /v1/sys/mounts/third-party      {"type": "third-party"}
+~~~
+
+Requests under `/v1/third-party/...` are refused (`400`), and so is any
+request from a child namespace or through a `third-party` mount a child
+namespace created (`403`). Records live in the mount's barrier-encrypted
+storage, versioned (`"version": 1`); a record of any other version is an
+error, never guessed at.
+
+~~~
+LIST   /v2/third-party/viewers                       # keys + key_info {fingerprint, epoch, disabled}
+POST   /v2/third-party/viewers/{name}                # register: kem_public_key, dsa_public_key, fingerprint
+GET    /v2/third-party/viewers/{name}
+POST   /v2/third-party/viewers/{name}/rotate         # new keys + fingerprint; epoch + 1
+POST   /v2/third-party/viewers/{name}/disable
+GET    /v2/third-party/signing-key                   # the vault's ML-DSA-65 grant-signing public key
+LIST   /v2/third-party/grants                        # keys + key_info {viewer, state, uses, max_uses, not_after, label}
+POST   /v2/third-party/grants                        # create; returns the token once
+GET    /v2/third-party/grants/{id}
+DELETE /v2/third-party/grants/{id}                   # revoke
+POST   /v2/third-party/redeem                        # viewer only, no vault token
+POST   /v2/third-party/revocations                   # viewer only, no vault token
+~~~
+
+- **Viewers**: `kem_public_key` (ML-KEM-768, 1184 bytes) and
+  `dsa_public_key` (ML-DSA-65), both standard base64. `fingerprint` is the
+  value the viewer printed, confirmed with its operator out of band: hex
+  SHA-256 over `"bv-third-party/viewer-fingerprint/v1\0"` and both keys,
+  each prefixed with its 4-byte big-endian length; `:`, `-` and spaces are
+  ignored, case too. A mismatch is refused (`400`), an existing name too
+  (`409`; use `rotate`). Rotating moves `epoch` on; disabling refuses the
+  viewer's requests and any new grant for it. Either one, under the same
+  lock, revokes every live grant of the viewer: each becomes `revoked`, is
+  listed on the viewer's revocations and is audited as `grant.revoke` with
+  `cause` `viewer_rotated` or `viewer_disabled` (one already past its
+  expiry is written down as `expired` instead). Disabling again finishes a
+  run that was cut short.
+- **Create a grant**: `viewer`, `item_path` (the KV secret as
+  `<mount>/<name>`, e.g. `secret/team/db` for kv-v2 or kv), optional
+  `field` (one field; all fields when absent), `version` (kv-v2 only; the
+  current version when absent), `max_uses` (1–100, default 1), `ttl`
+  (seconds or a duration such as `24h`; 60 s to 30 days, default 1 day),
+  `kind` (`static`; `dynamic` is refused until T613),
+  `acknowledge_static_risk` (must be `true` for a static share), `label`
+  (at most 128 characters, shown to the recipient) and `claim_code` (6–128
+  characters, stored only as an Argon2id hash; the viewer must present it
+  to activate). Out-of-range values are refused (`400`), never clamped. The
+  caller needs `share-external` **and** `read` on the secret, checked before
+  the item is read, so a refusal (`403`) says nothing about whether it
+  exists; owning the secret or holding `share` is not enough. An item lock
+  or a `deny` sharing rule refuses everyone, root included; a `restrict`
+  rule refuses when it names its grantees or caps shares below `read`, and
+  its `max_ttl` caps `ttl` (`403`). The response carries the grant and
+  `token`, which is returned once and never stored.
+- **Token**: base64url (no padding) of `BVSH` | format `1` | a clear header
+  (`v`, `grant_id`, `viewer_id`, `viewer_epoch`, CBOR) | an ML-KEM-768 +
+  ChaCha20-Poly1305 envelope with the header as associated data. Inside: the
+  CBOR grant body (`v`, `grant_id`, `viewer_id`, `viewer_epoch`, `kind`,
+  `max_uses`, `not_after`, `created_at`, `nonce`, `item` — a reference
+  `{type, path, field, version}`, never the value — `label`) and its ML-DSA-65
+  signature under the vault's grant-signing key (context
+  `bv-third-party/token/v1`).
+- **Viewer requests** (`redeem`, `revocations`): `{"request", "signature"}`,
+  both base64url. `request` is a CBOR map (`v` = 1, `audience`,
+  `viewer_id`, `viewer_epoch`, `action`, `grant_id`, `token_nonce`,
+  `claim_code`, `since`, `client_addr`, `request_nonce` = 64 hex
+  characters, `issued_at` in Unix seconds); `signature` is ML-DSA-65 over
+  those exact bytes with the viewer's registered key (context
+  `bv-third-party/viewer-request/v1`). `audience` names the mount: its
+  grant-signing key `fingerprint` from `signing-key`, 64 lowercase hex, the
+  value the viewer pins, so a request captured on its way to one mount or
+  vault is refused by any other where the same viewer is registered. A
+  request more than 300 s off the vault's clock, for an unknown, disabled or
+  rotated-away viewer, for another audience, that does not verify, or that
+  repeats a nonce is refused (`403`); the checks run in that order, so the
+  signature is verified only for a request that passed the cheap ones. mTLS
+  between viewer and vault comes with the Share Viewer (T612); until then
+  this signature is the viewer's only authentication.
+- **Redeem** `action`: `activate` (an `issued` grant; checks the claim code),
+  `reveal` (an activated grant with uses left; returns `payload`, the field
+  or the whole map read at that moment, and counts one use; an item that
+  can no longer be read is `409` and consumes nothing) and `report_failure`
+  (a PIN failure the viewer saw). A wrong claim code is `403` with the
+  attempts left; the tenth claim-code or PIN failure locks the grant for
+  good. A grant that is unknown, for another viewer or epoch, expired,
+  exhausted, revoked or locked gets the same `410`. The use counter is
+  updated under the mount's write lock, and the engine reads its records
+  past the per-node secret read cache (`cache.secret_cache_ttl_secs`), so
+  concurrent reveals never exceed `max_uses`, and a revoke or a failure
+  count is never undone by a stale copy: on one node always, and across the
+  nodes of a hiqlite cluster, whose lock is cluster-wide.
+- **Revocations**: `action` `revocations` with `since` (a sequence number);
+  answers the calling viewer's own `revocations` (`seq`, `grant_id`,
+  `reason` `revoked`|`locked`, `at`), `cursor` and `more`, at most 1000 per
+  page.
+- **Revoke** is never refused by an item lock or a sharing rule; revoking a
+  grant that already ended returns it unchanged.
+- **Claim code** hashing (Argon2id, 19 MiB) runs only after the caller is
+  authorized, so a caller without `share-external` cannot make the vault
+  spend it.
+- **Audit**: `grant.create`, `grant.activate`, `grant.reveal`,
+  `grant.pin_failure` (`factor` `pin`|`claim_code`), `grant.lock`,
+  `grant.revoke` (`cause` `operator`|`viewer_rotated`|`viewer_disabled`)
+  and `grant.expire`, each with `grant_id`, `viewer`,
+  `viewer_epoch`, `kind`, `state`, `uses`, `max_uses` and `not_after`;
+  never the secret, the token, its nonce, a PIN or a claim code. An event
+  that cannot be recorded fails the request.
+
 ## Authentication Endpoints
 
 ### Token Login

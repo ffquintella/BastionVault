@@ -41,6 +41,8 @@ mod rustion;
 mod saml;
 mod self_accounts_connect;
 mod self_accounts_host;
+// Third Party Sharing: grant, viewer redeem and `share-external` (T611).
+mod third_party;
 mod userpass;
 // A username is held by at most one userpass mount (T500), even when two
 // creations race (T530).

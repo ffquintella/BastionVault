@@ -351,7 +351,7 @@ with the *Send test* button.
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | This spec, research, roadmap rows | Done |
-| 1 | `bv-engine-third-party`: viewer registry, grant model, token seal/open, redeem with atomic counters, audit, `share-external` capability, API tests (old/malformed tokens, replay, wrong viewer, limits at 1/100 and 1 day/30 days) | Planned (T611) |
+| 1 | `bv-engine-third-party`: viewer registry, grant model, token seal/open, redeem with atomic counters, audit, `share-external` capability, API tests (old/malformed tokens, replay, wrong viewer, limits at 1/100 and 1 day/30 days) | Done (T611) |
 | 2 | `bv-share-viewer` binary + container: enrollment, PIN, lockout, reveal page, hardening headers | Planned (T612) |
 | 3 | Dynamic credentials per reveal, lease revocation at grant end, static-risk warning and acknowledgement, sharing-rule integration | Planned (T613) |
 | 4 | GUI: share dialog, shares page, viewer registry; sender notifications | Planned (T614) |
@@ -362,6 +362,45 @@ with the *Send test* button.
 The optional out-of-band **claim code** ships in Phase 1 (T611): the sender
 chooses it, tells the recipient by another channel, and the viewer requires it
 before it accepts a PIN.
+
+### Phase 1 as built (T611)
+
+The surface is in `docs/api.md` ("Third Party Sharing"). Choices made where
+this spec left room, each the stricter reading:
+
+- **Mount:** the `third-party` type is not mounted by default; an operator
+  enables it in the root namespace. `v2` only, root namespace only, as `idp`.
+- **Items:** KV secrets (kv and kv-v2: one field or all, current or pinned
+  version). Resource secrets and files come with the phases that need them.
+- **`share-external`** is a probe-only policy capability (bit 23), separate
+  from `share`, never stored on or conveyed by a share record. Creating a
+  grant needs `share-external` **and** `read` on the secret; ownership,
+  `admin` and `share` are not enough. Locks and `deny` sharing rules refuse
+  everyone, root included; a `restrict` rule naming grantees, or capping
+  shares below `read`, refuses; its `max_ttl` caps the grant's lifetime.
+  Revoke and list are plain path ACLs and are never refused by a lock.
+- **Kinds:** `dynamic` is in the format and refused at creation until T613;
+  `static` needs `acknowledge_static_risk = true` and carries the warning.
+- **Viewer authentication:** every `redeem` and `revocations` request is
+  CBOR signed with the viewer's pinned ML-DSA-65 key, within 300 s of the
+  vault's clock, with a single-use nonce, and addressed to the mount by its
+  grant-signing key fingerprint (`audience`), so a captured request cannot
+  be replayed against another mount or vault. The clock, viewer and
+  audience checks run before the signature is verified. mTLS comes with
+  T612.
+- **Viewer rotation and disabling** revoke the viewer's live grants under
+  the same lock: `revoked`, on its revocation list, audited as
+  `grant.revoke` with `cause` `viewer_rotated` or `viewer_disabled`.
+- **Counters across nodes:** the engine reads its records with
+  `Storage::get_uncached`, past the per-node secret read cache, so the use
+  counter, revocation and failure budget hold across hiqlite nodes with
+  `cache.secret_cache_ttl_secs` set. The shared item itself is still read
+  through the cache, so a reveal can show a value up to that TTL old.
+- **Failures:** claim-code and PIN failures share the vault-side budget of
+  10; the tenth locks the grant and lists it on the viewer's revocations.
+- **Not yet:** the vault grant-signing key has no rotation endpoint (it is
+  created on first use and kept, and it is also the request audience);
+  rotating a viewer ends its open grants rather than re-sealing them.
 
 ## Decisions (2026-12-21)
 

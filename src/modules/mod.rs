@@ -68,4 +68,8 @@ pub use bv_engine_transit as transit;
 /// allocation), the Tier 3 `bv-engine-idp` crate.
 pub use bv_engine_idp as idp;
 
+/// Third Party Sharing (T611): viewer registry, share grants and
+/// viewer-encrypted share tokens, the Tier 3 `bv-engine-third-party` crate.
+pub use bv_engine_third_party as third_party;
+
 pub mod credential;

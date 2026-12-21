@@ -111,6 +111,8 @@ Three new cache layers, each with different invalidation semantics:
 
 **Multi-node staleness**: in a multi-node hiqlite cluster, a write on node A does not invalidate the cache on node B. Node B will serve stale ciphertext (still authentic — the AEAD tag is verified on every decrypt) until the cache TTL expires. This is documented and acceptable when `secret_cache_ttl > 0`.
 
+**Reads that must not be stale** (T611): a read-check-write under the storage lock that needs every node's last write (a use counter, a sequence number) reads with `Storage::get_uncached`, which `CachingBackend` sends straight to the inner backend without reading or filling the cache. The barriers and `BarrierView` forward it; the trait's default refuses, so a wrapper that does not forward it fails instead of reading stale. The third-party sharing engine reads all its records this way.
+
 ### Zeroization and Memory-Only Guarantees
 
 Two invariants that together mean no cache layer ever leaks its contents past the moment they're no longer needed.

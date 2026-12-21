@@ -986,6 +986,15 @@ mod normalize_capability_tests {
         normalize_capabilities(kind, caps.iter().map(|s| s.to_string()).collect())
     }
 
+    /// T611: no share record carries `share` or `share-external`, so a
+    /// `shared`-scoped rule can never pass either sharing capability on.
+    #[test]
+    fn sharing_capabilities_are_never_recorded_on_a_share() {
+        for kind in [ShareTargetKind::KvSecret, ShareTargetKind::Resource, ShareTargetKind::File] {
+            assert_eq!(norm_on(kind, &["read", "share-external", "share", "SHARE-EXTERNAL"]).unwrap(), vec!["read"]);
+        }
+    }
+
     /// Every SQL capability is grantable on a resource and on an asset group,
     /// case-folded and deduplicated like the rest of the vocabulary.
     #[test]

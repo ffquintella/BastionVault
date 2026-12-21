@@ -1,0 +1,468 @@
+//! Persisted records and the limits a grant is held to.
+//!
+//! Every record carries `version` from its first release and is read through
+//! [`decode_versioned`], which refuses a version this build does not know
+//! rather than guessing at its shape (read-old/write-new: a version 2 adds a
+//! migration arm there; this build fails closed on it).
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::{bv_error_response_status, bv_error_string, errors::RvError};
+
+/// The only record version this build writes and reads.
+pub const RECORD_VERSION: u32 = 1;
+
+// Storage keys under the mount's barrier-encrypted view.
+pub const VIEWER_PREFIX: &str = "viewer/";
+pub const GRANT_PREFIX: &str = "grant/";
+pub const SIGNING_KEY: &str = "signing-key";
+pub const REVOCATION_PREFIX: &str = "revocation/";
+pub const REPLAY_PREFIX: &str = "replay/";
+
+/// Uses per grant: 1 to 100, default 1 (features/third-party-sharing.md).
+pub const MIN_USES: u32 = 1;
+pub const MAX_USES: u32 = 100;
+pub const DEFAULT_USES: u32 = 1;
+
+/// Lifetime per grant: up to 30 days, default 1 day. The floor keeps a typo
+/// (`ttl=10`) from minting a grant that dies before anyone can open it.
+pub const MIN_TTL_SECS: u64 = 60;
+pub const MAX_TTL_SECS: u64 = 30 * 86_400;
+pub const DEFAULT_TTL_SECS: u64 = 86_400;
+
+/// Vault-side failure budget, PIN and claim-code failures together: the
+/// tenth locks the grant for good. It survives a wiped viewer disk.
+pub const MAX_FAILURES: u32 = 10;
+
+pub const MAX_LABEL_LEN: usize = 128;
+pub const MIN_CLAIM_CODE_LEN: usize = 6;
+pub const MAX_CLAIM_CODE_LEN: usize = 128;
+
+/// How far a viewer request's `issued_at` may be from the vault's clock.
+pub const REQUEST_SKEW_SECS: i64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantKind {
+    /// The stored value is revealed. Phase 1 (T611) ships this kind only.
+    Static,
+    /// A credential minted per reveal (T613). In the format from version 1
+    /// so T613 needs no format change; refused at creation until then.
+    Dynamic,
+}
+
+impl GrantKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "static" => Some(Self::Static),
+            "dynamic" => Some(Self::Dynamic),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Dynamic => "dynamic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantState {
+    /// Token emitted, not yet opened.
+    Issued,
+    /// The recipient set a PIN (and gave the claim code, when one is set).
+    Activated,
+    /// At least one reveal done, uses left, not expired.
+    Active,
+    Exhausted,
+    Expired,
+    Revoked,
+    Locked,
+}
+
+impl GrantState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Exhausted | Self::Expired | Self::Revoked | Self::Locked)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Issued => "issued",
+            Self::Activated => "activated",
+            Self::Active => "active",
+            Self::Exhausted => "exhausted",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::Locked => "locked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemType {
+    /// A KV secret (kv or kv-v2 mount), optionally one field and one version.
+    Kv,
+}
+
+/// What a grant shares: a **reference**, never the value (online mode). The
+/// vault reads the item at reveal time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemRef {
+    #[serde(rename = "type")]
+    pub item_type: ItemType,
+    /// The share store's key for the secret, `<router mount><name>`: e.g.
+    /// `secret/team/db` for the kv-v2 secret `team/db` on `secret/`.
+    pub path: String,
+    /// One field of the secret's data; `None` reveals the whole map.
+    pub field: Option<String>,
+    /// A pinned kv-v2 version; `None` reveals the current version.
+    pub version: Option<u64>,
+}
+
+/// A registered Share Viewer and its pinned public keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerRecord {
+    pub version: u32,
+    pub name: String,
+    /// ML-KEM-768 encapsulation key (base64): tokens are encrypted to it.
+    pub kem_public_key: String,
+    /// ML-DSA-65 verifying key (base64): the viewer signs its requests with it.
+    pub dsa_public_key: String,
+    /// SHA-256 over both keys, as the viewer printed it and the operator
+    /// confirmed it out of band ([`crate::keys::viewer_fingerprint`]).
+    pub fingerprint: String,
+    /// 1, then +1 per rotation. A grant is refused under any other epoch.
+    pub epoch: u32,
+    pub disabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    /// Next sequence number of this viewer's revocation list.
+    pub next_revocation_seq: u64,
+}
+
+/// Argon2id parameters and output for a claim code; never the code.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct ClaimCodeHash {
+    pub alg: String,
+    pub m_cost_kib: u32,
+    pub t_cost: u32,
+    pub p_cost: u32,
+    /// Hex.
+    pub salt: String,
+    /// Hex.
+    pub hash: String,
+}
+
+impl std::fmt::Debug for ClaimCodeHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimCodeHash").field("alg", &self.alg).finish_non_exhaustive()
+    }
+}
+
+/// One share grant. Metadata only: in online mode no payload is stored, and
+/// the token is returned once at creation and never kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantRecord {
+    pub version: u32,
+    pub id: String,
+    pub viewer: String,
+    pub viewer_epoch: u32,
+    pub kind: GrantKind,
+    pub item: ItemRef,
+    pub label: String,
+    pub max_uses: u32,
+    pub uses: u32,
+    pub created_at: i64,
+    pub not_after: i64,
+    pub state: GrantState,
+    /// Vault-side PIN and claim-code failures, as reported by the viewer.
+    pub failures: u32,
+    /// Hex of the token body's nonce. A viewer request must name it, which
+    /// shows the viewer opened this grant's token.
+    pub token_nonce: String,
+    pub claim_code: Option<ClaimCodeHash>,
+    pub acknowledged_static_risk: bool,
+    /// Who created it: entity id, else display name, else empty.
+    pub created_by: String,
+    pub activated_at: Option<i64>,
+    pub last_reveal_at: Option<i64>,
+    /// When it reached a terminal state.
+    pub ended_at: Option<i64>,
+}
+
+impl GrantRecord {
+    /// The state as of `now`: a live grant past `not_after` is expired, even
+    /// before anything has written that down.
+    pub fn effective_state(&self, now: i64) -> GrantState {
+        if !self.state.is_terminal() && now >= self.not_after {
+            GrantState::Expired
+        } else {
+            self.state
+        }
+    }
+}
+
+/// The vault's ML-DSA-65 grant-signing key. The seed is the whole private
+/// key: wiped on drop, never returned, never logged.
+#[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct SigningKeyRecord {
+    pub version: u32,
+    /// Base64 of the 32-byte ML-DSA-65 seed.
+    pub seed: String,
+    /// Base64 of the verifying key.
+    pub public_key: String,
+    pub fingerprint: String,
+    pub created_at: i64,
+}
+
+impl std::fmt::Debug for SigningKeyRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SigningKeyRecord")
+            .field("fingerprint", &self.fingerprint)
+            .field("seed", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RevocationReason {
+    Revoked,
+    Locked,
+}
+
+impl RevocationReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Revoked => "revoked",
+            Self::Locked => "locked",
+        }
+    }
+}
+
+/// One entry of a viewer's revocation list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevocationEntry {
+    pub version: u32,
+    pub seq: u64,
+    pub grant_id: String,
+    pub reason: RevocationReason,
+    pub at: i64,
+}
+
+/// A viewer request nonce seen inside the clock window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayMarker {
+    pub version: u32,
+    pub issued_at: i64,
+}
+
+/// Decode a stored record, refusing any version but [`RECORD_VERSION`].
+pub fn decode_versioned<T: DeserializeOwned>(what: &str, bytes: &[u8]) -> Result<T, RvError> {
+    #[derive(Deserialize)]
+    struct Probe {
+        version: Option<u32>,
+    }
+    // serde's message can quote a field's value, and a record can hold a key
+    // seed: report where it broke, never what was there.
+    let located = |e: serde_json::Error| format!("{:?} at line {} column {}", e.classify(), e.line(), e.column());
+    let probe: Probe = serde_json::from_slice(bytes).map_err(|e| {
+        bv_error_string!(format!("stored third-party {what} record is not valid JSON ({})", located(e)))
+    })?;
+    match probe.version {
+        Some(RECORD_VERSION) => {}
+        Some(v) => {
+            return Err(bv_error_string!(format!(
+                "stored third-party {what} record has version {v}; this build reads version {RECORD_VERSION} only"
+            )))
+        }
+        None => return Err(bv_error_string!(format!("stored third-party {what} record carries no version"))),
+    }
+    serde_json::from_slice(bytes)
+        .map_err(|e| bv_error_string!(format!("stored third-party {what} record is malformed ({})", located(e))))
+}
+
+/// Viewer names: what the path pattern accepts, re-checked for callers that
+/// do not come through a path.
+pub fn valid_viewer_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Grant ids are lowercase hyphenated UUIDs.
+pub fn valid_grant_id(id: &str) -> bool {
+    id.len() == 36 && uuid::Uuid::parse_str(id).is_ok() && id.bytes().all(|b| !b.is_ascii_uppercase())
+}
+
+/// The sender's label: bounded, no control characters, so it cannot break a
+/// log line or a rendered message.
+pub fn validate_label(label: &str) -> Result<(), RvError> {
+    if label.chars().count() > MAX_LABEL_LEN {
+        return Err(bv_error_response_status!(400, "label is longer than {} characters", MAX_LABEL_LEN));
+    }
+    if label.chars().any(char::is_control) {
+        return Err(bv_error_response_status!(400, "label must not contain control characters"));
+    }
+    Ok(())
+}
+
+/// `max_uses`: absent is the default; out of range is refused, never clamped.
+pub fn validate_uses(requested: Option<i64>) -> Result<u32, RvError> {
+    match requested {
+        None => Ok(DEFAULT_USES),
+        Some(n) if (MIN_USES as i64..=MAX_USES as i64).contains(&n) => Ok(n as u32),
+        Some(n) => {
+            Err(bv_error_response_status!(400, format!("max_uses must be between {MIN_USES} and {MAX_USES}, got {n}")))
+        }
+    }
+}
+
+/// The lifetime: absent is the default; out of range is refused, never
+/// clamped. `rule_cap` is the tightest `max_ttl` of a matching sharing rule.
+pub fn validate_ttl(requested: Option<u64>, rule_cap: Option<u64>) -> Result<u64, RvError> {
+    let ttl = requested.unwrap_or(DEFAULT_TTL_SECS);
+    if !(MIN_TTL_SECS..=MAX_TTL_SECS).contains(&ttl) {
+        return Err(bv_error_response_status!(
+            400,
+            format!(
+                "ttl must be between {MIN_TTL_SECS} seconds and 30 days ({MAX_TTL_SECS} seconds), got {ttl} seconds"
+            )
+        ));
+    }
+    if let Some(cap) = rule_cap {
+        if ttl > cap {
+            return Err(bv_error_response_status!(
+                403,
+                format!("a sharing rule caps shares of this secret at {cap} seconds; asked for {ttl}")
+            ));
+        }
+    }
+    Ok(ttl)
+}
+
+/// Parse a `ttl` field: whole seconds, or a duration such as `24h` or `30d`.
+pub fn parse_ttl(raw: &serde_json::Value) -> Result<u64, RvError> {
+    let invalid = || bv_error_response_status!(400, "ttl must be whole seconds or a duration such as 24h or 7d");
+    match raw {
+        serde_json::Value::Number(n) => n.as_u64().ok_or_else(invalid),
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            if let Ok(secs) = s.parse::<u64>() {
+                return Ok(secs);
+            }
+            humantime::parse_duration(s).map(|d| d.as_secs()).map_err(|_| invalid())
+        }
+        _ => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_limits_are_1_to_100_default_1() {
+        assert_eq!(validate_uses(None).unwrap(), 1);
+        assert_eq!(validate_uses(Some(1)).unwrap(), 1);
+        assert_eq!(validate_uses(Some(100)).unwrap(), 100);
+        for bad in [0, -1, 101, i64::MAX] {
+            assert!(matches!(validate_uses(Some(bad)), Err(RvError::ErrResponseStatus(400, _))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ttl_limits_are_up_to_30_days_default_1_day() {
+        assert_eq!(validate_ttl(None, None).unwrap(), 86_400);
+        assert_eq!(validate_ttl(Some(86_400), None).unwrap(), 86_400);
+        assert_eq!(validate_ttl(Some(30 * 86_400), None).unwrap(), 30 * 86_400);
+        assert_eq!(validate_ttl(Some(60), None).unwrap(), 60);
+        for bad in [0, 59, 30 * 86_400 + 1, u64::MAX] {
+            assert!(matches!(validate_ttl(Some(bad), None), Err(RvError::ErrResponseStatus(400, _))), "{bad}");
+        }
+        assert!(matches!(validate_ttl(Some(7201), Some(7200)), Err(RvError::ErrResponseStatus(403, _))));
+        assert_eq!(validate_ttl(Some(7200), Some(7200)).unwrap(), 7200);
+    }
+
+    #[test]
+    fn ttl_parses_seconds_and_durations() {
+        assert_eq!(parse_ttl(&serde_json::json!(3600)).unwrap(), 3600);
+        assert_eq!(parse_ttl(&serde_json::json!("3600")).unwrap(), 3600);
+        assert_eq!(parse_ttl(&serde_json::json!("24h")).unwrap(), 86_400);
+        assert_eq!(parse_ttl(&serde_json::json!("30d")).unwrap(), 30 * 86_400);
+        assert!(parse_ttl(&serde_json::json!("soon")).is_err());
+        assert!(parse_ttl(&serde_json::json!(-5)).is_err());
+        assert!(parse_ttl(&serde_json::json!(true)).is_err());
+    }
+
+    #[test]
+    fn labels_are_bounded_and_single_line() {
+        assert!(validate_label("db password for ACME").is_ok());
+        assert!(validate_label(&"x".repeat(MAX_LABEL_LEN)).is_ok());
+        assert!(validate_label(&"x".repeat(MAX_LABEL_LEN + 1)).is_err());
+        assert!(validate_label("two\nlines").is_err());
+    }
+
+    #[test]
+    fn unknown_or_missing_record_versions_are_refused() {
+        let v2 = br#"{"version":2,"seq":1,"grant_id":"g","reason":"revoked","at":1}"#;
+        assert!(decode_versioned::<RevocationEntry>("revocation", v2).is_err());
+        let none = br#"{"seq":1,"grant_id":"g","reason":"revoked","at":1}"#;
+        assert!(decode_versioned::<RevocationEntry>("revocation", none).is_err());
+        let v1 = br#"{"version":1,"seq":1,"grant_id":"g","reason":"revoked","at":1}"#;
+        assert_eq!(decode_versioned::<RevocationEntry>("revocation", v1).unwrap().seq, 1);
+    }
+
+    #[test]
+    fn a_live_grant_past_its_expiry_reads_as_expired() {
+        let mut g = sample_grant();
+        assert_eq!(g.effective_state(g.not_after - 1), GrantState::Issued);
+        assert_eq!(g.effective_state(g.not_after), GrantState::Expired);
+        g.state = GrantState::Revoked;
+        assert_eq!(g.effective_state(g.not_after + 10), GrantState::Revoked);
+    }
+
+    #[test]
+    fn names_and_ids_are_checked() {
+        assert!(valid_viewer_name("dmz-viewer.01"));
+        assert!(!valid_viewer_name("-lead"));
+        assert!(!valid_viewer_name("a/b"));
+        assert!(!valid_viewer_name(&"a".repeat(65)));
+        assert!(valid_grant_id("3f2b8c1e-0d4a-4c1b-9e7f-2a6b5c4d3e21"));
+        assert!(!valid_grant_id("3F2B8C1E-0D4A-4C1B-9E7F-2A6B5C4D3E21"));
+        assert!(!valid_grant_id("not-a-uuid"));
+    }
+
+    pub(crate) fn sample_grant() -> GrantRecord {
+        GrantRecord {
+            version: RECORD_VERSION,
+            id: "3f2b8c1e-0d4a-4c1b-9e7f-2a6b5c4d3e21".into(),
+            viewer: "dmz".into(),
+            viewer_epoch: 1,
+            kind: GrantKind::Static,
+            item: ItemRef { item_type: ItemType::Kv, path: "secret/team/db".into(), field: None, version: None },
+            label: String::new(),
+            max_uses: 1,
+            uses: 0,
+            created_at: 1_000,
+            not_after: 1_000 + 86_400,
+            state: GrantState::Issued,
+            failures: 0,
+            token_nonce: "00".repeat(32),
+            claim_code: None,
+            acknowledged_static_risk: true,
+            created_by: String::new(),
+            activated_at: None,
+            last_reveal_at: None,
+            ended_at: None,
+        }
+    }
+}

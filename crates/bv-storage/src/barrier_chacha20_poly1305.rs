@@ -131,6 +131,16 @@ impl Storage for ChaCha20Poly1305Barrier {
         Ok(Some(StorageEntry { key: key.to_string(), value: plain }))
     }
 
+    async fn get_uncached(&self, key: &str) -> Result<Option<StorageEntry>, RvError> {
+        if self.barrier_info.load().sealed {
+            return Err(RvError::ErrBarrierSealed);
+        }
+        match self.backend.get_uncached(key).await? {
+            Some(pe) => Ok(Some(StorageEntry { key: key.to_string(), value: self.decrypt(key, &pe.value)? })),
+            None => Ok(None),
+        }
+    }
+
     async fn put(&self, entry: &StorageEntry) -> Result<(), RvError> {
         if self.barrier_info.load().sealed {
             return Err(RvError::ErrBarrierSealed);

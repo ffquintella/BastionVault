@@ -250,6 +250,14 @@ pub enum Capability {
     // (`unsharable` until T591) is reserved: see `RETIRED_CAPABILITIES`.
     #[strum(to_string = "share")]
     Share = 1 << 21,
+    // External sharing capability (T611, features/third-party-sharing.md).
+    // Probe-only like `share`, and separate from it: `share` shares with
+    // identities, `share-external` publishes to a person outside the vault
+    // through a third-party grant. Neither implies the other, and no share
+    // record conveys it. The hyphenated name needs its own serde spelling.
+    #[strum(to_string = "share-external")]
+    #[serde(rename = "share-external")]
+    ShareExternal = 1 << 23,
 }
 
 /// Capability names a stored policy may still carry but that no longer mean
@@ -1095,10 +1103,44 @@ mod mod_policy_tests {
         assert!(Capability::iter().all(|c| c.to_bits() & bv_policy_core::CAP_RESERVED_22 == 0));
         // Every earlier capability keeps its bit (granting-policy maps and
         // the core key on them).
-        let earlier = Capability::iter().filter(|c| *c != Capability::Share);
+        let earlier = Capability::iter().filter(|c| !matches!(c, Capability::Share | Capability::ShareExternal));
         assert!(earlier.map(|c| c.to_bits()).all(|b| b < Capability::Share.to_bits()));
         let names: Vec<String> = Capability::iter().map(|c| c.to_string()).collect();
-        assert_eq!(names.last().map(String::as_str), Some("share"));
+        assert_eq!(names[names.len() - 2..], ["share".to_string(), "share-external".to_string()]);
+    }
+
+    // ── External sharing capability (T611) ─────────────────────────────
+
+    #[test]
+    fn share_external_has_its_own_name_and_bit() {
+        assert_eq!(Capability::from_str("share-external").unwrap(), Capability::ShareExternal);
+        assert_eq!(Capability::ShareExternal.to_string(), "share-external");
+        assert_eq!(Capability::ShareExternal.to_bits(), bv_policy_core::CAP_SHARE_EXTERNAL);
+        assert!(!Capability::ShareExternal.is_sql());
+        for typo in ["share_external", "shareexternal", "external", "Share-External"] {
+            assert!(Capability::from_str(typo).is_err(), "{typo}");
+        }
+    }
+
+    #[test]
+    fn share_external_parses_from_hcl_and_is_separate_from_share() {
+        let policy =
+            Policy::from_str(r#"path "secret/data/team/*" { capabilities = ["read", "share-external"] }"#).unwrap();
+        let team = &policy.paths[0];
+        assert_eq!(team.capabilities, vec![Capability::Read, Capability::ShareExternal]);
+        let bits = team.permissions.capabilities_bitmap;
+        assert!(bv_policy_core::share_external_granted(bits));
+        assert!(!bv_policy_core::share_granted(bits), "share-external does not imply share");
+        assert_eq!(to_granting_capabilities(bits), vec!["read", "share-external"]);
+
+        let share_only = Policy::from_str(r#"path "a/*" { capabilities = ["share"] }"#).unwrap();
+        assert!(!bv_policy_core::share_external_granted(share_only.paths[0].permissions.capabilities_bitmap));
+
+        let denied = Policy::from_str(r#"path "a/*" { capabilities = ["share-external", "deny"] }"#).unwrap();
+        assert_eq!(denied.paths[0].permissions.capabilities_bitmap, Capability::Deny.to_bits());
+
+        let legacy = Policy::from_str(r#"path "old/*" { policy = "sudo" }"#).unwrap();
+        assert_eq!(legacy.paths[0].permissions.capabilities_bitmap & bv_policy_core::CAP_SHARE_EXTERNAL, 0);
     }
 
     #[test]

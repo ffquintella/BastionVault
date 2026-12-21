@@ -13,6 +13,7 @@
 //! | which of these objects may this caller see? | rustion, resource listing |
 //! | does this caller hold `sudo` here? | rustion raw `session/open` |
 //! | which of these SQL privileges does this caller hold on a resource? | the SQL browser host calls (features/sql-browser.md §3.4) |
+//! | may this caller publish this KV secret to a third party? | third-party sharing (features/third-party-sharing.md, T611) |
 //!
 //! All of them take the caller's own `Request` rather than a synthesized one.
 //! That is load-bearing and was a real bug once: the identity-less
@@ -64,6 +65,42 @@ pub trait PolicyGate: Send + Sync {
         resource: &str,
         checks: &[SqlCheck],
     ) -> Result<Vec<SqlVerdict>, RvError>;
+
+    /// May the caller behind `req` publish the KV secret `kv_key` to a person
+    /// outside the vault through a third-party share grant (T611,
+    /// features/third-party-sharing.md § Authorization)?
+    ///
+    /// `kv_key` is the share store's key for the secret: `<router mount><name>`
+    /// (`secret/team/db`), namespace prefix included. The item's lock and the
+    /// sharing rules decide first and bind everyone, root included; a
+    /// `restrict` rule that names its grantees, or caps the capabilities a
+    /// share may carry below `read`, refuses an outsider too. Then the root
+    /// token passes; anyone else needs `share-external` **and** `read` on the
+    /// secret, with no `deny` on any path that names it. Owning the secret or
+    /// holding `share` is not enough, and no share record conveys
+    /// `share-external`.
+    ///
+    /// `Err` is a refusal, never something to retry around. `Ok` carries what
+    /// the engine itself still has to enforce on the grant.
+    ///
+    /// The default refuses (`403`): a gate that predates this question cannot
+    /// answer it, and silence must not publish a secret. The kernel's policy
+    /// module overrides it.
+    async fn authorize_share_external(&self, _req: &Request, _kv_key: &str) -> Result<ExternalShareLimits, RvError> {
+        Err(RvError::ErrResponseStatus(
+            403,
+            "this policy gate cannot decide share-external; sharing with a third party is refused".into(),
+        ))
+    }
+}
+
+/// What [`PolicyGate::authorize_share_external`] leaves to the engine: the
+/// limits a matching `restrict` sharing rule puts on a grant it allows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalShareLimits {
+    /// The tightest `max_ttl` of the matching `restrict` rules, in seconds;
+    /// `None` when no rule caps the lifetime.
+    pub max_ttl_secs: Option<u64>,
 }
 
 /// The SQL browser's privilege vocabulary and the synthetic paths it is
@@ -304,6 +341,55 @@ pub mod sql {
             for r in ["", "  ", "a/b", "*", "+", "..", ".", "db\u{0}", &"r".repeat(SQL_MAX_NAME_LEN + 1)] {
                 assert!(sql_check_path("", r, &SqlTarget::Server).is_err(), "{r:?}");
             }
+        }
+    }
+}
+
+#[cfg(all(test, not(feature = "sync_handler")))]
+mod gate_default_tests {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    use super::*;
+
+    /// A gate written before `share-external` existed implements only the
+    /// older questions.
+    struct OlderGate;
+
+    #[async_trait::async_trait]
+    impl PolicyGate for OlderGate {
+        async fn may_connect_target(&self, _: &Request, _: &str) -> bool {
+            true
+        }
+        async fn readable_targets(&self, _: &Request, targets: &[String]) -> Vec<bool> {
+            vec![true; targets.len()]
+        }
+        async fn caller_has_sudo(&self, _: &Request, _: &str) -> Result<bool, RvError> {
+            Ok(true)
+        }
+        async fn sql_privileges(
+            &self,
+            _: &Request,
+            _: SqlPurpose<'_>,
+            _: &str,
+            _: &[SqlCheck],
+        ) -> Result<Vec<SqlVerdict>, RvError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Security regression (T611): the default answer to `share-external` is
+    /// a refusal, even from a gate that allows everything else.
+    #[test]
+    fn a_gate_that_does_not_answer_share_external_refuses() {
+        let req = Request::default();
+        let mut fut = OlderGate.authorize_share_external(&req, "secret/team/db");
+        let polled = std::pin::Pin::new(&mut fut).poll(&mut Context::from_waker(Waker::noop()));
+        match polled {
+            Poll::Ready(Err(RvError::ErrResponseStatus(403, _))) => {}
+            other => panic!("expected a 403 refusal, got {:?}", other.map(|r| r.map(|_| ()))),
         }
     }
 }

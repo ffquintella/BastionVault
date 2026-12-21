@@ -25,6 +25,12 @@ impl Storage for BarrierView {
         }
     }
 
+    async fn get_uncached(&self, key: &str) -> Result<Option<StorageEntry>, RvError> {
+        self.sanity_check(key)?;
+        let storage_entry = self.barrier.get_uncached(self.expand_key(key).as_str()).await?;
+        Ok(storage_entry.map(|entry| StorageEntry { key: self.truncate_key(entry.key.as_str()), value: entry.value }))
+    }
+
     async fn put(&self, entry: &StorageEntry) -> Result<(), RvError> {
         self.sanity_check(entry.key.as_str())?;
         let nested = StorageEntry { key: self.expand_key(entry.key.as_str()), value: entry.value.clone() };
@@ -171,5 +177,67 @@ mod test {
         assert!(view.sanity_check("foo").is_ok());
         assert!(view.sanity_check("../foo").is_err());
         assert!(view.sanity_check("foo/../").is_err());
+    }
+
+    /// Two nodes over one store, node B behind the ciphertext read cache.
+    /// After node A's write, B's `get` still answers the old value (the
+    /// per-node staleness `features/caching.md` documents) and B's
+    /// `get_uncached` answers the new one, through either barrier.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn get_uncached_sees_another_nodes_write_past_the_read_cache() {
+        use crate::{
+            cache::CachingBackend,
+            test_support::{new_test_file_backend, new_test_temp_dir},
+        };
+        type NewBarrier = fn(Arc<dyn Backend>) -> Arc<dyn SecurityBarrier>;
+        let kinds: [(&str, NewBarrier); 2] = [
+            ("aes", |b| Arc::new(barrier_aes_gcm::AESGCMBarrier::new(b))),
+            ("chacha", |b| Arc::new(barrier_chacha20_poly1305::ChaCha20Poly1305Barrier::new(b))),
+        ];
+        for (kind, new_barrier) in kinds {
+            let dir = new_test_temp_dir(&format!("get_uncached_two_nodes_{kind}"));
+            let cached: Arc<dyn Backend> = Arc::new(CachingBackend::new(new_test_file_backend(&dir), 16, 30).unwrap());
+            let (node_a, node_b) = (new_barrier(new_test_file_backend(&dir)), new_barrier(cached));
+            let mut key = vec![0u8; node_b.key_length_range().1];
+            rand::rng().fill_bytes(key.as_mut_slice());
+            node_b.init(&key).await.unwrap();
+            node_b.unseal(&key).await.unwrap();
+            node_a.unseal(&key).await.unwrap();
+            let (view_a, view_b) = (BarrierView::new(node_a, "logical/m/"), BarrierView::new(node_b, "logical/m/"));
+
+            view_b.put(&StorageEntry { key: "grant/g".into(), value: b"uses=0".to_vec() }).await.unwrap();
+            assert_eq!(view_b.get("grant/g").await.unwrap().unwrap().value, b"uses=0");
+            std::thread::sleep(std::time::Duration::from_millis(75)); // stretto inserts asynchronously
+            view_a.put(&StorageEntry { key: "grant/g".into(), value: b"uses=1".to_vec() }).await.unwrap();
+
+            assert_eq!(view_b.get("grant/g").await.unwrap().unwrap().value, b"uses=0", "{kind}: stale through get");
+            let fresh = view_b.get_uncached("grant/g").await.unwrap().unwrap();
+            assert_eq!((fresh.key.as_str(), fresh.value.as_slice()), ("grant/g", b"uses=1".as_slice()), "{kind}");
+            assert!(view_b.get_uncached("grant/none").await.unwrap().is_none());
+            assert!(view_b.get_uncached("../escape").await.is_err(), "{kind}: the view's key check still applies");
+        }
+    }
+
+    /// A `Storage` that does not implement `get_uncached` refuses it rather
+    /// than reading through whatever cache it may sit on.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn the_default_uncached_read_refuses() {
+        struct NoForward;
+        #[maybe_async::maybe_async]
+        impl Storage for NoForward {
+            async fn list(&self, _: &str) -> Result<Vec<String>, RvError> {
+                Ok(vec![])
+            }
+            async fn get(&self, _: &str) -> Result<Option<StorageEntry>, RvError> {
+                Ok(Some(StorageEntry { key: "k".into(), value: b"maybe stale".to_vec() }))
+            }
+            async fn put(&self, _: &StorageEntry) -> Result<(), RvError> {
+                Ok(())
+            }
+            async fn delete(&self, _: &str) -> Result<(), RvError> {
+                Ok(())
+            }
+        }
+        assert!(NoForward.get_uncached("k").await.is_err());
     }
 }

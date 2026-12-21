@@ -1211,12 +1211,14 @@ fn granting_policy_names(perm: &Permissions) -> Vec<String> {
     out
 }
 
-/// Does a probed `bitmap` grant `capability`? Its own bit, except `share`,
-/// which `deny` withholds: `bv_policy_core::share_granted` (T588). The
-/// callers test `deny` themselves for every other capability.
+/// Does a probed `bitmap` grant `capability`? Its own bit, except `share`
+/// and `share-external`, which `deny` withholds:
+/// `bv_policy_core::share_granted` (T588) and `share_external_granted`
+/// (T611). The callers test `deny` themselves for every other capability.
 pub(crate) fn bitmap_grants(bitmap: u32, capability: Capability) -> bool {
     match capability {
         Capability::Share => bv_policy_core::share_granted(bitmap),
+        Capability::ShareExternal => bv_policy_core::share_external_granted(bitmap),
         _ => bitmap & capability.to_bits() != 0,
     }
 }
@@ -2956,6 +2958,47 @@ path "secret/data/docker/hub/*" { capabilities = ["read"] }
         let v = denied.explain_capability("secret/data/team/db", Capability::Share);
         assert!(!v.allowed && v.denied_by_deny);
         assert!(denied.explain_capability("secret/data/other/db", Capability::Share).allowed);
+    }
+
+    /// T611: `share-external` is its own capability. `share` does not imply
+    /// it, deny withholds it, and a `shared`-scoped rule never conveys it
+    /// through a share record, whatever the share carries.
+    #[test]
+    fn share_external_is_separate_from_share_and_no_share_conveys_it() {
+        let target = "secret/data/team/db";
+        let external = acl_from(&[("x", r#"path "secret/data/team/*" { capabilities = ["read", "share-external"] }"#)]);
+        assert!(external.explain_capability(target, Capability::ShareExternal).allowed);
+        assert!(!external.explain_capability(target, Capability::Share).allowed);
+        let share_only = acl_from(&[("s", r#"path "secret/data/team/*" { capabilities = ["read", "share"] }"#)]);
+        assert!(!share_only.explain_capability(target, Capability::ShareExternal).allowed);
+        let denied = acl_from(&[
+            ("x", r#"path "secret/data/*" { capabilities = ["read", "share-external"] }"#),
+            ("deny", r#"path "secret/data/team/*" { capabilities = ["deny"] }"#),
+        ]);
+        let v = denied.explain_capability(target, Capability::ShareExternal);
+        assert!(!v.allowed && v.denied_by_deny);
+
+        let scoped = acl_from(&[(
+            "shared",
+            "path \"secret/data/team/*\" {\n capabilities = [\"read\", \"share-external\"]\n scopes = [\"shared\"]\n}",
+        )]);
+        let mut auth = Auth::default();
+        auth.metadata.insert("entity_id".to_string(), "entity-grantee".to_string());
+        // Every capability a share record can carry (share_store::normalize_capabilities
+        // drops any other name, `share-external` included).
+        let every = ["read", "list", "update", "delete", "create", "connect"];
+        for shared in [vec!["read".to_string()], every.iter().map(|c| c.to_string()).collect()] {
+            let probe = Request {
+                operation: Operation::Read,
+                path: target.to_string(),
+                auth: Some(auth.clone()),
+                target_shared_caps: shared.clone(),
+                share_capability_override: Some(Capability::ShareExternal.to_string()),
+                ..Default::default()
+            };
+            let bits = scoped.allow_operation(&probe, true).unwrap().capabilities_bitmap;
+            assert!(!bv_policy_core::share_external_granted(bits), "{shared:?}");
+        }
     }
 
     /// The root ACL carries no rule; `share` holds everywhere for it.

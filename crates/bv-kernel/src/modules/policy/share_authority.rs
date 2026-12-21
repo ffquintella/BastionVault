@@ -19,7 +19,7 @@ use super::{
 use crate::{
     bv_error_response_status, bv_error_string,
     errors::RvError,
-    kernel_api::policy::SqlCapability,
+    kernel_api::policy::{ExternalShareLimits, SqlCapability},
     logical::{Operation, Request},
     modules::identity::{OwnerStore, ShareTargetKind},
     router::Router,
@@ -98,6 +98,67 @@ pub fn decide_share(
         403,
         "only the target's owner, an administrator, or a caller whose policy grants `share` on {} can manage its \
          shares",
+        authority.acl_path
+    ))
+}
+
+/// What `req`'s caller's policies say about publishing one KV secret to a
+/// person outside the vault (T611, features/third-party-sharing.md
+/// § Authorization). Built by [`PolicyStore::authorize_share_external`],
+/// decided by [`decide_share_external`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExternalShareAuthority {
+    /// The caller's ACL is the root ACL.
+    pub is_root: bool,
+    /// `share-external` holds on the secret's policy path, no `deny` applies.
+    pub share_external: bool,
+    /// `read` holds on the secret's policy path, no `deny` applies: nobody
+    /// publishes what they could not read themselves.
+    pub read: bool,
+    /// The secret's policy path, as the refusals name it.
+    pub acl_path: String,
+}
+
+/// Decide an external share of one secret. The item's lock and a `deny`
+/// sharing rule refuse first, whoever asks, root included, exactly as for
+/// `share` (S126). A `restrict` rule that names its grantees refuses an
+/// outsider, who is none of them, and one whose capability ceiling leaves out
+/// `read` refuses a grant that exists to reveal the secret. Then root passes;
+/// anyone else needs `share-external` and `read`. Owning the secret or being
+/// an administrator is not enough on its own: `share` lets an operator share
+/// with a colleague, and must not let them publish outside.
+pub fn decide_share_external(
+    authority: &ExternalShareAuthority,
+    rules: &SharingVerdict,
+) -> Result<ExternalShareLimits, RvError> {
+    rules.refuse_grant(&authority.acl_path)?;
+    if let Some(ceiling) = &rules.ceiling {
+        if ceiling.allowed_grantees.is_some() {
+            return Err(bv_error_response_status!(
+                403,
+                "sharing {} is restricted to named grantees by sharing rule(s) {}; a person outside the vault is \
+                 none of them, so it cannot be shared externally",
+                authority.acl_path,
+                ceiling.rules.join(", ")
+            ));
+        }
+        if ceiling.max_capabilities.as_ref().is_some_and(|caps| !caps.contains("read")) {
+            return Err(bv_error_response_status!(
+                403,
+                "sharing rule(s) {} cap the shares of {} below `read`, and an external share reveals the secret",
+                ceiling.rules.join(", "),
+                authority.acl_path
+            ));
+        }
+    }
+    let limits = ExternalShareLimits { max_ttl_secs: rules.ceiling.as_ref().and_then(|c| c.max_ttl_secs) };
+    if authority.is_root || (authority.share_external && authority.read) {
+        return Ok(limits);
+    }
+    Err(bv_error_response_status!(
+        403,
+        "publishing {} outside the vault needs both `share-external` and `read` on it; owning it or holding \
+         `share` is not enough",
         authority.acl_path
     ))
 }
@@ -207,6 +268,18 @@ impl PolicyStore {
     /// share override `share`, which no share record names, so a share never
     /// conveys `share` nor anything a grantee could pass on.
     async fn share_probe(&self, acl: &ACL, req: &Request, path: &str) -> Result<(u32, u32), RvError> {
+        self.sharing_probe(acl, req, path, Capability::Share).await
+    }
+
+    /// [`Self::share_probe`] with the share override `sharing_cap`: `share`,
+    /// or `share-external` (T611), which no share record names either.
+    async fn sharing_probe(
+        &self,
+        acl: &ACL,
+        req: &Request,
+        path: &str,
+        sharing_cap: Capability,
+    ) -> Result<(u32, u32), RvError> {
         let ns = req.namespace_path.as_deref();
         let mut probe = Request::new(path);
         probe.operation = Operation::Read;
@@ -219,9 +292,40 @@ impl PolicyStore {
             probe.target_shared_caps = resolve_target_shared_caps(&self.core, &probe).await;
         }
         let restrict = acl.allow_operation(&probe, true)?.capabilities_bitmap;
-        probe.share_capability_override = Some(Capability::Share.to_string());
+        probe.share_capability_override = Some(sharing_cap.to_string());
         let grant = acl.allow_operation(&probe, true)?.capabilities_bitmap;
         Ok((restrict, grant))
+    }
+
+    /// May `req`'s caller publish the KV secret `kv_key` (a share-store key)
+    /// to a third party (T611)? See [`decide_share_external`]. Every read
+    /// failure is an error: an unreadable lock, rule or ACL never passes.
+    pub async fn authorize_share_external(&self, req: &Request, kv_key: &str) -> Result<ExternalShareLimits, RvError> {
+        let auth = req.auth.as_ref().ok_or_else(|| bv_error_response_status!(401, "no authenticated caller"))?;
+        let ns = req.namespace_path.as_deref();
+        let kind = ShareTargetKind::KvSecret;
+        let verdict = self.sharing_verdict(kind, kv_key, ns).await?;
+        let paths = share_paths(&self.router, kind, kv_key, ns)?;
+        let mut authority = ExternalShareAuthority { acl_path: paths.primary.clone(), ..Default::default() };
+        let acl = self.new_acl_for_request(&auth.policies, None, auth, ns).await?;
+        if acl.root {
+            authority.is_root = true;
+            return decide_share_external(&authority, &verdict);
+        }
+        let mut denied = false;
+        for form in &paths.forms {
+            let (restrict, grant) = self.sharing_probe(&acl, req, form, Capability::ShareExternal).await?;
+            denied |= restrict & Capability::Deny.to_bits() != 0;
+            if *form == paths.primary {
+                authority.read = restrict & Capability::Read.to_bits() != 0;
+                authority.share_external = bv_policy_core::share_external_granted(grant);
+            }
+        }
+        if denied {
+            authority.read = false;
+            authority.share_external = false;
+        }
+        decide_share_external(&authority, &verdict)
     }
 
     /// What `req`'s caller's policies say about sharing the target `key` of
@@ -457,6 +561,66 @@ mod tests {
 
     use ShareAction::{Grant, Manage};
     use ShareTargetKind::{AssetGroup, KvSecret, Resource};
+
+    fn external(is_root: bool, share_external: bool, read: bool) -> ExternalShareAuthority {
+        ExternalShareAuthority { is_root, share_external, read, acl_path: "secret/data/team/db".into() }
+    }
+
+    fn restrict(allowed_grantees: &[&str], max_capabilities: &[&str], max_ttl_secs: Option<u64>) -> SharingVerdict {
+        let rule = SharingRule {
+            v: 1,
+            name: "bounded".into(),
+            namespace: String::new(),
+            matcher: RuleMatch { path: "secret/data/team/*".into() },
+            share: ShareEffect::Restrict,
+            allowed_grantees: allowed_grantees.iter().map(|s| s.to_string()).collect(),
+            max_capabilities: max_capabilities.iter().map(|s| s.to_string()).collect(),
+            require_expiry: max_ttl_secs.is_some(),
+            max_ttl_secs,
+            description: String::new(),
+            updated_at: String::new(),
+            updated_by: String::new(),
+        };
+        evaluate(&[rule], &["secret/data/team/db".into()], None)
+    }
+
+    /// T611: `share-external` and `read` are both needed; neither alone,
+    /// nor `share`, nor ownership (which this decision never consults).
+    #[test]
+    fn an_external_share_needs_share_external_and_read() {
+        assert!(decide_share_external(&external(false, true, true), &open()).is_ok());
+        for (share_external, read) in [(true, false), (false, true), (false, false)] {
+            let err = decide_share_external(&external(false, share_external, read), &open()).unwrap_err();
+            assert!(matches!(err, RvError::ErrResponseStatus(403, _)), "{share_external} {read}: {err:?}");
+        }
+        assert!(decide_share_external(&external(true, false, false), &open()).is_ok(), "root passes the ACL");
+    }
+
+    /// T611: a lock or a `deny` rule refuses an external share, root included.
+    #[test]
+    fn a_lock_or_a_deny_rule_refuses_an_external_share_root_included() {
+        for verdict in [denied(), locked()] {
+            for authority in [external(true, false, false), external(false, true, true)] {
+                let err = decide_share_external(&authority, &verdict).unwrap_err();
+                assert!(matches!(err, RvError::ErrResponseStatus(403, _)), "{err:?}");
+            }
+        }
+    }
+
+    /// T611: a `restrict` rule naming grantees, or capping below `read`,
+    /// refuses an outsider; a lifetime cap is handed to the engine.
+    #[test]
+    fn restrict_rules_bound_an_external_share() {
+        let grantees = restrict(&["group_user:sre"], &[], None);
+        assert!(decide_share_external(&external(true, false, false), &grantees).is_err());
+        let list_only = restrict(&[], &["list"], None);
+        assert!(decide_share_external(&external(false, true, true), &list_only).is_err());
+        let with_read = restrict(&[], &["read", "list"], None);
+        assert_eq!(decide_share_external(&external(false, true, true), &with_read).unwrap().max_ttl_secs, None);
+        let ttl = restrict(&[], &[], Some(7200));
+        let limits = decide_share_external(&external(false, true, true), &ttl).unwrap();
+        assert_eq!(limits.max_ttl_secs, Some(7200));
+    }
 
     /// The owner keeps every right while no lock or rule applies.
     #[test]

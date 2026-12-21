@@ -23,8 +23,9 @@
 //! - [`compare`] / [`MostSpecific`] — which non-exact rule is the most specific.
 //! - [`merge_caps`] — how two rules with an identical path combine.
 //! - [`CAP_PROBE_ONLY`] — `connect`, the eleven SQL capabilities and the
-//!   sharing pair, which no operation requires and the decision treats as
-//!   plain bits (theorem T9); [`share_granted`] reads the sharing pair.
+//!   sharing pair (`share`, `share-external`), which no operation requires
+//!   and the decision treats as plain bits (theorem T9); [`share_granted`]
+//!   and [`share_external_granted`] read the sharing pair.
 //!
 //! The crate is `no_std`, `unsafe`-free and has no dependencies, so
 //! `cargo kani -p bv-policy-core` builds and verifies it in isolation. The
@@ -138,12 +139,20 @@ pub const CAP_SHARE: u32 = 1 << 21;
 /// No capability carries it; a stored policy naming `unsharable` is parsed
 /// with the word dropped, so no bitmap ever holds this bit again.
 pub const CAP_RESERVED_22: u32 = 1 << 22;
+/// `share-external` — the caller may publish the targets under the path to a
+/// person outside the vault through a third-party share grant (T611,
+/// features/third-party-sharing.md). Separate from [`CAP_SHARE`], which shares
+/// with identities: holding one says nothing about the other. Probe-only like
+/// `share`: no [`Op`] requires it, nothing implies it, and no share record can
+/// convey it (a share names only [`ShareCap`]s).
+pub const CAP_SHARE_EXTERNAL: u32 = 1 << 23;
 
-/// The capabilities no [`Op`] requires: `connect`, the SQL family and
-/// `share`. They are only ever asked about in a capability probe, never
-/// granted as an operation. Theorem T9 (`docs/verification.md`) proves the
-/// decision core treats them as inert everywhere except in their own bit.
-pub const CAP_PROBE_ONLY: u32 = CAP_CONNECT | CAP_SQL_ALL | CAP_SHARE;
+/// The capabilities no [`Op`] requires: `connect`, the SQL family, `share`
+/// and `share-external`. They are only ever asked about in a capability
+/// probe, never granted as an operation. Theorem T9 (`docs/verification.md`)
+/// proves the decision core treats them as inert everywhere except in their
+/// own bit.
+pub const CAP_PROBE_ONLY: u32 = CAP_CONNECT | CAP_SQL_ALL | CAP_SHARE | CAP_SHARE_EXTERNAL;
 
 /// Does a probed bitmap grant `share`? Only with `share` and without `deny`.
 /// A probe's deny is already exactly [`CAP_DENY`]; testing it here keeps a
@@ -151,6 +160,12 @@ pub const CAP_PROBE_ONLY: u32 = CAP_CONNECT | CAP_SQL_ALL | CAP_SHARE;
 /// all is not a capability: sharing rules and item locks decide it (T591).
 pub const fn share_granted(caps: u32) -> bool {
     caps & CAP_SHARE != 0 && caps & CAP_DENY == 0
+}
+
+/// Does a probed bitmap grant `share-external`? Only with that bit and
+/// without `deny`; `share` does not imply it, nor it `share` (T611).
+pub const fn share_external_granted(caps: u32) -> bool {
+    caps & CAP_SHARE_EXTERNAL != 0 && caps & CAP_DENY == 0
 }
 
 /// Verification bound, not a production limit: the proofs consider every

@@ -1,0 +1,92 @@
+[package]
+name = "bv-engine-third-party"
+version = "0.41.0"
+edition = "2021"
+description = "BastionVault's third-party sharing engine: viewer registry, use- and time-limited share grants and signed, viewer-encrypted share tokens"
+license = "Apache-2.0"
+repository = "https://github.com/ffquintella/BastionVault"
+
+publish = ["uox-bastionvault"]
+
+# Tier 3 (roadmaps/workspace-decomposition.md § Phase 3): bv-kernel-api and
+# Tier 0 only. features/third-party-sharing.md (S128), Phase 1 (T611): the
+# vault side of sharing a secret with a person outside the vault. Every
+# primitive comes from `bv_crypto` or a vetted crate already in the workspace
+# graph; nothing here is a new scheme. No openssl-sys, no aws-lc-sys.
+
+[dependencies]
+bv-errors = { path = "../bv-errors", version = "0.41.0", registry = "uox-bastionvault" }
+# `Context` is named by the `new_path!` expansion.
+bv-context = { path = "../bv-context", version = "0.41.0", registry = "uox-bastionvault" }
+bv-logical = { path = "../bv-logical", version = "0.42.0", registry = "uox-bastionvault" }
+bv-storage = { path = "../bv-storage", version = "0.41.0", registry = "uox-bastionvault" }
+# `PolicyGate::authorize_share_external` (the `share-external` capability)
+# and the namespace helpers.
+bv-kernel-api = { path = "../bv-kernel-api", version = "0.42.0", registry = "uox-bastionvault" }
+# `grant.*` events go to the audit broker as `AuditEntry::event` entries, the
+# path the other engines' events use.
+bv-audit = { path = "../bv-audit", version = "0.42.0", registry = "uox-bastionvault" }
+# ML-KEM-768 + ChaCha20-Poly1305 (`KemDemEnvelopeV1`) to encrypt a token to
+# its viewer, ML-DSA-65 key generation and signing for the vault's
+# grant-signing key.
+bv_crypto = { path = "../bv_crypto", version = "0.42.0", registry = "uox-bastionvault" }
+# ML-DSA-65 verification against a *public* key (the viewer's pinned request
+# key, and the vault's key in `token::open`). `bv_crypto` verifies only from a
+# seed; the transit, PKI and Rustion engines verify through fips204 the same
+# way. Same version and features as theirs, so no new crate is built.
+fips204 = { version = "0.5", default-features = false, features = ["default-rng", "ml-dsa-65"] }
+# CBOR for the versioned token body and the viewer's signed requests. Already
+# in the graph through bv_crypto (BVRG-v1) and the Rustion engine.
+ciborium = "0.2"
+# Argon2id for the optional claim code, stored only as a salted hash. Already
+# in the graph through the root crate's export KDF; same version and features.
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
+
+async-trait = "0.1"
+base64 = "0.23"
+hex = "0.4"
+humantime = "2.3"
+log = "0.4"
+maybe-async = "0.2"
+rand = "^0.10"
+serde = { version = "^1.0", features = ["derive", "rc", "alloc"] }
+serde_json = "^1.0"
+# Key fingerprints (SHA-256 over both public keys).
+sha2 = "0.11"
+# Constant-time comparison of the token nonce and the claim-code hash.
+subtle = "2.6"
+# Process-local half of the write lock; the storage lock is the cluster-wide
+# half. Same version line as the other engines.
+tokio = { version = "1.52", features = ["sync"] }
+# Grant ids.
+uuid = { version = "1", features = ["v4"] }
+# Wipes the signing seed, the decrypted token and the claim code.
+zeroize = { version = "1.8", features = ["zeroize_derive"] }
+
+[dev-dependencies]
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "sync"] }
+
+[features]
+default = []
+sync_handler = [
+    "maybe-async/is_sync",
+    "bv-storage/sync_handler",
+    "bv-logical/sync_handler",
+    "bv-kernel-api/sync_handler",
+    "bv-audit/sync_handler",
+]
+
+# Lints this crate's code trips, all of which the root crate already allows.
+# Per-crate rather than a `[workspace.lints]` block, for the reason recorded in
+# `bv-logical`'s manifest.
+[lints.clippy]
+field_reassign_with_default = "allow"
+type_complexity = "allow"
+result_large_err = "allow"
+
+[package.metadata.cargo-machete]
+ignored = [
+    # Pulled in by the `#[maybe_async::maybe_async]` attribute's async
+    # expansion, which is a token stream to a static `use` scan.
+    "async-trait",
+]

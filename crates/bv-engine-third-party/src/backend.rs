@@ -1,0 +1,619 @@
+//! The `v2/third-party/...` logical surface. Every handler runs
+//! [`ThirdPartyBackendInner::guard`] first: v2 only, root namespace only,
+//! root-table mount only. The logic lives in [`crate::service`].
+
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{json, Map, Value};
+use zeroize::Zeroizing;
+
+use crate::{
+    bv_error_response_status, bv_error_string,
+    context::Context,
+    errors::RvError,
+    kernel_api::{namespace::caller_namespace, policy::ExternalShareLimits, VaultCtx},
+    logical::{Backend, Field, FieldType, LogicalBackend, Operation, Path, PathOperation, Request, Response},
+    model::{parse_ttl, GrantKind, GrantRecord, ItemRef, ItemType, ViewerRecord, MAX_FAILURES},
+    new_fields, new_fields_internal, new_logical_backend, new_logical_backend_internal, new_path, new_path_internal,
+    service::{AuditSink, ItemSource, NewGrant, Service, ShareAuthorizer, STATIC_RISK_WARNING},
+    viewer_request, THIRD_PARTY_LOGICAL_TYPE,
+};
+
+/// Served without a vault token: the viewer signs these requests instead.
+pub const UNAUTH_PATHS: &[&str] = &["redeem", "revocations"];
+
+static THIRD_PARTY_BACKEND_HELP: &str = r#"
+Third Party Sharing publishes one KV secret to a person outside the vault
+through a registered Share Viewer. An operator registers the viewer's public
+keys, then creates a grant: one item, one viewer, a use limit (1-100) and a
+lifetime (up to 30 days). The grant's token is returned once; only that viewer
+can open it, and it names the item rather than carrying it. The viewer calls
+`redeem` with signed requests to activate the grant and reveal the item.
+Served under /v2 only, from the root namespace only.
+"#;
+
+pub struct ThirdPartyBackendInner {
+    pub core: Arc<dyn VaultCtx>,
+}
+
+pub struct ThirdPartyBackend {
+    pub inner: Arc<ThirdPartyBackendInner>,
+}
+
+impl ThirdPartyBackend {
+    pub fn new(core: Arc<dyn VaultCtx>) -> Self {
+        Self { inner: Arc::new(ThirdPartyBackendInner { core }) }
+    }
+
+    pub fn new_backend(&self) -> LogicalBackend {
+        let h_viewer_list = self.inner.clone();
+        let h_viewer_read = self.inner.clone();
+        let h_viewer_register = self.inner.clone();
+        let h_viewer_rotate = self.inner.clone();
+        let h_viewer_disable = self.inner.clone();
+        let h_signing_key = self.inner.clone();
+        let h_grant_list = self.inner.clone();
+        let h_grant_create = self.inner.clone();
+        let h_grant_read = self.inner.clone();
+        let h_grant_revoke = self.inner.clone();
+        let h_redeem = self.inner.clone();
+        let h_revocations = self.inner.clone();
+
+        let mut backend = new_logical_backend!({
+            paths: [
+                {
+                    pattern: r"viewers/?$",
+                    operations: [
+                        {op: Operation::List, handler: h_viewer_list.handle_viewer_list}
+                    ],
+                    help: "List registered Share Viewers."
+                },
+                {
+                    pattern: r"viewers/(?P<name>[^/]+)$",
+                    fields: {
+                        "name": { field_type: FieldType::Str, required: false, description: "Viewer name." },
+                        "kem_public_key": { field_type: FieldType::Str, required: false, description: "ML-KEM-768 encapsulation key, base64." },
+                        "dsa_public_key": { field_type: FieldType::Str, required: false, description: "ML-DSA-65 verifying key, base64." },
+                        "fingerprint": { field_type: FieldType::Str, required: false, description: "The fingerprint the viewer's operator confirmed out of band." }
+                    },
+                    operations: [
+                        {op: Operation::Read, handler: h_viewer_read.handle_viewer_read},
+                        {op: Operation::Write, handler: h_viewer_register.handle_viewer_register}
+                    ],
+                    help: "Register or read a Share Viewer."
+                },
+                {
+                    pattern: r"viewers/(?P<name>[^/]+)/rotate$",
+                    fields: {
+                        "name": { field_type: FieldType::Str, required: false, description: "Viewer name." },
+                        "kem_public_key": { field_type: FieldType::Str, required: false, description: "New ML-KEM-768 encapsulation key, base64." },
+                        "dsa_public_key": { field_type: FieldType::Str, required: false, description: "New ML-DSA-65 verifying key, base64." },
+                        "fingerprint": { field_type: FieldType::Str, required: false, description: "The new fingerprint, confirmed out of band." }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_viewer_rotate.handle_viewer_rotate}
+                    ],
+                    help: "Replace a viewer's keys. Its live grants are revoked."
+                },
+                {
+                    pattern: r"viewers/(?P<name>[^/]+)/disable$",
+                    fields: {
+                        "name": { field_type: FieldType::Str, required: false, description: "Viewer name." }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_viewer_disable.handle_viewer_disable}
+                    ],
+                    help: "Disable a viewer: no new grant targets it, its requests are refused and its live grants are revoked."
+                },
+                {
+                    pattern: r"signing-key$",
+                    operations: [
+                        {op: Operation::Read, handler: h_signing_key.handle_signing_key}
+                    ],
+                    help: "The public half of the vault's grant-signing key, for viewers to pin."
+                },
+                {
+                    pattern: r"grants/?$",
+                    fields: {
+                        "viewer": { field_type: FieldType::Str, required: false, description: "The viewer the grant is for." },
+                        "item_path": { field_type: FieldType::Str, required: false, description: "The KV secret, <mount>/<name>." },
+                        "field": { field_type: FieldType::Str, required: false, description: "One field of the secret; all fields when absent." },
+                        "version": { field_type: FieldType::Int, required: false, description: "A pinned kv-v2 version; the current one when absent." },
+                        "max_uses": { field_type: FieldType::Int, required: false, description: "Reveals allowed, 1-100 (default 1)." },
+                        "ttl": { field_type: FieldType::DurationSecond, required: false, description: "Lifetime, at most 30 days (default 24h)." },
+                        "kind": { field_type: FieldType::Str, required: false, description: "static (default) or dynamic (not yet available)." },
+                        "acknowledge_static_risk": { field_type: FieldType::Bool, required: false, description: "Required for a static share." },
+                        "label": { field_type: FieldType::Str, required: false, description: "Shown to the recipient." },
+                        "claim_code": { field_type: FieldType::SecretStr, required: false, description: "Optional code the recipient must enter to activate." }
+                    },
+                    operations: [
+                        {op: Operation::List, handler: h_grant_list.handle_grant_list},
+                        {op: Operation::Write, handler: h_grant_create.handle_grant_create}
+                    ],
+                    help: "List grants, or create one; its token is returned once."
+                },
+                {
+                    pattern: r"grants/(?P<id>[^/]+)$",
+                    fields: {
+                        "id": { field_type: FieldType::Str, required: false, description: "Grant id." }
+                    },
+                    operations: [
+                        {op: Operation::Read, handler: h_grant_read.handle_grant_read},
+                        {op: Operation::Delete, handler: h_grant_revoke.handle_grant_revoke}
+                    ],
+                    help: "Read a grant, or revoke it (DELETE)."
+                },
+                {
+                    pattern: r"redeem$",
+                    fields: {
+                        "request": { field_type: FieldType::SecretStr, required: false, description: "The signed viewer request (CBOR, base64url)." },
+                        "signature": { field_type: FieldType::Str, required: false, description: "ML-DSA-65 signature over request, base64url." }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_redeem.handle_redeem}
+                    ],
+                    help: "Viewer only: activate, reveal or report a PIN failure."
+                },
+                {
+                    pattern: r"revocations$",
+                    fields: {
+                        "request": { field_type: FieldType::Str, required: false, description: "The signed viewer request (CBOR, base64url)." },
+                        "signature": { field_type: FieldType::Str, required: false, description: "ML-DSA-65 signature over request, base64url." }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_revocations.handle_revocations}
+                    ],
+                    help: "Viewer only: the viewer's revocation list since a cursor."
+                }
+            ],
+            help: THIRD_PARTY_BACKEND_HELP,
+        });
+        backend.unauth_paths = Arc::new(UNAUTH_PATHS.iter().map(|p| p.to_string()).collect());
+        backend
+    }
+}
+
+/// Whether the request reached this backend through a `third-party` mount of
+/// the root mount table (the idp engine's rule, for the same reason).
+fn served_by_root_mount(ctx: &dyn VaultCtx, req: &Request) -> Result<bool, RvError> {
+    let Some(served) = req.storage.as_ref() else {
+        return Ok(false);
+    };
+    let mounts = ctx.mounts_router();
+    // Collect first: never hold a mount-table lock while taking the router's.
+    let mut paths = Vec::new();
+    for entry in mounts.mounts.entries.read()?.values() {
+        let entry = entry.read()?;
+        if entry.logical_type == THIRD_PARTY_LOGICAL_TYPE {
+            paths.push(format!("{}{}", mounts.router_prefix, entry.path));
+        }
+    }
+    let router = ctx.router();
+    for path in paths {
+        if let Some(view) = router.matching_view(&path)? {
+            if std::ptr::addr_eq(Arc::as_ptr(served), Arc::as_ptr(&view)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn now_secs() -> Result<i64, RvError> {
+    let secs =
+        SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| bv_error_string!("system clock is before 1970"))?;
+    i64::try_from(secs.as_secs()).map_err(|_| bv_error_string!("system clock is out of range"))
+}
+
+fn field(req: &Request, key: &str) -> Result<Option<Value>, RvError> {
+    match req.get_data(key) {
+        Ok(Value::Null) => Ok(None),
+        Ok(v) => Ok(Some(v)),
+        Err(RvError::ErrRequestFieldNotFound) | Err(RvError::ErrRequestNoData) => Ok(None),
+        Err(RvError::ErrRequestFieldInvalid) => {
+            Err(bv_error_response_status!(400, format!("field `{key}` has the wrong type")))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn str_field(req: &Request, key: &str) -> Result<Option<String>, RvError> {
+    match field(req, key)? {
+        None => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(bv_error_response_status!(400, format!("field `{key}` must be a string"))),
+    }
+}
+
+fn required_str(req: &Request, key: &str) -> Result<String, RvError> {
+    str_field(req, key)?
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bv_error_response_status!(400, format!("`{key}` is required")))
+}
+
+fn int_field(req: &Request, key: &str) -> Result<Option<i64>, RvError> {
+    let invalid = || bv_error_response_status!(400, format!("field `{key}` must be a whole number"));
+    match field(req, key)? {
+        None => Ok(None),
+        Some(Value::Number(n)) => n.as_i64().map(Some).ok_or_else(invalid),
+        Some(Value::String(s)) => s.trim().parse::<i64>().map(Some).map_err(|_| invalid()),
+        Some(_) => Err(invalid()),
+    }
+}
+
+fn viewer_map(v: &ViewerRecord) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("name".into(), json!(v.name));
+    m.insert("fingerprint".into(), json!(v.fingerprint));
+    m.insert("epoch".into(), json!(v.epoch));
+    m.insert("disabled".into(), json!(v.disabled));
+    m.insert("kem_public_key".into(), json!(v.kem_public_key));
+    m.insert("dsa_public_key".into(), json!(v.dsa_public_key));
+    m.insert("created_at".into(), json!(v.created_at));
+    m.insert("updated_at".into(), json!(v.updated_at));
+    m
+}
+
+/// A grant as an operator sees it: never the token, its nonce or the claim
+/// code hash.
+fn grant_map(g: &GrantRecord, now: i64) -> Result<Map<String, Value>, RvError> {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(g.id));
+    m.insert("viewer".into(), json!(g.viewer));
+    m.insert("viewer_epoch".into(), json!(g.viewer_epoch));
+    m.insert("kind".into(), json!(g.kind.as_str()));
+    m.insert("item".into(), serde_json::to_value(&g.item)?);
+    m.insert("label".into(), json!(g.label));
+    m.insert("state".into(), json!(g.effective_state(now).as_str()));
+    m.insert("uses".into(), json!(g.uses));
+    m.insert("max_uses".into(), json!(g.max_uses));
+    m.insert("failures".into(), json!(g.failures));
+    m.insert("max_failures".into(), json!(MAX_FAILURES));
+    m.insert("created_at".into(), json!(g.created_at));
+    m.insert("not_after".into(), json!(g.not_after));
+    m.insert("claim_code_required".into(), json!(g.claim_code.is_some()));
+    m.insert("acknowledged_static_risk".into(), json!(g.acknowledged_static_risk));
+    m.insert("created_by".into(), json!(g.created_by));
+    m.insert("activated_at".into(), json!(g.activated_at));
+    m.insert("last_reveal_at".into(), json!(g.last_reveal_at));
+    m.insert("ended_at".into(), json!(g.ended_at));
+    Ok(m)
+}
+
+/// The caller as the audit record names it, without the request body (which
+/// can hold a claim code) and without copying it.
+fn audit_identity(req: &mut Request) -> Request {
+    let body = req.body.take();
+    let data = req.data.take();
+    let who = req.clone();
+    req.body = body;
+    req.data = data;
+    who
+}
+
+/// Reads the shared KV secret through the router, under the vault's own
+/// authority: the caller's `share-external` and `read` were checked when the
+/// grant was created.
+pub struct RouterItems {
+    core: Arc<dyn VaultCtx>,
+}
+
+#[maybe_async::maybe_async]
+impl ItemSource for RouterItems {
+    async fn read(&self, item: &ItemRef) -> Result<Option<Map<String, Value>>, RvError> {
+        let ItemType::Kv = item.item_type;
+        let router = self.core.router();
+        let Some(entry) = router.matching_mount_entry(&item.path)? else {
+            return Ok(None);
+        };
+        let (logical_type, tainted) = {
+            let entry = entry.read()?;
+            (entry.logical_type.clone(), entry.tainted)
+        };
+        let mount = router.matching_mount(&item.path)?;
+        let name = item.path.strip_prefix(mount.as_str()).unwrap_or_default();
+        if tainted || name.is_empty() {
+            return Ok(None);
+        }
+        let mut sub = match logical_type.as_str() {
+            "kv" if item.version.is_none() => Request::new(&item.path),
+            "kv-v2" => {
+                let mut sub = Request::new(format!("{mount}data/{name}"));
+                if let Some(version) = item.version {
+                    sub.data = Some(Map::from_iter([("version".to_string(), json!(version))]));
+                }
+                sub
+            }
+            _ => return Ok(None),
+        };
+        sub.operation = Operation::Read;
+        let response = match router.handle_request(&mut sub).await {
+            Ok(r) => r,
+            Err(RvError::ErrModuleKvV2VersionNotFound | RvError::ErrModuleKvV2VersionDestroyed) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(data) = response.and_then(|r| r.data) else {
+            return Ok(None);
+        };
+        if logical_type == "kv" {
+            return Ok(Some(data));
+        }
+        // kv-v2 answers `{data, metadata}`; a soft-deleted version has `data: null`.
+        match data.get("data") {
+            Some(Value::Object(m)) => Ok(Some(m.clone())),
+            _ => Ok(None),
+        }
+    }
+}
+
+/// One `security` log line per event, plus an `event` entry on the audit
+/// broker when a device is enabled. A broker failure fails the request.
+pub struct BrokerAudit {
+    core: Arc<dyn VaultCtx>,
+    who: Request,
+}
+
+#[maybe_async::maybe_async]
+impl AuditSink for BrokerAudit {
+    async fn record(&self, event: &'static str, fields: Map<String, Value>) -> Result<(), RvError> {
+        // `Value`'s `Display` is compact JSON, so no field can break the line.
+        log::info!(target: "security", "{event} {}", Value::Object(fields.clone()));
+        let Some(broker) = self.core.audit_broker() else {
+            return Ok(());
+        };
+        if !broker.has_devices() {
+            return Ok(());
+        }
+        let mut entry = bv_audit::AuditEntry::event(event, fields, Some(&self.who), broker.hmac_key());
+        broker.log(&mut entry).await
+    }
+}
+
+/// The `share-external` check through the policy module. No policy module
+/// means no answer, and no answer refuses.
+pub struct PolicyAuthorizer {
+    core: Arc<dyn VaultCtx>,
+    caller: Request,
+}
+
+#[maybe_async::maybe_async]
+impl ShareAuthorizer for PolicyAuthorizer {
+    async fn authorize(&self, kv_key: &str) -> Result<ExternalShareLimits, RvError> {
+        let gate = self
+            .core
+            .policy()
+            .ok_or_else(|| bv_error_response_status!(503, "the policy module is not available; sharing is refused"))?;
+        gate.authorize_share_external(&self.caller, kv_key).await
+    }
+}
+
+#[maybe_async::maybe_async]
+impl ThirdPartyBackendInner {
+    /// v2 only, root namespace only, root-table mount only; then the service
+    /// over this mount's barrier-encrypted storage.
+    async fn guard(&self, req: &Request) -> Result<Service, RvError> {
+        if req.api_version < 2 {
+            return Err(bv_error_response_status!(400, "third-party sharing is served under /v2 only"));
+        }
+        let root_only = || bv_error_response_status!(403, "third-party sharing is served from the root namespace only");
+        if !caller_namespace(self.core.as_ref(), req).await?.is_empty() {
+            return Err(root_only());
+        }
+        if !served_by_root_mount(self.core.as_ref(), req)? {
+            return Err(root_only());
+        }
+        let storage = req.storage.clone().ok_or(RvError::ErrBarrierSealed)?;
+        Ok(Service::new(storage))
+    }
+
+    fn audit(&self, req: &mut Request) -> BrokerAudit {
+        BrokerAudit { core: self.core.clone(), who: audit_identity(req) }
+    }
+
+    fn items(&self) -> RouterItems {
+        RouterItems { core: self.core.clone() }
+    }
+
+    pub async fn handle_viewer_list(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let names = svc.list_viewers().await?;
+        let mut info = Map::new();
+        for name in &names {
+            if let Some(v) = svc.get_viewer(name).await? {
+                let mut m = Map::new();
+                m.insert("fingerprint".into(), json!(v.fingerprint));
+                m.insert("epoch".into(), json!(v.epoch));
+                m.insert("disabled".into(), json!(v.disabled));
+                info.insert(name.clone(), Value::Object(m));
+            }
+        }
+        let mut resp = Response::list_response(&names);
+        resp.data.get_or_insert_with(Map::new).insert("key_info".into(), Value::Object(info));
+        Ok(Some(resp))
+    }
+
+    pub async fn handle_viewer_read(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let name = required_str(req, "name")?;
+        let viewer = svc
+            .get_viewer(&name)
+            .await?
+            .ok_or_else(|| bv_error_response_status!(404, format!("no viewer named {name}")))?;
+        Ok(Some(Response::data_response(Some(viewer_map(&viewer)))))
+    }
+
+    pub async fn handle_viewer_register(
+        &self,
+        _b: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let name = required_str(req, "name")?;
+        let kem = required_str(req, "kem_public_key")?;
+        let dsa = required_str(req, "dsa_public_key")?;
+        let fingerprint = required_str(req, "fingerprint")?;
+        let viewer = svc.register_viewer(&name, &kem, &dsa, &fingerprint, now_secs()?).await?;
+        Ok(Some(Response::data_response(Some(viewer_map(&viewer)))))
+    }
+
+    pub async fn handle_viewer_rotate(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let name = required_str(req, "name")?;
+        let kem = required_str(req, "kem_public_key")?;
+        let dsa = required_str(req, "dsa_public_key")?;
+        let fingerprint = required_str(req, "fingerprint")?;
+        let audit = self.audit(req);
+        let viewer = svc.rotate_viewer(&name, &kem, &dsa, &fingerprint, &audit, now_secs()?).await?;
+        Ok(Some(Response::data_response(Some(viewer_map(&viewer)))))
+    }
+
+    pub async fn handle_viewer_disable(
+        &self,
+        _b: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let name = required_str(req, "name")?;
+        let audit = self.audit(req);
+        let viewer = svc.disable_viewer(&name, &audit, now_secs()?).await?;
+        Ok(Some(Response::data_response(Some(viewer_map(&viewer)))))
+    }
+
+    pub async fn handle_signing_key(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let key = svc.signing_key(now_secs()?).await?;
+        let mut m = Map::new();
+        m.insert("algorithm".into(), json!("ML-DSA-65"));
+        m.insert("public_key".into(), json!(key.public_key));
+        m.insert("fingerprint".into(), json!(key.fingerprint));
+        m.insert("created_at".into(), json!(key.created_at));
+        Ok(Some(Response::data_response(Some(m))))
+    }
+
+    pub async fn handle_grant_list(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let now = now_secs()?;
+        let ids = svc.list_grants().await?;
+        let mut info = Map::new();
+        for id in &ids {
+            if let Some(g) = svc.get_grant(id).await? {
+                let mut m = Map::new();
+                m.insert("viewer".into(), json!(g.viewer));
+                m.insert("state".into(), json!(g.effective_state(now).as_str()));
+                m.insert("uses".into(), json!(g.uses));
+                m.insert("max_uses".into(), json!(g.max_uses));
+                m.insert("not_after".into(), json!(g.not_after));
+                m.insert("label".into(), json!(g.label));
+                info.insert(id.clone(), Value::Object(m));
+            }
+        }
+        let mut resp = Response::list_response(&ids);
+        resp.data.get_or_insert_with(Map::new).insert("key_info".into(), Value::Object(info));
+        Ok(Some(resp))
+    }
+
+    pub async fn handle_grant_create(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let auth = req.auth.as_ref().ok_or_else(|| bv_error_response_status!(401, "no authenticated caller"))?;
+        let created_by = auth.metadata.get("entity_id").cloned().unwrap_or_else(|| auth.display_name.clone());
+        let kind = match str_field(req, "kind")? {
+            None => GrantKind::Static,
+            Some(s) => {
+                GrantKind::parse(&s).ok_or_else(|| bv_error_response_status!(400, "kind must be static or dynamic"))?
+            }
+        };
+        let version = match int_field(req, "version")? {
+            None => None,
+            Some(v) => Some(u64::try_from(v).map_err(|_| bv_error_response_status!(400, "version must be positive"))?),
+        };
+        let acknowledge_static_risk = match field(req, "acknowledge_static_risk")? {
+            None => false,
+            Some(Value::Bool(b)) => b,
+            Some(_) => return Err(bv_error_response_status!(400, "acknowledge_static_risk must be true or false")),
+        };
+        let input = NewGrant {
+            viewer: required_str(req, "viewer")?,
+            item: ItemRef {
+                item_type: ItemType::Kv,
+                path: required_str(req, "item_path")?,
+                field: str_field(req, "field")?,
+                version,
+            },
+            max_uses: int_field(req, "max_uses")?,
+            ttl_secs: field(req, "ttl")?.map(|v| parse_ttl(&v)).transpose()?,
+            kind,
+            acknowledge_static_risk,
+            label: str_field(req, "label")?.unwrap_or_default(),
+            claim_code: str_field(req, "claim_code")?.map(Zeroizing::new),
+            created_by,
+        };
+        let authz = PolicyAuthorizer {
+            core: self.core.clone(),
+            caller: Request {
+                auth: req.auth.clone(),
+                namespace_path: req.namespace_path.clone(),
+                api_version: req.api_version,
+                ..Request::default()
+            },
+        };
+        let audit = self.audit(req);
+        let now = now_secs()?;
+        let (grant, token) = svc.create_grant(input, &authz, &self.items(), &audit, now).await?;
+        let mut data = grant_map(&grant, now)?;
+        data.insert("token".into(), json!(token));
+        let mut resp = Response::data_response(Some(data));
+        resp.add_warning(STATIC_RISK_WARNING);
+        resp.add_warning("The token is shown once and is not stored; send it to the recipient now.");
+        Ok(Some(resp))
+    }
+
+    pub async fn handle_grant_read(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let id = required_str(req, "id")?;
+        let grant =
+            svc.get_grant(&id).await?.ok_or_else(|| bv_error_response_status!(404, format!("no grant {id}")))?;
+        Ok(Some(Response::data_response(Some(grant_map(&grant, now_secs()?)?))))
+    }
+
+    /// Revoke. Never refused by an item lock or a sharing rule: taking a
+    /// share back is always allowed to whoever may call this path.
+    pub async fn handle_grant_revoke(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let id = required_str(req, "id")?;
+        let audit = self.audit(req);
+        let now = now_secs()?;
+        let grant = svc
+            .revoke_grant(&id, &audit, now)
+            .await?
+            .ok_or_else(|| bv_error_response_status!(404, format!("no grant {id}")))?;
+        Ok(Some(Response::data_response(Some(grant_map(&grant, now)?))))
+    }
+
+    fn signed_request(req: &Request) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), RvError> {
+        let refused = crate::service::viewer_refused;
+        let bytes = str_field(req, "request")?.ok_or_else(refused)?;
+        let signature = str_field(req, "signature")?.ok_or_else(refused)?;
+        let bytes = Zeroizing::new(viewer_request::decode_b64(&bytes).map_err(|_| refused())?);
+        let signature = viewer_request::decode_b64(&signature).map_err(|_| refused())?;
+        Ok((bytes, signature))
+    }
+
+    pub async fn handle_redeem(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let (bytes, signature) = Self::signed_request(req)?;
+        let audit = self.audit(req);
+        let out = svc.redeem(&bytes, &signature, &self.items(), &audit, now_secs()?).await?;
+        Ok(Some(Response::data_response(Some(out))))
+    }
+
+    pub async fn handle_revocations(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let (bytes, signature) = Self::signed_request(req)?;
+        let out = svc.revocations(&bytes, &signature, now_secs()?).await?;
+        Ok(Some(Response::data_response(Some(out))))
+    }
+}

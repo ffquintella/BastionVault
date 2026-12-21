@@ -475,9 +475,10 @@ mod tests {
         assert_eq!(ALL_SQL.count_ones(), 11);
         assert_eq!(ALL_SQL & ((CAP_CONNECT << 1) - 1), 0);
         // The public masks T9 is stated over are exactly these bits, plus
-        // `share` above them (T588; `unsharable` left with T591).
+        // `share` above them (T588; `unsharable` left with T591) and
+        // `share-external` (T611).
         assert_eq!(crate::CAP_SQL_ALL, ALL_SQL);
-        assert_eq!(crate::CAP_PROBE_ONLY, ALL_SQL | CAP_CONNECT | crate::CAP_SHARE);
+        assert_eq!(crate::CAP_PROBE_ONLY, ALL_SQL | CAP_CONNECT | crate::CAP_SHARE | crate::CAP_SHARE_EXTERNAL);
         for op in PLAIN_OPS {
             assert_eq!(op.required_capability().unwrap() & crate::CAP_PROBE_ONLY, 0, "{op:?}");
         }
@@ -601,8 +602,10 @@ mod tests {
 
     // ── Sharing capability (T588, features/per-user-scoping.md §5) ─────
 
-    /// `share`, the one sharing capability left in policies (T591).
-    const SHARE_SETS: [u32; 1] = [crate::CAP_SHARE];
+    /// The sharing capabilities in policies: `share` (T588, T591) and
+    /// `share-external` (T611), alone and together.
+    const SHARE_SETS: [u32; 3] =
+        [crate::CAP_SHARE, crate::CAP_SHARE_EXTERNAL, crate::CAP_SHARE | crate::CAP_SHARE_EXTERNAL];
 
     #[test]
     fn the_share_bit_is_the_one_above_the_sql_bits() {
@@ -618,7 +621,7 @@ mod tests {
     #[test]
     fn bit_22_stays_reserved() {
         assert_eq!(crate::CAP_RESERVED_22, 1 << 22);
-        let named = ((CAP_CONNECT << 1) - 1) | ALL_SQL | crate::CAP_SHARE;
+        let named = ((CAP_CONNECT << 1) - 1) | ALL_SQL | crate::CAP_SHARE | crate::CAP_SHARE_EXTERNAL;
         assert_eq!(named & crate::CAP_RESERVED_22, 0);
         assert_eq!(crate::CAP_PROBE_ONLY & crate::CAP_RESERVED_22, 0);
         for op in PLAIN_OPS {
@@ -687,6 +690,27 @@ mod tests {
         let (d, _) = decide_sql(&rules, SQL_OBJECT, true);
         assert_eq!(d, DENIED);
         assert!(!crate::share_granted(d.caps));
+    }
+
+    /// `share-external` (T611) is its own bit above the reserved bit 22:
+    /// `share` does not imply it, it does not imply `share`, and deny wins.
+    #[test]
+    fn share_external_is_its_own_bit_and_deny_wins() {
+        assert_eq!(crate::CAP_SHARE_EXTERNAL, 1 << 23);
+        assert_eq!(crate::CAP_SHARE_EXTERNAL & (crate::CAP_SHARE | crate::CAP_RESERVED_22), 0);
+        for op in PLAIN_OPS {
+            assert_eq!(op.required_capability().unwrap() & crate::CAP_SHARE_EXTERNAL, 0, "{op:?}");
+        }
+        assert!(crate::share_external_granted(crate::CAP_SHARE_EXTERNAL));
+        assert!(crate::share_external_granted(crate::CAP_SHARE_EXTERNAL | CAP_READ | CAP_SUDO));
+        assert!(!crate::share_external_granted(crate::CAP_SHARE));
+        assert!(!crate::share_granted(crate::CAP_SHARE_EXTERNAL));
+        assert!(!crate::share_external_granted(crate::CAP_SHARE_EXTERNAL | CAP_DENY));
+        assert!(!crate::share_external_granted(CAP_READ | crate::CAP_UPDATE | CAP_SUDO | crate::CAP_RESERVED_22));
+        let rules = [(SQL_ROOT, crate::CAP_SHARE_EXTERNAL, Via::Ungated), (SQL_OBJECT, CAP_DENY, Via::Scoped)];
+        let (d, _) = decide_sql(&rules, SQL_OBJECT, true);
+        assert_eq!(d, DENIED);
+        assert!(!crate::share_external_granted(d.caps));
     }
 
     /// `decide` has no notion of an SQL path: among ungated rules the most

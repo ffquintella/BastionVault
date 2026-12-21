@@ -172,6 +172,12 @@ impl Backend for CachingBackend {
         Ok(result)
     }
 
+    /// Straight to the inner backend: neither served from nor stored in the
+    /// cache, so another node's write is never hidden behind a stale copy.
+    async fn get_uncached(&self, key: &str) -> Result<Option<BackendEntry>, RvError> {
+        self.inner.get_uncached(key).await
+    }
+
     async fn put(&self, entry: &BackendEntry) -> Result<(), RvError> {
         self.inner.put(entry).await?;
         // Write-through invalidation: the local reader always sees its
@@ -285,6 +291,24 @@ mod tests {
         wait();
 
         assert!(cache.get("k").await.unwrap().is_none());
+    }
+
+    /// Another node's write reaches the inner backend without touching this
+    /// node's cache. `get` keeps serving the old copy until the TTL;
+    /// `get_uncached` sees the write, and leaves the cache as it found it.
+    #[tokio::test]
+    async fn get_uncached_reads_past_a_stale_cached_copy() {
+        let inner = Arc::new(InMemBackend::default());
+        inner.put(&BackendEntry { key: "k".into(), value: b"uses=0".to_vec() }).await.unwrap();
+        let cache = CachingBackend::new(inner.clone(), 16, 30).unwrap();
+        cache.get("k").await.unwrap();
+        wait();
+
+        inner.put(&BackendEntry { key: "k".into(), value: b"uses=1".to_vec() }).await.unwrap();
+        assert_eq!(cache.get("k").await.unwrap().unwrap().value, b"uses=0", "the stale copy this test is about");
+        assert_eq!(cache.get_uncached("k").await.unwrap().unwrap().value, b"uses=1");
+        inner.delete("k").await.unwrap();
+        assert!(cache.get_uncached("k").await.unwrap().is_none());
     }
 
     #[tokio::test]

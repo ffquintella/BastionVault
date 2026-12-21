@@ -227,7 +227,7 @@ pub fn default_modules() -> Vec<Box<dyn crate::module_manager::ModuleFactory>> {
         kv::KvModule, kv_v2::KvV2Module, ldap::LdapModule, namespace::NamespaceModule,
         notifications::NotificationsModule, pki::PkiModule, resource::ResourceModule,
         resource_group::ResourceGroupModule, rustion::RustionModule, ssh::SshModule, ssh_broker::SshBrokerModule,
-        system::SystemModule, totp::TotpModule, transit::TransitModule, Module,
+        system::SystemModule, third_party::ThirdPartyModule, totp::TotpModule, transit::TransitModule, Module,
     };
 
     // One `Box::new(...)` per engine. The closure shape is what the blanket
@@ -256,6 +256,7 @@ pub fn default_modules() -> Vec<Box<dyn crate::module_manager::ModuleFactory>> {
         factory!(LdapModule),
         factory!(CertLifecycleModule),
         factory!(IdpModule),
+        factory!(ThirdPartyModule),
         // Namespace before system: see the note above.
         factory!(NamespaceModule),
         factory!(SystemModule),
