@@ -37,7 +37,7 @@
 //! | [`module`] | [`Module`] — the lifecycle hooks every engine implements |
 //! | [`identity`] | entities, group policy expansion, ownership, user audit |
 //! | [`auth`] | token lookup/revocation, auth-mount registration |
-//! | [`leases`] | early revocation of a secret lease by the mount that issued it |
+//! | [`leases`] | early revocation of a secret lease by the mount that issued it; dynamic credentials minted for another mount |
 //! | [`policy`] | the three authorization questions an engine may ask |
 //! | [`namespace`] | namespace resolution, login binding, per-namespace routers |
 //! | [`resource_group`] | the asset-group reverse index |

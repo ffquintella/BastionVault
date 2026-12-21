@@ -1543,3 +1543,188 @@ async fn a_leftover_marker_is_surfaced_and_only_an_operator_clears_it() {
     assert_eq!(status_of(&root_call(&core, &root, Operation::Delete, "database/rotate-root/prod").await), Some(400));
     root_call(&core, &root, Operation::Write, "database/rotate-root/prod").await.unwrap();
 }
+
+// ── Third-party dynamic grants (T613) ────────────────────────────────
+
+async fn v2_call(fx: &Fixture, token: &str, op: Operation, path: &str, body: Value) -> Result<Response, RvError> {
+    let mut req = Request::new(path);
+    req.operation = op;
+    req.client_token = token.to_string();
+    req.api_version = 2;
+    req.body = body.as_object().cloned();
+    Ok(fx.core.handle_request(&mut req).await?.expect("a response"))
+}
+
+/// A dynamic grant mints a real credential through the plugin at each
+/// reveal, ends the previous one on the target, and revoking the grant
+/// drops the last one there too.
+#[tokio::test]
+async fn a_third_party_dynamic_grant_mints_per_reveal_and_ends_on_the_target() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use bv_crypto::{KemProvider, MlDsa65Provider, MlKem768Provider};
+
+    use crate::modules::third_party::{
+        keys::viewer_fingerprint,
+        token::{self, TokenBody, ViewerIdentity},
+        viewer_request::{self, ViewerAction, ViewerRequest, VIEWER_REQUEST_V1},
+    };
+
+    let fx = Fixture::new("dyn_third_party", all_caps()).await;
+    crate::test_utils::test_mount_api(fx.core.as_ref(), &fx.root, "third-party", "third-party").await;
+    let signer = v2_call(&fx, &fx.root, Operation::Read, "third-party/signing-key", Value::Null).await.unwrap();
+    let signer = signer.data.unwrap();
+    let vault_pk = STANDARD.decode(signer["public_key"].as_str().unwrap()).unwrap();
+    let audience = signer["fingerprint"].as_str().unwrap().to_string();
+    let kem = MlKem768Provider.generate_keypair().unwrap();
+    let dsa = MlDsa65Provider.generate_keypair().unwrap();
+    let viewer = json!({
+        "kem_public_key": STANDARD.encode(kem.public_key()),
+        "dsa_public_key": STANDARD.encode(dsa.public_key()),
+        "fingerprint": viewer_fingerprint(kem.public_key(), dsa.public_key()),
+    });
+    v2_call(&fx, &fx.root, Operation::Write, "third-party/viewers/acme", viewer).await.unwrap();
+
+    let grant = json!({ "viewer": "acme", "kind": "dynamic", "item_path": "database/creds/readonly", "max_uses": 2 });
+    let created = v2_call(&fx, &fx.root, Operation::Write, "third-party/grants", grant).await.unwrap();
+    assert!(!created.warnings.iter().any(|w| w.contains("Static passwords")), "{:?}", created.warnings);
+    let created = created.data.unwrap();
+    assert_eq!(
+        (created["kind"].clone(), created["acknowledged_static_risk"].clone()),
+        (json!("dynamic"), json!(false))
+    );
+    assert!(fx.db.users.lock().unwrap().is_empty(), "nothing is minted at creation");
+    let missing = json!({ "viewer": "acme", "kind": "dynamic", "item_path": "secret/creds/readonly" });
+    assert_eq!(
+        status_of(&v2_call(&fx, &fx.root, Operation::Write, "third-party/grants", missing).await.map(Some)),
+        Some(400)
+    );
+
+    let id = ViewerIdentity { id: "acme", epoch: 1, kem_secret_key: kem.secret_key() };
+    let body: TokenBody =
+        token::open(&token::decode_text(created["token"].as_str().unwrap()).unwrap(), &id, &vault_pk).unwrap();
+    let redeem = |action: ViewerAction, n: u64| {
+        let req = ViewerRequest {
+            v: VIEWER_REQUEST_V1,
+            audience: audience.clone(),
+            viewer_id: body.viewer_id.clone(),
+            viewer_epoch: body.viewer_epoch,
+            action,
+            grant_id: Some(body.grant_id.clone()),
+            token_nonce: Some(body.nonce.clone()),
+            claim_code: None,
+            since: None,
+            client_addr: None,
+            request_nonce: format!("{n:064x}"),
+            issued_at: chrono::Utc::now().timestamp(),
+        };
+        let (bytes, sig) = viewer_request::sign(&req, dsa.secret_seed()).unwrap();
+        json!({ "request": viewer_request::encode_b64(&bytes), "signature": viewer_request::encode_b64(&sig) })
+    };
+    v2_call(&fx, "", Operation::Write, "third-party/redeem", redeem(ViewerAction::Activate, 1)).await.unwrap();
+    let mut users = Vec::new();
+    for n in 2..=3 {
+        let out = v2_call(&fx, "", Operation::Write, "third-party/redeem", redeem(ViewerAction::Reveal, n)).await;
+        let payload = out.unwrap().data.unwrap()["payload"].clone();
+        let user = payload["username"].as_str().unwrap().to_string();
+        assert_eq!(payload["password"].as_str().unwrap().len(), bv_dynamic::credential::PASSWORD_LEN);
+        assert_eq!(*fx.db.users.lock().unwrap(), BTreeSet::from([user.clone()]), "the previous one was dropped");
+        users.push(user);
+    }
+    assert_ne!(users[0], users[1], "a fresh credential per reveal");
+
+    let path = format!("third-party/grants/{}", body.grant_id);
+    let stored = v2_call(&fx, &fx.root, Operation::Read, &path, Value::Null).await.unwrap().data.unwrap();
+    assert_eq!(stored["state"], "exhausted");
+    let last = stored["leases"][1]["lease_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (stored["leases"][0]["state"].clone(), stored["leases"][1]["state"].clone()),
+        (json!("revoked"), json!("live"))
+    );
+    assert!(fx.lease_row(&last).await);
+    let revoked = v2_call(&fx, &fx.root, Operation::Delete, &path, Value::Null).await.unwrap();
+    assert_eq!(revoked.data.unwrap()["leases"][1]["state"], "revoked");
+    assert!(fx.db.users.lock().unwrap().is_empty(), "the last credential was dropped on the target");
+    assert!(!fx.lease_row(&last).await);
+}
+
+/// The third-party mount's leases are keyed on its UUID: after `sys/remount`
+/// it still ends the credentials it minted, and disabling it ends the ones
+/// still live on the target.
+#[tokio::test]
+async fn a_third_party_mount_keeps_its_leases_across_a_remount_and_ends_them_when_disabled() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use bv_crypto::{KemProvider, MlDsa65Provider, MlKem768Provider};
+
+    use crate::modules::third_party::{
+        keys::viewer_fingerprint,
+        token::{self, TokenBody, ViewerIdentity},
+        viewer_request::{self, ViewerAction, ViewerRequest, VIEWER_REQUEST_V1},
+    };
+
+    let fx = Fixture::new("dyn_third_party_remount", all_caps()).await;
+    crate::test_utils::test_mount_api(fx.core.as_ref(), &fx.root, "third-party", "third-party").await;
+    let signer = v2_call(&fx, &fx.root, Operation::Read, "third-party/signing-key", Value::Null).await.unwrap();
+    let signer = signer.data.unwrap();
+    let vault_pk = STANDARD.decode(signer["public_key"].as_str().unwrap()).unwrap();
+    let audience = signer["fingerprint"].as_str().unwrap().to_string();
+    let kem = MlKem768Provider.generate_keypair().unwrap();
+    let dsa = MlDsa65Provider.generate_keypair().unwrap();
+    let viewer = json!({
+        "kem_public_key": STANDARD.encode(kem.public_key()),
+        "dsa_public_key": STANDARD.encode(dsa.public_key()),
+        "fingerprint": viewer_fingerprint(kem.public_key(), dsa.public_key()),
+    });
+    v2_call(&fx, &fx.root, Operation::Write, "third-party/viewers/acme", viewer).await.unwrap();
+    let grant = json!({ "viewer": "acme", "kind": "dynamic", "item_path": "database/creds/readonly", "max_uses": 3 });
+    let created = v2_call(&fx, &fx.root, Operation::Write, "third-party/grants", grant).await.unwrap().data.unwrap();
+    let id = ViewerIdentity { id: "acme", epoch: 1, kem_secret_key: kem.secret_key() };
+    let body: TokenBody =
+        token::open(&token::decode_text(created["token"].as_str().unwrap()).unwrap(), &id, &vault_pk).unwrap();
+    let redeem = |mount: &str, action: ViewerAction, n: u64| {
+        let req = ViewerRequest {
+            v: VIEWER_REQUEST_V1,
+            audience: audience.clone(),
+            viewer_id: body.viewer_id.clone(),
+            viewer_epoch: body.viewer_epoch,
+            action,
+            grant_id: Some(body.grant_id.clone()),
+            token_nonce: Some(body.nonce.clone()),
+            claim_code: None,
+            since: None,
+            client_addr: None,
+            request_nonce: format!("{n:064x}"),
+            issued_at: chrono::Utc::now().timestamp(),
+        };
+        let (bytes, sig) = viewer_request::sign(&req, dsa.secret_seed()).unwrap();
+        let payload =
+            json!({ "request": viewer_request::encode_b64(&bytes), "signature": viewer_request::encode_b64(&sig) });
+        (format!("{mount}/redeem"), payload)
+    };
+    let (path, payload) = redeem("third-party", ViewerAction::Activate, 1);
+    v2_call(&fx, "", Operation::Write, &path, payload).await.unwrap();
+    let (path, payload) = redeem("third-party", ViewerAction::Reveal, 2);
+    v2_call(&fx, "", Operation::Write, &path, payload).await.unwrap();
+    assert_eq!(fx.db.users.lock().unwrap().len(), 1);
+
+    let moved = json!({ "from": "third-party", "to": "shares" });
+    fx.call(Operation::Write, "sys/remount", moved).await.unwrap();
+    let (path, payload) = redeem("shares", ViewerAction::Reveal, 3);
+    let out = v2_call(&fx, "", Operation::Write, &path, payload).await.unwrap().data.unwrap();
+    let user = out["payload"]["username"].as_str().unwrap().to_string();
+    assert_eq!(
+        *fx.db.users.lock().unwrap(),
+        BTreeSet::from([user]),
+        "the remounted mount still ended the credential it minted before the move"
+    );
+    let stored = v2_call(&fx, &fx.root, Operation::Read, &format!("shares/grants/{}", body.grant_id), Value::Null)
+        .await
+        .unwrap()
+        .data
+        .unwrap();
+    let last = stored["leases"][1]["lease_id"].as_str().unwrap().to_string();
+    assert_eq!(stored["leases"][0]["state"], "revoked");
+
+    fx.call(Operation::Delete, "sys/mounts/shares", Value::Null).await.unwrap();
+    assert!(fx.db.users.lock().unwrap().is_empty(), "disabling the mount ended its live credential on the target");
+    assert!(!fx.lease_row(&last).await, "and its lease");
+}

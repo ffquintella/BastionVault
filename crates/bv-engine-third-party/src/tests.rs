@@ -2,11 +2,12 @@
 //! seams. The token format's own tests are in `token.rs`.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -16,10 +17,13 @@ use zeroize::Zeroizing;
 
 use crate::{
     errors::RvError,
-    kernel_api::policy::ExternalShareLimits,
+    kernel_api::{
+        leases::{DelegatedCredential, LeaseRevocation},
+        policy::ExternalShareLimits,
+    },
     keys::viewer_fingerprint,
-    model::{GrantKind, GrantRecord, GrantState, ItemRef, ItemType, GRANT_PREFIX, REVOCATION_PREFIX},
-    service::{AuditSink, ItemSource, NewGrant, Service, ShareAuthorizer},
+    model::{GrantKind, GrantRecord, GrantState, ItemRef, ItemType, LeaseState, GRANT_PREFIX, REVOCATION_PREFIX},
+    service::{AuditSink, DynamicSource, ItemSource, NewGrant, Service, ShareAuthorizer, STATIC_RISK_WARNING},
     storage::{Storage, StorageEntry},
     token::{self, TokenBody, ViewerIdentity},
     viewer_request::{self, ViewerAction, ViewerRequest, VIEWER_REQUEST_V1},
@@ -144,11 +148,16 @@ impl ItemSource for Items {
 #[derive(Default)]
 struct Audit {
     events: Mutex<Vec<(String, Map<String, Value>)>>,
+    /// This event cannot be written (a broker device is down).
+    fail_on: Mutex<Option<&'static str>>,
 }
 
 #[maybe_async::maybe_async]
 impl AuditSink for Audit {
     async fn record(&self, event: &'static str, fields: Map<String, Value>) -> Result<(), RvError> {
+        if *self.fail_on.lock().unwrap() == Some(event) {
+            return Err(RvError::ErrResponseStatus(500, "the audit device is unavailable".into()));
+        }
         self.events.lock().unwrap().push((event.to_string(), fields));
         Ok(())
     }
@@ -176,6 +185,83 @@ impl ShareAuthorizer for Authz {
 
 fn allow() -> Authz {
     Authz { allow: Some(ExternalShareLimits::default()), calls: Mutex::new(Vec::new()) }
+}
+
+const ROLE: &str = "database/creds/readonly";
+const ROLE_TTL: u64 = 600;
+
+/// The lease manager seam: mints numbered credentials, tracks which leases
+/// are live, and can fail or refuse revokes.
+#[derive(Default)]
+struct Dyn {
+    next: AtomicU64,
+    live: Mutex<BTreeSet<String>>,
+    /// `(lease_id, max_ttl_secs)` per mint.
+    minted: Mutex<Vec<(String, u64)>>,
+    revokes: AtomicUsize,
+    fail_mint: AtomicBool,
+    /// Revokes are deferred (the lease manager keeps retrying).
+    defer_revokes: AtomicBool,
+    /// Revokes are refused outright (e.g. a row an older node rewrote).
+    refuse_revokes: AtomicBool,
+    /// Mints wait for `release` after signalling `entered`: a slow target.
+    hold_mints: AtomicBool,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Dyn {
+    fn live(&self) -> Vec<String> {
+        self.live.lock().unwrap().iter().cloned().collect()
+    }
+
+    fn minted(&self) -> Vec<(String, u64)> {
+        self.minted.lock().unwrap().clone()
+    }
+}
+
+fn password(n: u64) -> String {
+    format!("dyn-pw-{n:04}-never-logged")
+}
+
+#[maybe_async::maybe_async]
+impl DynamicSource for Dyn {
+    async fn role_exists(&self, item: &ItemRef) -> Result<bool, RvError> {
+        Ok(item.path == ROLE)
+    }
+
+    async fn mint(&self, item: &ItemRef, max_ttl_secs: u64) -> Result<DelegatedCredential, RvError> {
+        if self.hold_mints.load(Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        if self.fail_mint.load(Ordering::SeqCst) {
+            return Err(RvError::ErrResponseStatus(502, "plugin unreachable".into()));
+        }
+        let n = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("{}/lease-{n}", item.path);
+        self.live.lock().unwrap().insert(id.clone());
+        self.minted.lock().unwrap().push((id.clone(), max_ttl_secs));
+        let data = Map::from_iter([
+            ("username".to_string(), json!(format!("v-share-{n}"))),
+            ("password".to_string(), json!(password(n))),
+        ]);
+        Ok(DelegatedCredential::new(id, Duration::from_secs(ROLE_TTL.min(max_ttl_secs)), data))
+    }
+
+    async fn revoke(&self, lease_id: &str) -> Result<LeaseRevocation, RvError> {
+        self.revokes.fetch_add(1, Ordering::SeqCst);
+        if self.refuse_revokes.load(Ordering::SeqCst) {
+            return Err(RvError::ErrPermissionDenied);
+        }
+        if self.defer_revokes.load(Ordering::SeqCst) {
+            return Ok(LeaseRevocation::Deferred { attempts: 1 });
+        }
+        match self.live.lock().unwrap().remove(lease_id) {
+            true => Ok(LeaseRevocation::Revoked),
+            false => Err(RvError::ErrLeaseNotFound),
+        }
+    }
 }
 
 // ── Fixture ──────────────────────────────────────────────────────────
@@ -210,6 +296,7 @@ struct Fx {
     store: Arc<MemStorage>,
     svc: Arc<Service>,
     items: Arc<Items>,
+    dynamic: Arc<Dyn>,
     audit: Arc<Audit>,
     viewer: ViewerKeys,
     /// This mount's grant-signing key fingerprint: the audience every viewer
@@ -220,14 +307,15 @@ struct Fx {
 
 async fn fx() -> Fx {
     let store = Arc::new(MemStorage::default());
-    let svc = Arc::new(Service::new(store.clone()));
+    let dynamic = Arc::new(Dyn::default());
+    let svc = Arc::new(Service::new(store.clone()).with_dynamic(dynamic.clone()));
     let items = Arc::new(Items::default());
     items.data.lock().unwrap().insert(ITEM.into(), Map::from_iter([("password".to_string(), json!(SECRET))]));
     let viewer = ViewerKeys::new("acme-viewer");
     let (kem, dsa, fp) = viewer.b64();
     svc.register_viewer(&viewer.name, &kem, &dsa, &fp, NOW).await.unwrap();
     let audience = svc.signing_key(NOW).await.unwrap().fingerprint.clone();
-    Fx { store, svc, items, audit: Arc::new(Audit::default()), viewer, audience, nonce: AtomicU64::new(1) }
+    Fx { store, svc, items, dynamic, audit: Arc::new(Audit::default()), viewer, audience, nonce: AtomicU64::new(1) }
 }
 
 fn new_grant(viewer: &str) -> NewGrant {
@@ -241,6 +329,16 @@ fn new_grant(viewer: &str) -> NewGrant {
         label: "db password for ACME".into(),
         claim_code: None,
         created_by: "entity-1".into(),
+    }
+}
+
+fn dynamic_grant(viewer: &str, max_uses: i64) -> NewGrant {
+    NewGrant {
+        item: ItemRef { item_type: ItemType::DynamicRole, path: ROLE.into(), field: None, version: None },
+        max_uses: Some(max_uses),
+        kind: GrantKind::Dynamic,
+        acknowledge_static_risk: false,
+        ..new_grant(viewer)
     }
 }
 
@@ -378,7 +476,10 @@ async fn lifetime_is_up_to_30_days_and_a_rule_cap_binds() {
     let err = f.create(NewGrant { ttl_secs: Some(30 * 86_400 + 1), ..new_grant("acme-viewer") }).await.unwrap_err();
     assert_eq!(status(err), 400);
 
-    let capped = Authz { allow: Some(ExternalShareLimits { max_ttl_secs: Some(3600) }), calls: Mutex::new(vec![]) };
+    let capped = Authz {
+        allow: Some(ExternalShareLimits { max_ttl_secs: Some(3600), ..Default::default() }),
+        calls: Mutex::new(vec![]),
+    };
     let input = NewGrant { ttl_secs: Some(7200), ..new_grant("acme-viewer") };
     let err = f.svc.create_grant(input, &capped, f.items.as_ref(), f.audit.as_ref(), NOW).await.unwrap_err();
     assert_eq!(status(err), 403);
@@ -415,13 +516,25 @@ async fn an_unauthorized_caller_never_reaches_the_claim_code_hash() {
     assert!(f.svc.list_grants().await.unwrap().is_empty());
 }
 
+/// A static share is refused without the acknowledgement, and the refusal
+/// carries the spec's warning; the acknowledgement is audited.
 #[tokio::test]
-async fn dynamic_shares_wait_for_t613_and_static_ones_need_the_acknowledgement() {
+async fn a_static_share_needs_the_acknowledgement_and_it_is_audited() {
     let f = fx().await;
-    let err = f.create(NewGrant { kind: GrantKind::Dynamic, ..new_grant("acme-viewer") }).await.unwrap_err();
-    assert_eq!(status(err), 400);
     let err = f.create(NewGrant { acknowledge_static_risk: false, ..new_grant("acme-viewer") }).await.unwrap_err();
-    assert_eq!(status(err), 400);
+    match err {
+        RvError::ErrResponseStatus(400, msg) => assert!(msg.contains(STATIC_RISK_WARNING), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(f.svc.list_grants().await.unwrap().is_empty() && f.audit.names().is_empty());
+    let (g, _) = f.create(new_grant("acme-viewer")).await.unwrap();
+    assert!(g.acknowledged_static_risk);
+    assert_eq!(f.audit.events.lock().unwrap()[0].1["acknowledged_static_risk"], true);
+    // A kind and an item that do not agree are refused.
+    let mixed = NewGrant { kind: GrantKind::Dynamic, ..new_grant("acme-viewer") };
+    assert_eq!(status(f.create(mixed).await.unwrap_err()), 400);
+    let mixed = NewGrant { kind: GrantKind::Static, acknowledge_static_risk: true, ..dynamic_grant("acme-viewer", 1) };
+    assert_eq!(status(f.create(mixed).await.unwrap_err()), 400);
 }
 
 #[tokio::test]
@@ -860,11 +973,371 @@ async fn version_1_records_read_and_other_versions_are_refused() {
     let g = f.grant(id).await;
     assert_eq!((g.uses, g.state, g.item.field.as_deref()), (1, GrantState::Active, Some("password")));
 
+    assert!(g.leases.is_empty() && !serde_json::to_string(&g).unwrap().contains("leases"));
+
     put(&GRANT_V1.replacen(r#""version":1"#, r#""version":2"#, 1));
+    assert!(f.svc.get_grant(id).await.is_err(), "a static grant is version 1, never 2");
+    put(&GRANT_V1.replacen(r#""version":1"#, r#""version":3"#, 1));
     assert!(f.svc.get_grant(id).await.is_err(), "a newer record is not guessed at");
+    let dynamic = GRANT_V1
+        .replacen(r#""version":1"#, r#""version":2"#, 1)
+        .replacen(r#""kind":"static""#, r#""kind":"dynamic""#, 1)
+        .replacen(r#""type":"kv""#, r#""type":"dynamic_role""#, 1);
+    put(&dynamic);
+    assert_eq!(f.grant(id).await.item.item_type, ItemType::DynamicRole, "a T613 dynamic grant reads");
+    put(&dynamic.replacen(r#""version":2"#, r#""version":1"#, 1));
+    assert!(f.svc.get_grant(id).await.is_err(), "a dynamic grant is never version 1");
     put(&GRANT_V1.replacen(r#""version":1,"#, "", 1));
     assert!(f.svc.get_grant(id).await.is_err(), "an unversioned record is refused");
     put(&GRANT_V1.replacen(r#""max_uses":3"#, r#""max_uses":"3""#, 1));
     let err = f.svc.get_grant(id).await.unwrap_err().to_string();
     assert!(!err.contains("\"3\""), "the error does not quote stored values: {err}");
+}
+
+// ── Dynamic grants (T613) ────────────────────────────────────────────
+
+impl Fx {
+    async fn dynamic(&self, max_uses: i64, ttl: u64) -> (GrantRecord, TokenBody) {
+        let input = NewGrant { ttl_secs: Some(ttl), ..dynamic_grant("acme-viewer", max_uses) };
+        let (g, text) = self.create(input).await.unwrap();
+        let body = self.open(&text, &self.viewer).await.unwrap();
+        self.act(ViewerAction::Activate, &body).await.unwrap();
+        (g, body)
+    }
+
+    async fn reveal_at(&self, body: &TokenBody, at: i64) -> Result<Map<String, Value>, RvError> {
+        let signed = self.request(&self.viewer, ViewerAction::Reveal, Some(body), at);
+        self.redeem(&signed, at).await
+    }
+
+    fn events(&self, name: &str) -> Vec<Map<String, Value>> {
+        self.audit.events.lock().unwrap().iter().filter(|(n, _)| n == name).map(|(_, m)| m.clone()).collect()
+    }
+
+    fn lease_states(g: &GrantRecord) -> Vec<LeaseState> {
+        g.leases.iter().map(|l| l.state).collect()
+    }
+}
+
+#[tokio::test]
+async fn a_dynamic_grant_mints_a_credential_per_reveal_and_keeps_only_its_lease() {
+    let f = fx().await;
+    let (g, body) = f.dynamic(3, 3600).await;
+    assert_eq!((g.version, g.kind, g.acknowledged_static_risk), (2, GrantKind::Dynamic, false));
+    assert!(f.dynamic.minted().is_empty(), "nothing is minted before a reveal");
+
+    let out = f.act(ViewerAction::Reveal, &body).await.unwrap();
+    assert_eq!(out["payload"]["password"], password(1));
+    assert_eq!(out["credential_expires_at"], NOW + ROLE_TTL as i64);
+    assert_eq!(f.dynamic.minted()[0].1, 3600, "bounded by the grant's remaining time");
+    let out = f.act(ViewerAction::Reveal, &body).await.unwrap();
+    assert_eq!(out["payload"]["password"], password(2), "a fresh credential per reveal");
+    let out = f.act(ViewerAction::Reveal, &body).await.unwrap();
+    assert_eq!((out["state"].clone(), out["payload"]["password"].clone()), (json!("exhausted"), json!(password(3))));
+
+    // One live credential per grant: each reveal ended the one before.
+    let stored = f.grant(&g.id).await;
+    assert_eq!(Fx::lease_states(&stored), [LeaseState::Revoked, LeaseState::Revoked, LeaseState::Live]);
+    assert_eq!(f.dynamic.live(), [format!("{ROLE}/lease-3")]);
+    let superseded = f.events("grant.lease_revoke");
+    assert!(superseded.iter().all(|e| e["cause"] == "superseded") && superseded.len() == 2);
+    assert_eq!(f.events("grant.lease_mint").len(), 3);
+
+    // The last credential ends with an operator revoke of the exhausted grant.
+    let ended = f.svc.revoke_grant(&g.id, f.audit.as_ref(), NOW).await.unwrap().unwrap();
+    assert_eq!((ended.state, ended.leases[2].state), (GrantState::Exhausted, LeaseState::Revoked));
+    assert!(f.dynamic.live().is_empty());
+    assert_eq!(f.events("grant.lease_revoke").last().unwrap()["cause"], "operator");
+    let revokes = f.dynamic.revokes.load(Ordering::SeqCst);
+    f.svc.revoke_grant(&g.id, f.audit.as_ref(), NOW).await.unwrap();
+    assert_eq!(f.dynamic.revokes.load(Ordering::SeqCst), revokes, "nothing outstanding, nothing revoked");
+
+    // Never stored, never audited.
+    for n in 1..=3 {
+        assert!(!f.store.contains_bytes(password(n).as_bytes()), "credential {n} is not stored");
+    }
+    let logged = serde_json::to_string(&*f.audit.events.lock().unwrap()).unwrap();
+    assert!(!logged.contains("dyn-pw-"), "no audit field carries a credential");
+}
+
+#[tokio::test]
+async fn a_dynamic_credential_never_outlives_its_grant_and_expiry_revokes_it() {
+    let f = fx().await;
+    let (g, body) = f.dynamic(2, 300).await;
+    let out = f.reveal_at(&body, NOW + 100).await.unwrap();
+    assert_eq!(f.dynamic.minted()[0].1, 200);
+    assert_eq!(out["credential_expires_at"], NOW + 300, "cut to the grant's not_after");
+
+    assert_eq!(status(f.reveal_at(&body, NOW + 300).await.unwrap_err()), 410);
+    let stored = f.grant(&g.id).await;
+    assert_eq!((stored.state, Fx::lease_states(&stored)), (GrantState::Expired, vec![LeaseState::Revoked]));
+    assert!(f.dynamic.live().is_empty());
+    assert_eq!(f.events("grant.lease_revoke")[0]["cause"], "expired");
+}
+
+#[tokio::test]
+async fn a_failed_lease_revoke_never_blocks_the_grant_and_is_never_silent() {
+    let f = fx().await;
+    let (deferred, body) = f.dynamic(2, 3600).await;
+    f.act(ViewerAction::Reveal, &body).await.unwrap();
+    f.dynamic.defer_revokes.store(true, Ordering::SeqCst);
+    let g = f.svc.revoke_grant(&deferred.id, f.audit.as_ref(), NOW).await.unwrap().unwrap();
+    assert_eq!((g.state, Fx::lease_states(&g)), (GrantState::Revoked, vec![LeaseState::RevokeDeferred]));
+    let failed = f.events("grant.lease_revoke_failed");
+    assert_eq!((failed[0]["outcome"].clone(), failed[0]["cause"].clone()), (json!("deferred"), json!("operator")));
+    f.dynamic.defer_revokes.store(false, Ordering::SeqCst);
+
+    // Refused outright (a lease row an older node rewrote): kept, retried.
+    let (refused, body) = f.dynamic(2, 3600).await;
+    f.act(ViewerAction::Reveal, &body).await.unwrap();
+    f.dynamic.refuse_revokes.store(true, Ordering::SeqCst);
+    let g = f.svc.revoke_grant(&refused.id, f.audit.as_ref(), NOW).await.unwrap().unwrap();
+    assert_eq!(
+        (g.state, g.leases[0].state, g.leases[0].failed_attempts),
+        (GrantState::Revoked, LeaseState::RevokeFailed, 1)
+    );
+    assert_eq!(f.events("grant.lease_revoke_failed")[1]["outcome"], "failed");
+    assert_eq!(status(f.act(ViewerAction::Reveal, &body).await.unwrap_err()), 410, "the grant ended regardless");
+    f.dynamic.refuse_revokes.store(false, Ordering::SeqCst);
+    let g = f.svc.revoke_grant(&refused.id, f.audit.as_ref(), NOW).await.unwrap().unwrap();
+    assert_eq!(Fx::lease_states(&g), [LeaseState::Revoked], "revoking again retried it");
+    assert_eq!(f.dynamic.live(), [format!("{ROLE}/lease-1")], "only the deferred one, the lease manager's now");
+}
+
+#[tokio::test]
+async fn locking_rotation_and_disabling_end_a_dynamic_grants_leases() {
+    let f = fx().await;
+    let (locked, body) = f.dynamic(2, 3600).await;
+    f.act(ViewerAction::Reveal, &body).await.unwrap();
+    for _ in 0..10 {
+        f.act(ViewerAction::ReportFailure, &body).await.unwrap();
+    }
+    let g = f.grant(&locked.id).await;
+    assert_eq!((g.state, Fx::lease_states(&g)), (GrantState::Locked, vec![LeaseState::Revoked]));
+    assert_eq!(f.events("grant.lease_revoke").last().unwrap()["cause"], "locked");
+
+    let (exhausted, body) = f.dynamic(1, 3600).await;
+    f.act(ViewerAction::Reveal, &body).await.unwrap();
+    let (active, body) = f.dynamic(3, 3600).await;
+    f.act(ViewerAction::Reveal, &body).await.unwrap();
+    assert_eq!(f.dynamic.live().len(), 2);
+    let rotated = ViewerKeys::new("acme-viewer");
+    let (kem, dsa, fp) = rotated.b64();
+    f.svc.rotate_viewer("acme-viewer", &kem, &dsa, &fp, f.audit.as_ref(), NOW).await.unwrap();
+    assert!(f.dynamic.live().is_empty(), "both credentials ended with the old keys");
+    let g = f.grant(&exhausted.id).await;
+    assert_eq!((g.state, Fx::lease_states(&g)), (GrantState::Exhausted, vec![LeaseState::Revoked]));
+    assert_eq!(f.grant(&active.id).await.state, GrantState::Revoked);
+    assert!(f.events("grant.lease_revoke").iter().rev().take(2).all(|e| e["cause"] == "viewer_rotated"));
+
+    // A grant for the new keys: disabling the viewer ends its credential.
+    let (g, text) = f.create(dynamic_grant("acme-viewer", 2)).await.unwrap();
+    let mut current = rotated;
+    current.epoch = 2;
+    let body = f.open(&text, &current).await.unwrap();
+    for action in [ViewerAction::Activate, ViewerAction::Reveal] {
+        let signed = f.request(&current, action, Some(&body), NOW);
+        f.redeem(&signed, NOW).await.unwrap();
+    }
+    f.svc.disable_viewer("acme-viewer", f.audit.as_ref(), NOW).await.unwrap();
+    assert_eq!(Fx::lease_states(&f.grant(&g.id).await), [LeaseState::Revoked]);
+    assert!(f.dynamic.live().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_mint_consumes_nothing() {
+    let f = fx().await;
+    let (g, body) = f.dynamic(1, 3600).await;
+    f.dynamic.fail_mint.store(true, Ordering::SeqCst);
+    assert_eq!(status(f.act(ViewerAction::Reveal, &body).await.unwrap_err()), 409);
+    let stored = f.grant(&g.id).await;
+    assert_eq!((stored.uses, stored.leases.len(), stored.state), (0, 0, GrantState::Activated));
+    assert!(f.events("grant.lease_mint").is_empty());
+    f.dynamic.fail_mint.store(false, Ordering::SeqCst);
+    assert_eq!(f.act(ViewerAction::Reveal, &body).await.unwrap()["state"], "exhausted");
+}
+
+#[tokio::test]
+async fn sharing_rules_can_forbid_static_shares_and_cap_uses() {
+    let f = fx().await;
+    let limits = ExternalShareLimits { static_denied_by: vec!["no-static".into()], ..Default::default() };
+    let rule = Authz { allow: Some(limits), calls: Mutex::new(vec![]) };
+    let err = f.svc.create_grant(new_grant("acme-viewer"), &rule, f.items.as_ref(), f.audit.as_ref(), NOW).await;
+    match err.unwrap_err() {
+        RvError::ErrResponseStatus(403, msg) => assert!(msg.contains("no-static") && msg.contains("dynamic"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+    let ok = f.svc.create_grant(dynamic_grant("acme-viewer", 1), &rule, f.items.as_ref(), f.audit.as_ref(), NOW);
+    assert!(ok.await.is_ok(), "a dynamic share of the same item is allowed");
+    assert_eq!(rule.calls.lock().unwrap().as_slice(), [ITEM, ROLE], "each asked about its own path");
+
+    let capped = Authz {
+        allow: Some(ExternalShareLimits { max_uses: Some(2), ..Default::default() }),
+        calls: Mutex::new(vec![]),
+    };
+    for input in [NewGrant { max_uses: Some(3), ..new_grant("acme-viewer") }, dynamic_grant("acme-viewer", 3)] {
+        let err = f.svc.create_grant(input, &capped, f.items.as_ref(), f.audit.as_ref(), NOW).await.unwrap_err();
+        assert_eq!(status(err), 403, "refused, never clamped");
+    }
+    let ok = f.svc.create_grant(dynamic_grant("acme-viewer", 2), &capped, f.items.as_ref(), f.audit.as_ref(), NOW);
+    assert_eq!(ok.await.unwrap().0.max_uses, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_dynamic_reveals_never_exceed_max_uses_nor_leak_leases() {
+    let f = Arc::new(fx().await);
+    let (g, body) = f.dynamic(5, 3600).await;
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let (f, body) = (f.clone(), body.clone());
+        // A reveal told another is minting retries, as a viewer would.
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let signed = f.request(&f.viewer, ViewerAction::Reveal, Some(&body), NOW);
+                match f.redeem(&signed, NOW).await {
+                    Ok(_) => return true,
+                    Err(RvError::ErrResponseStatus(409, msg)) if msg.contains("in progress") => {
+                        tokio::task::yield_now().await
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }));
+    }
+    let mut ok = 0;
+    for t in tasks {
+        ok += usize::from(t.await.unwrap());
+    }
+    assert_eq!(ok, 5);
+    assert_eq!(f.dynamic.minted().len(), 5, "a refused reveal mints nothing");
+    let stored = f.grant(&g.id).await;
+    assert_eq!((stored.uses, stored.state, stored.leases.len()), (5, GrantState::Exhausted, 5));
+    assert_eq!(f.dynamic.live(), [stored.leases[4].lease_id.clone()], "every earlier credential was ended");
+}
+
+#[tokio::test]
+async fn malformed_or_unknown_dynamic_items_are_refused() {
+    let f = fx().await;
+    let with = |path: &str, field: Option<&str>, version: Option<u64>| {
+        let mut g = dynamic_grant("acme-viewer", 1);
+        g.item = ItemRef { item_type: ItemType::DynamicRole, path: path.into(), field: field.map(Into::into), version };
+        g
+    };
+    for bad in ["database/readonly", "creds/readonly", "database/creds/", "database/creds/../x", "/database/creds/r"] {
+        assert_eq!(status(f.create(with(bad, None, None)).await.unwrap_err()), 400, "{bad}");
+    }
+    assert_eq!(status(f.create(with(ROLE, Some("password"), None)).await.unwrap_err()), 400);
+    assert_eq!(status(f.create(with(ROLE, None, Some(2))).await.unwrap_err()), 400);
+    assert_eq!(status(f.create(with("database/creds/nope", None, None)).await.unwrap_err()), 400);
+    assert!(f.dynamic.minted().is_empty() && f.svc.list_grants().await.unwrap().is_empty());
+
+    // A mount without a lease manager refuses dynamic grants explicitly.
+    let plain = Service::new(f.store.clone());
+    let authz = allow();
+    let err = plain.create_grant(dynamic_grant("acme-viewer", 1), &authz, f.items.as_ref(), f.audit.as_ref(), NOW);
+    assert_eq!(status(err.await.unwrap_err()), 503);
+}
+
+// ── A mint never runs under the lock; an undelivered reveal costs nothing ─
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_mint_never_holds_the_lock_and_an_operator_revoke_wins_over_it() {
+    let f = Arc::new(fx().await);
+    let (g, body) = f.dynamic(3, 3600).await;
+    f.dynamic.hold_mints.store(true, Ordering::SeqCst);
+    let signed = f.request(&f.viewer, ViewerAction::Reveal, Some(&body), NOW);
+    let viewer = {
+        let f = f.clone();
+        tokio::spawn(async move { f.redeem(&signed, NOW).await })
+    };
+    f.dynamic.entered.notified().await;
+
+    // Meanwhile another reveal is told to retry, and consumes nothing.
+    match f.act(ViewerAction::Reveal, &body).await.unwrap_err() {
+        RvError::ErrResponseStatus(409, msg) => assert!(msg.contains("in progress"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+    // The operator's revoke does not queue behind the mint.
+    let revoke = f.svc.revoke_grant(&g.id, f.audit.as_ref(), NOW);
+    let revoked = tokio::time::timeout(Duration::from_secs(10), revoke).await.expect("not behind the mint");
+    assert_eq!(revoked.unwrap().unwrap().state, GrantState::Revoked);
+
+    f.dynamic.release.notify_one();
+    assert_eq!(status(viewer.await.unwrap().unwrap_err()), 410, "nothing is handed out for a revoked grant");
+    assert_eq!(f.dynamic.minted().len(), 1);
+    assert!(f.dynamic.live().is_empty(), "the credential minted meanwhile was taken back");
+    let stored = f.grant(&g.id).await;
+    assert_eq!((stored.uses, stored.leases.len(), stored.pending_mint.clone()), (0, 0, None));
+    assert!(f.events("grant.reveal").is_empty() && f.events("grant.lease_mint").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_abandoned_reservation_lapses_and_its_late_mint_is_discarded() {
+    let f = Arc::new(fx().await);
+    let (g, body) = f.dynamic(1, 3600).await;
+    f.dynamic.hold_mints.store(true, Ordering::SeqCst);
+    let signed = f.request(&f.viewer, ViewerAction::Reveal, Some(&body), NOW);
+    let slow = {
+        let f = f.clone();
+        tokio::spawn(async move { f.redeem(&signed, NOW).await })
+    };
+    f.dynamic.entered.notified().await;
+
+    // Past the reservation's life, the next reveal takes the grant over.
+    let later = NOW + crate::model::MINT_RESERVATION_SECS;
+    f.dynamic.hold_mints.store(false, Ordering::SeqCst);
+    let out = f.reveal_at(&body, later).await.unwrap();
+    // The held mint numbers its credential only once it is released.
+    assert_eq!((out["state"].clone(), out["payload"]["password"].clone()), (json!("exhausted"), json!(password(1))));
+
+    f.dynamic.release.notify_one();
+    assert_eq!(status(slow.await.unwrap().unwrap_err()), 410);
+    let stored = f.grant(&g.id).await;
+    assert_eq!((stored.uses, stored.leases.len()), (1, 1), "max_uses held");
+    assert_eq!(f.dynamic.live(), [stored.leases[0].lease_id.clone()], "the late credential was taken back");
+}
+
+#[tokio::test]
+async fn a_reveal_that_cannot_be_audited_is_not_counted_and_its_credential_is_taken_back() {
+    let f = fx().await;
+    let (g, body) = f.dynamic(2, 3600).await;
+    *f.audit.fail_on.lock().unwrap() = Some("grant.reveal");
+    assert_eq!(status(f.act(ViewerAction::Reveal, &body).await.unwrap_err()), 500);
+    let stored = f.grant(&g.id).await;
+    assert_eq!((stored.uses, stored.state, stored.last_reveal_at), (0, GrantState::Activated, None));
+    assert_eq!(Fx::lease_states(&stored), [LeaseState::Revoked], "on record, and ended");
+    assert!(f.dynamic.live().is_empty() && stored.pending_mint.is_none());
+
+    *f.audit.fail_on.lock().unwrap() = None;
+    f.act(ViewerAction::Reveal, &body).await.unwrap();
+    // The superseded credential's audit fails: the new one is not handed out.
+    *f.audit.fail_on.lock().unwrap() = Some("grant.lease_revoke");
+    assert_eq!(status(f.act(ViewerAction::Reveal, &body).await.unwrap_err()), 500);
+    let stored = f.grant(&g.id).await;
+    assert_eq!((stored.uses, stored.state), (1, GrantState::Active), "only the delivered reveal counts");
+    assert!(f.dynamic.live().is_empty(), "the undelivered credential was taken back");
+    *f.audit.fail_on.lock().unwrap() = None;
+    assert_eq!(f.act(ViewerAction::Reveal, &body).await.unwrap()["state"], "exhausted");
+
+    // The lease_mint event cannot be written: nothing is minted for good.
+    let (g, body) = f.dynamic(1, 3600).await;
+    *f.audit.fail_on.lock().unwrap() = Some("grant.lease_mint");
+    assert_eq!(status(f.act(ViewerAction::Reveal, &body).await.unwrap_err()), 500);
+    let stored = f.grant(&g.id).await;
+    assert_eq!((stored.uses, stored.leases.len(), stored.pending_mint.clone()), (0, 0, None));
+}
+
+#[tokio::test]
+async fn a_static_reveal_that_cannot_be_audited_is_not_counted() {
+    let f = fx().await;
+    let (g, text) = f.create(NewGrant { max_uses: Some(1), ..new_grant("acme-viewer") }).await.unwrap();
+    let body = f.open(&text, &f.viewer).await.unwrap();
+    f.act(ViewerAction::Activate, &body).await.unwrap();
+    *f.audit.fail_on.lock().unwrap() = Some("grant.reveal");
+    assert_eq!(status(f.act(ViewerAction::Reveal, &body).await.unwrap_err()), 500);
+    let stored = f.grant(&g.id).await;
+    assert_eq!((stored.uses, stored.state, stored.ended_at), (0, GrantState::Activated, None));
+    *f.audit.fail_on.lock().unwrap() = None;
+    let out = f.act(ViewerAction::Reveal, &body).await.unwrap();
+    assert_eq!((out["state"].clone(), out["payload"]["password"].clone()), (json!("exhausted"), json!(SECRET)));
 }

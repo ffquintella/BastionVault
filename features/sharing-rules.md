@@ -127,6 +127,16 @@ JSON, the same fields:
   `max_capabilities` are intersected (an empty intersection means no grantee /
   no capability can be granted, refused with the rules named), the smallest
   `max_ttl` wins, `require_expiry` if any rule says so.
+- **Third-party shares** (T613, [third-party-sharing.md](third-party-sharing.md)):
+  two more `restrict` constraints bind only shares to a person outside the
+  vault. `deny_external_static = true` lets such a share be a dynamic
+  credential only (a static one is refused, naming the rules), and
+  `max_external_uses` (1–100) caps its `max_uses` (refused above, never
+  clamped); the smallest wins and any `deny_external_static` applies. In-vault
+  shares ignore both. A rule with either is stored as `version` 2 (others stay
+  1); a build older than T613 refuses a version-2 rule, so during a rolling
+  upgrade it refuses grants under that rule instead of ignoring it: write
+  such rules once every node runs T613.
 - The grantee check accepts the grantee as requested or as the share API
   re-points it to the namespace's own entity (same login).
 
@@ -287,6 +297,7 @@ Write sharing rules and locks once every node runs this release
 | 3 | `unsharable` retired from user policies (read-old / write-new), bit 22 reserved | Complete |
 | 4 | Permission Validator: per-mount rules, `share_checks`, `share_violations` | Complete |
 | 5 | GUI: Sharing rules page, lock toggle, editor vocabulary, validator | Complete |
+| 6 | Third-party constraints `deny_external_static`, `max_external_uses` (rule version 2) | Complete (T613); API and HCL only, not yet in the GUI editor |
 
 ### What Is Not Yet Implemented
 

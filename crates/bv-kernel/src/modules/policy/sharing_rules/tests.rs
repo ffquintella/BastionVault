@@ -143,6 +143,8 @@ fn rule(name: &str, ns: &str, path: &str, share: ShareEffect) -> SharingRule {
         max_capabilities: vec![],
         require_expiry: false,
         max_ttl_secs: None,
+        deny_external_static: false,
+        max_external_uses: None,
         description: String::new(),
         updated_at: String::new(),
         updated_by: String::new(),
@@ -251,6 +253,7 @@ fn the_ceiling_checks_grantee_capabilities_and_expiry() {
         max_capabilities: Some(["read".to_string(), "list".to_string()].into_iter().collect()),
         require_expiry: true,
         max_ttl_secs: Some(72 * 3600),
+        ..Default::default()
     };
     let sre = vec!["group_user:sre".to_string()];
     let read = vec!["read".to_string()];
@@ -306,10 +309,61 @@ fn the_namespace_chain_runs_root_first() {
 fn a_stored_rule_of_another_version_is_an_error_not_a_skip() {
     let mut r = rule("x", "", "a/*", ShareEffect::Deny);
     assert_eq!(decode_rule("k", &serde_json::to_vec(&r).unwrap()).unwrap(), r);
-    r.v = 2;
+    r.v = SHARING_RULE_VERSION_EXTERNAL;
+    assert_eq!(decode_rule("k", &serde_json::to_vec(&r).unwrap()).unwrap(), r);
+    r.v = 3;
     let err = decode_rule("k", &serde_json::to_vec(&r).unwrap()).unwrap_err().to_string();
-    assert!(err.contains("version 2"), "{err}");
+    assert!(err.contains("version 3"), "{err}");
     assert!(decode_rule("k", b"{not json").is_err());
+}
+
+/// A version-1 record written before T613 still reads, with no third-party
+/// constraint; a rule without one is still written as version 1.
+#[test]
+fn an_old_rule_record_reads_and_plain_rules_stay_version_1() {
+    let old = br#"{"v":1,"name":"p","namespace":"","match":{"path":"secret/*"},"share":"restrict",
+        "allowed_grantees":[],"max_capabilities":["read"],"require_expiry":false,"max_ttl_secs":null,
+        "description":"","updated_at":"","updated_by":""}"#;
+    let r = decode_rule("k", old).unwrap();
+    assert!(!r.deny_external_static && r.max_external_uses.is_none());
+    let plain = parse_rule("p", "", &fields(json!({ "path": "a/*", "share": "restrict", "require_expiry": true })));
+    let plain = plain.unwrap();
+    assert_eq!(plain.v, SHARING_RULE_VERSION);
+    let stored = serde_json::to_value(&plain).unwrap();
+    assert!(stored.get("deny_external_static").is_none() && stored.get("max_external_uses").is_none());
+}
+
+/// T613: a rule can forbid static third-party shares and cap their reveals;
+/// it is written as version 2 and the ceiling keeps the tightest values.
+#[test]
+fn third_party_constraints_parse_accumulate_and_round_trip() {
+    let hcl = "sharing_rule \"ext\" {\n  match {\n    path = \"secret/*\"\n  }\n  share = \"restrict\"\n  \
+               deny_external_static = true\n  max_external_uses = 5\n}\n";
+    let r = parse_rule("ext", "", &fields(json!({ "rule": hcl }))).unwrap();
+    assert_eq!(r.v, SHARING_RULE_VERSION_EXTERNAL);
+    assert!(r.deny_external_static && r.max_external_uses == Some(5));
+    assert_eq!(parse_rule("ext", "", &fields(json!({ "rule": r.to_hcl() }))).unwrap(), r);
+    assert_eq!(r.to_json()["max_external_uses"], 5);
+    let tighter = SharingRule { max_external_uses: Some(2), ..rule("cap", "", "secret/*", ShareEffect::Restrict) };
+    let verdict = evaluate(&[r, tighter], &["secret/db".into()], None);
+    let ceiling = verdict.ceiling.unwrap();
+    assert_eq!(ceiling.deny_external_static_by, ["ext"]);
+    assert_eq!(ceiling.max_external_uses, Some(2));
+    // An in-vault share is not bound by the third-party constraints.
+    let now = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
+    assert!(ceiling.check(&["entity:x".into()], &["read".into()], "", now).is_ok());
+    let cases: Vec<(Value, &str)> = vec![
+        (json!({ "path": "a/*", "share": "restrict", "max_external_uses": 0 }), "between 1 and 100"),
+        (json!({ "path": "a/*", "share": "restrict", "max_external_uses": 101 }), "between 1 and 100"),
+        (json!({ "path": "a/*", "share": "restrict", "max_external_uses": "3" }), "invalid type"),
+        (json!({ "path": "a/*", "share": "deny", "deny_external_static": true }), "`restrict` only"),
+        (json!({ "path": "a/*", "share": "allow", "max_external_uses": 3 }), "`restrict` only"),
+    ];
+    for (body, want) in cases {
+        let (code, msg) = status(parse_rule("p", "", &fields(body.clone())).expect_err(&body.to_string()));
+        assert_eq!(code, 400, "{body}: {msg}");
+        assert!(msg.contains(want), "{body}: {msg}");
+    }
 }
 
 #[test]

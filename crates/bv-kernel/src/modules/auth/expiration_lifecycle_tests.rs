@@ -14,13 +14,13 @@ use std::{
 
 use serde_json::json;
 
-use super::{ExpirationManager, LeaseEntry, RevokeOutcome, LEASE_ENTRY_VERSION};
+use super::{DelegateSweep, ExpirationManager, LeaseEntry, RevokeOutcome, LEASE_ENTRY_VERSION};
 use crate::{
     bv_error_string,
     core::Core,
     errors::RvError,
     kernel_api::{
-        leases::{LeaseRevocation, OwnedLeaseRevoker},
+        leases::{DelegatedLeases, LeaseDelegate, LeaseRevocation, OwnedLeaseRevoker},
         VaultCtx,
     },
     logical::{Lease, Operation, Request, Response, SecretData},
@@ -532,4 +532,272 @@ async fn a_registered_host_managed_lease_id_reaches_the_slot_the_backend_left() 
     let id = expiration.register_host_managed_secret(&mut req, &mut resp).await.unwrap();
     let seen = slot.read().unwrap().downcast_ref::<Option<String>>().cloned().flatten();
     assert_eq!(seen.as_deref(), Some(id.as_str()));
+}
+
+// ── Delegated leases (T613): minted for, and ended by, another mount ─────
+
+type ReadFn = dyn Fn() -> Option<Response> + Send + Sync;
+
+/// A dynamic-secrets mount: a read answers with `read()`; revokes are
+/// counted and fail while the target's flag is set.
+fn mount_minting(core: &Arc<Core>, expiration: &ExpirationManager, prefix: &str, read: Arc<ReadFn>) -> Target {
+    let target = Target {
+        fail_revoke: Arc::new(AtomicBool::new(false)),
+        revokes: Arc::new(AtomicU32::new(0)),
+        renews: Arc::new(AtomicU32::new(0)),
+        held: Arc::new(Mutex::new(Vec::new())),
+        probe: Arc::new(Mutex::new(None)),
+    };
+    let (fail, revokes) = (target.fail_revoke.clone(), target.revokes.clone());
+    let handler = move |req: &mut Request| -> Result<Option<Response>, RvError> {
+        match req.operation {
+            Operation::Read => Ok(read()),
+            Operation::Revoke => {
+                revokes.fetch_add(1, Ordering::SeqCst);
+                if fail.load(Ordering::SeqCst) {
+                    return Err(bv_error_string!("target unreachable: connection refused"));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    };
+    let backend = Arc::new(NoopBackend { request_handler: Some(Arc::new(handler)), ..Default::default() });
+    let view = BarrierView::new(core.barrier().clone(), "logical/");
+    let entry = MountEntry { path: prefix.into(), logical_type: "noop".into(), ..Default::default() };
+    expiration.router.mount(backend, prefix, Arc::new(RwLock::new(entry)), view).unwrap();
+    target
+}
+
+fn mints(ttl: u64, max_ttl: u64) -> Arc<ReadFn> {
+    Arc::new(move || Some(host_managed_response(lease(ttl, max_ttl, true))))
+}
+
+/// A mount of the root mount table for credentials to be minted for, as
+/// `sys/mounts` would enter it: the table entry only, with a fresh UUID.
+fn delegate_mount(core: &Arc<Core>, path: &str) -> LeaseDelegate {
+    let uuid = crate::utils::generate_uuid();
+    let entry =
+        MountEntry { path: path.into(), uuid: uuid.clone(), logical_type: "third-party".into(), ..Default::default() };
+    core.mounts_router().mounts.entries.write().unwrap().insert(path.into(), Arc::new(RwLock::new(entry)));
+    LeaseDelegate { mount_uuid: uuid, mount_path: path.into() }
+}
+
+/// What `Core::remount` does to the table: the same entry, under a new path.
+fn remount_delegate(core: &Arc<Core>, from: &str, to: &str) -> LeaseDelegate {
+    let mounts = core.mounts_router();
+    let mut entries = mounts.mounts.entries.write().unwrap();
+    let entry = entries.remove(from).expect("mounted");
+    entry.write().unwrap().path = to.into();
+    let uuid = entry.read().unwrap().uuid.clone();
+    entries.insert(to.into(), entry);
+    LeaseDelegate { mount_uuid: uuid, mount_path: to.into() }
+}
+
+#[tokio::test]
+async fn a_delegated_credential_is_registered_for_its_delegate_and_bounded_by_it() {
+    let (core, expiration, _ts) = manager("t613_delegated_issue", RevokeRetryPolicy::default()).await;
+    let _target = mount_minting(&core, &expiration, "dyn/", mints(3600, 7200));
+    let share = delegate_mount(&core, "share/");
+    let unslashed = LeaseDelegate { mount_path: "share".into(), ..share.clone() };
+    let cred = expiration.issue_delegated(&unslashed, "dyn/creds/app", Duration::from_secs(600)).await.unwrap();
+    assert_eq!(cred.data()["password"], PASSWORD, "the delegate gets the credential");
+    assert_eq!(cred.lease_duration, Duration::from_secs(600), "cut to the delegate's remaining time");
+    assert!(!format!("{cred:?}").contains(PASSWORD));
+
+    let le = row(&expiration, &cred.lease_id).await.unwrap();
+    assert_eq!(le.delegate_mount.as_deref(), Some("share/"));
+    assert_eq!(le.delegate_mount_uuid.as_deref(), Some(share.mount_uuid.as_str()));
+    assert_eq!(le.max_ttl_secs, 600, "no renewal may outlive the delegate");
+    assert!(!raw_row(&expiration, &cred.lease_id).await.contains(PASSWORD));
+    let index = expiration.index_by_token("", &cred.lease_id).await.unwrap();
+    assert!(index.is_none(), "no token's revocation may end a delegated lease");
+
+    // A role TTL under the cap is kept.
+    let short = mount_minting(&core, &expiration, "short/", mints(60, 0));
+    let cred = expiration.issue_delegated(&share, "short/creds/app", Duration::from_secs(600)).await.unwrap();
+    assert_eq!(cred.lease_duration, Duration::from_secs(60));
+    assert_eq!(short.revokes(), 0);
+}
+
+#[tokio::test]
+async fn only_the_delegate_ends_a_delegated_lease_and_a_failure_is_reported() {
+    let (core, expiration, _ts) = manager("t613_delegated_revoke", RevokeRetryPolicy::default()).await;
+    let target = mount_minting(&core, &expiration, "dyn/", mints(3600, 0));
+    let share = delegate_mount(&core, "share/");
+    let other = delegate_mount(&core, "other/");
+    let id =
+        expiration.issue_delegated(&share, "dyn/creds/app", Duration::from_secs(600)).await.unwrap().lease_id.clone();
+
+    assert_eq!(expiration.revoke_delegated(&other, &id).await.err(), Some(RvError::ErrPermissionDenied));
+    // The UUID decides: another mount's UUID under this path is refused.
+    let posing = LeaseDelegate { mount_path: "share/".into(), ..other.clone() };
+    assert_eq!(expiration.revoke_delegated(&posing, &id).await.err(), Some(RvError::ErrPermissionDenied));
+    assert!(row(&expiration, &id).await.is_some(), "a refused revoke changes nothing");
+    assert_eq!(status(&expiration.revoke_delegated(&share, "../core/x").await), Some(400));
+    let root = LeaseDelegate { mount_path: "/".into(), ..share.clone() };
+    assert_eq!(expiration.revoke_delegated(&root, &id).await.err(), Some(RvError::ErrPermissionDenied));
+
+    assert_eq!(expiration.revoke_delegated(&share, &id).await, Ok(LeaseRevocation::Revoked));
+    assert_eq!(target.revokes(), 1);
+    assert!(row(&expiration, &id).await.is_none());
+    assert_eq!(expiration.revoke_delegated(&share, &id).await.err(), Some(RvError::ErrLeaseNotFound));
+
+    let id =
+        expiration.issue_delegated(&share, "dyn/creds/app", Duration::from_secs(600)).await.unwrap().lease_id.clone();
+    target.fail(true);
+    let deferred = expiration.revoke_delegated(&share, &id).await;
+    assert_eq!(deferred, Ok(LeaseRevocation::Deferred { attempts: 1 }), "never a silent success");
+    assert_eq!(row(&expiration, &id).await.unwrap().revoke_failure.unwrap().origin, RevokeOrigin::Owner);
+
+    // A lease issued to a token (or a row an older build rewrote without
+    // the delegate) is never the delegate's to end.
+    let plain = issue(&expiration, "dyn/creds/app", lease(3600, 0, true)).await;
+    assert_eq!(expiration.revoke_delegated(&share, &plain).await.err(), Some(RvError::ErrPermissionDenied));
+}
+
+#[tokio::test]
+async fn a_delegated_mint_refuses_what_is_not_a_dynamic_credential() {
+    let (core, expiration, _ts) = manager("t613_delegated_refusals", RevokeRetryPolicy::default()).await;
+    let _dyn = mount_minting(&core, &expiration, "dyn/", mints(3600, 0));
+    let _static = mount_minting(&core, &expiration, "kv/", Arc::new(|| Some(Response::data_response(None))));
+    let leased = Arc::new(|| {
+        Some(Response {
+            secret: Some(SecretData { lease: lease(3600, 0, true), ..Default::default() }),
+            data: json!({ "password": PASSWORD }).as_object().cloned(),
+            ..Default::default()
+        })
+    });
+    let other = mount_minting(&core, &expiration, "leased/", leased);
+    let ttl = Duration::from_secs(600);
+    let share = delegate_mount(&core, "share/");
+
+    for path in ["", "/dyn/creds/app", "dyn//app", "dyn/creds/../x", "dyn/./x"] {
+        assert_eq!(status(&expiration.issue_delegated(&share, path, ttl).await), Some(400), "{path}");
+    }
+    assert_eq!(status(&expiration.issue_delegated(&share, "dyn/creds/app", Duration::ZERO).await), Some(400));
+    let itself = delegate_mount(&core, "dyn/");
+    assert_eq!(status(&expiration.issue_delegated(&itself, "dyn/creds/app", ttl).await), Some(400));
+    assert_eq!(status(&expiration.issue_delegated(&share, "kv/creds/app", ttl).await), Some(400));
+    // Another kind of lease is ended at once, never handed out or registered.
+    assert_eq!(status(&expiration.issue_delegated(&share, "leased/creds/app", ttl).await), Some(400));
+    assert_eq!(other.revokes(), 1);
+
+    // The delegate must be a live mount of the root table, at its path.
+    let root = LeaseDelegate { mount_path: "/".into(), ..share.clone() };
+    let unknown = LeaseDelegate { mount_uuid: "no-such-mount".into(), ..share.clone() };
+    let moved = LeaseDelegate { mount_path: "elsewhere/".into(), ..share.clone() };
+    let nameless = LeaseDelegate { mount_uuid: String::new(), ..share.clone() };
+    for delegate in [&root, &unknown, &moved, &nameless] {
+        let refused = expiration.issue_delegated(delegate, "dyn/creds/app", ttl).await;
+        assert_eq!(refused.err(), Some(RvError::ErrPermissionDenied), "{delegate:?}");
+    }
+    let tainted = delegate_mount(&core, "going/");
+    core.mounts_router().mounts.entries.read().unwrap()["going/"].write().unwrap().tainted = true;
+    assert_eq!(
+        expiration.issue_delegated(&tainted, "dyn/creds/app", ttl).await.err(),
+        Some(RvError::ErrPermissionDenied)
+    );
+    assert_eq!(expiration.get_lease_count(), 0, "nothing was registered");
+}
+
+#[test]
+fn an_answer_that_is_not_handed_out_is_wiped() {
+    let mut resp = host_managed_response(lease(3600, 0, true));
+    super::wipe_answer(&mut resp);
+    let data = serde_json::to_string(&resp.data).unwrap();
+    assert!(!data.contains(PASSWORD) && !data.contains("v-app-1"), "{data}");
+    assert_eq!(resp.data.unwrap()["port"], 5432);
+}
+
+#[tokio::test]
+async fn a_remount_keeps_a_delegated_lease_its_delegates_and_a_new_mount_at_the_path_gets_none() {
+    let (core, expiration, _ts) = manager("t613_delegated_remount", RevokeRetryPolicy::default()).await;
+    let target = mount_minting(&core, &expiration, "dyn/", mints(3600, 0));
+    let share = delegate_mount(&core, "share/");
+    let ttl = Duration::from_secs(600);
+    let id = expiration.issue_delegated(&share, "dyn/creds/app", ttl).await.unwrap().lease_id.clone();
+
+    let moved = remount_delegate(&core, "share/", "moved/");
+    assert_eq!(moved.mount_uuid, share.mount_uuid, "a remount keeps the mount's UUID");
+    assert_eq!(
+        expiration.issue_delegated(&share, "dyn/creds/app", ttl).await.err(),
+        Some(RvError::ErrPermissionDenied)
+    );
+    let newcomer = delegate_mount(&core, "share/");
+    assert_eq!(expiration.revoke_delegated(&newcomer, &id).await.err(), Some(RvError::ErrPermissionDenied));
+    assert_eq!(target.revokes(), 0);
+
+    assert_eq!(expiration.revoke_delegated(&moved, &id).await, Ok(LeaseRevocation::Revoked));
+    assert_eq!(target.revokes(), 1);
+    let again = expiration.issue_delegated(&moved, "dyn/creds/app", ttl).await.unwrap();
+    assert_eq!(row(&expiration, &again.lease_id).await.unwrap().delegate_mount.as_deref(), Some("moved/"));
+}
+
+#[tokio::test]
+async fn disabling_a_delegate_ends_its_leases_and_only_its_own() {
+    let (core, expiration, _ts) = manager("t613_delegated_sweep", RevokeRetryPolicy::default()).await;
+    let target = mount_minting(&core, &expiration, "dyn/", mints(3600, 0));
+    let share = delegate_mount(&core, "share/");
+    let other = delegate_mount(&core, "other/");
+    let ttl = Duration::from_secs(600);
+    let mut ours = Vec::new();
+    for _ in 0..2 {
+        ours.push(expiration.issue_delegated(&share, "dyn/creds/app", ttl).await.unwrap().lease_id.clone());
+    }
+    let theirs = expiration.issue_delegated(&other, "dyn/creds/app", ttl).await.unwrap().lease_id.clone();
+    let plain = issue(&expiration, "dyn/creds/app", lease(3600, 0, true)).await;
+
+    let sweep = expiration.revoke_delegated_to_mount(&share.mount_uuid, &share.mount_path).await;
+    assert_eq!(sweep, DelegateSweep { revoked: 2, deferred: 0, skipped: 0 });
+    assert_eq!(target.revokes(), 2);
+    for id in &ours {
+        assert!(row(&expiration, id).await.is_none(), "{id} ended with its delegate");
+    }
+    assert!(row(&expiration, &theirs).await.is_some() && row(&expiration, &plain).await.is_some());
+
+    // A backend failure is kept, retried and counted, never dropped.
+    let id = expiration.issue_delegated(&other, "dyn/creds/app", ttl).await.unwrap().lease_id.clone();
+    target.fail(true);
+    let sweep = expiration.revoke_delegated_to_mount(&other.mount_uuid, &other.mount_path).await;
+    assert_eq!(sweep, DelegateSweep { revoked: 0, deferred: 2, skipped: 0 });
+    for id in [&theirs, &id] {
+        assert_eq!(row(&expiration, id).await.unwrap().revoke_failure.unwrap().origin, RevokeOrigin::Owner);
+    }
+    assert!(row(&expiration, &plain).await.is_some(), "a token's lease is not the delegate's");
+}
+
+#[tokio::test]
+async fn an_old_version_2_delegated_row_is_read_and_matched_by_its_path() {
+    let (core, expiration, _ts) = manager("t613_delegated_v2_row", RevokeRetryPolicy::default()).await;
+    let target = mount_minting(&core, &expiration, "dyn/", mints(3600, 0));
+    let share = delegate_mount(&core, "share/");
+    let ttl = Duration::from_secs(600);
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let id = expiration.issue_delegated(&share, "dyn/creds/app", ttl).await.unwrap().lease_id.clone();
+        // As a version-2 build wrote it: the delegate's path, no UUID.
+        let mut old: serde_json::Value = serde_json::from_str(&raw_row(&expiration, &id).await).unwrap();
+        old["version"] = json!(2);
+        old.as_object_mut().unwrap().remove("delegate_mount_uuid");
+        let value = serde_json::to_vec(&old).unwrap();
+        expiration.id_view.put(&StorageEntry { key: id.clone(), value }).await.unwrap();
+        ids.push(id);
+    }
+
+    let le = row(&expiration, &ids[0]).await.expect("a version-2 row reads");
+    assert_eq!(
+        (le.version, le.delegate_mount.as_deref(), le.delegate_mount_uuid.as_deref()),
+        (3, Some("share/"), None)
+    );
+    expiration.persist_lease_entry(&le).await.unwrap();
+    let written: serde_json::Value = serde_json::from_str(&raw_row(&expiration, &ids[0]).await).unwrap();
+    assert_eq!(written["version"], LEASE_ENTRY_VERSION, "written back as the current version");
+    assert!(written.get("delegate_mount_uuid").is_none(), "no UUID is guessed for it");
+
+    let other = delegate_mount(&core, "other/");
+    assert_eq!(expiration.revoke_delegated(&other, &ids[0]).await.err(), Some(RvError::ErrPermissionDenied));
+    assert_eq!(expiration.revoke_delegated(&share, &ids[0]).await, Ok(LeaseRevocation::Revoked));
+    let sweep = expiration.revoke_delegated_to_mount(&share.mount_uuid, &share.mount_path).await;
+    assert_eq!((sweep.revoked, target.revokes()), (1, 2), "the sweep finds it by its path too");
 }

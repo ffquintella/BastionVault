@@ -10,13 +10,13 @@
 //! token store's lifecycle state, and a caller that could read them would
 //! sooner or later try to act on them.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::{
     errors::RvError,
     kernel_api::{
         auth::{AuthMountPrincipals, AuthMountRegistry, AuthMountView, TokenInfo, TokenService},
-        leases::{LeaseRevocation, OwnedLeaseRevoker},
+        leases::{DelegatedCredential, DelegatedLeases, LeaseDelegate, LeaseRevocation, OwnedLeaseRevoker},
     },
     storage::barrier_view::BarrierView,
 };
@@ -124,9 +124,30 @@ impl OwnedLeaseRevoker for AuthModule {
     }
 }
 
-/// Publish the auth module as its three services.
+/// Resolved per call, like [`OwnedLeaseRevoker`]: the expiration manager is
+/// rebuilt on every unseal.
+#[maybe_async::maybe_async]
+impl DelegatedLeases for AuthModule {
+    async fn issue_delegated(
+        &self,
+        delegate: &LeaseDelegate,
+        creds_path: &str,
+        max_ttl: Duration,
+    ) -> Result<DelegatedCredential, RvError> {
+        let expiration = self.expiration.load_full().ok_or(RvError::ErrBarrierSealed)?;
+        expiration.issue_delegated(delegate, creds_path, max_ttl).await
+    }
+
+    async fn revoke_delegated(&self, delegate: &LeaseDelegate, lease_id: &str) -> Result<LeaseRevocation, RvError> {
+        let expiration = self.expiration.load_full().ok_or(RvError::ErrBarrierSealed)?;
+        expiration.revoke_delegated(delegate, lease_id).await
+    }
+}
+
+/// Publish the auth module as its four services.
 pub fn register(module: Arc<AuthModule>, services: &crate::kernel_api::KernelServices) {
     services.set_tokens(module.clone());
     services.set_lease_revoker(module.clone());
+    services.set_delegated_leases(module.clone());
     services.set_auth_mounts(module);
 }

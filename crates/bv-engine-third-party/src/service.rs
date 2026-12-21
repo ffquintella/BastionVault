@@ -19,13 +19,16 @@ use zeroize::Zeroizing;
 use crate::{
     bv_error_response_status, bv_error_string, claim_code,
     errors::RvError,
-    kernel_api::policy::ExternalShareLimits,
+    kernel_api::{
+        leases::{wipe_fields, DelegatedCredential, LeaseRevocation},
+        policy::ExternalShareLimits,
+    },
     keys::{self, signer_fingerprint, viewer_fingerprint},
     model::{
-        decode_versioned, valid_grant_id, valid_viewer_name, validate_label, validate_ttl, validate_uses, GrantKind,
-        GrantRecord, GrantState, ItemRef, ReplayMarker, RevocationEntry, RevocationReason, SigningKeyRecord,
-        ViewerRecord, GRANT_PREFIX, MAX_FAILURES, RECORD_VERSION, REPLAY_PREFIX, REQUEST_SKEW_SECS, REVOCATION_PREFIX,
-        SIGNING_KEY, VIEWER_PREFIX,
+        decode_grant, decode_versioned, valid_grant_id, valid_viewer_name, validate_label, validate_ttl, validate_uses,
+        GrantKind, GrantLease, GrantRecord, GrantState, ItemRef, ItemType, LeaseState, PendingMint, ReplayMarker,
+        RevocationEntry, RevocationReason, SigningKeyRecord, ViewerRecord, GRANT_PREFIX, MAX_FAILURES, RECORD_VERSION,
+        REPLAY_PREFIX, REQUEST_SKEW_SECS, REVOCATION_PREFIX, SIGNING_KEY, VIEWER_PREFIX,
     },
     storage::{Storage, StorageEntry},
     token::{self, TokenBody, TOKEN_FORMAT_V1},
@@ -67,6 +70,19 @@ pub trait ShareAuthorizer: Send + Sync {
     async fn authorize(&self, kv_key: &str) -> Result<ExternalShareLimits, RvError>;
 }
 
+/// Credentials for dynamic grants (T613), minted through the lease manager
+/// for this mount and ended by it. The engine never stores what `mint`
+/// returns; it keeps the lease id only.
+#[maybe_async::maybe_async]
+pub trait DynamicSource: Send + Sync {
+    /// At creation: does the item name a dynamic-secrets role? Mints nothing.
+    async fn role_exists(&self, item: &ItemRef) -> Result<bool, RvError>;
+    /// One fresh credential whose lease ends within `max_ttl_secs`.
+    async fn mint(&self, item: &ItemRef, max_ttl_secs: u64) -> Result<DelegatedCredential, RvError>;
+    /// End a lease `mint` issued. `ErrLeaseNotFound`: it is already gone.
+    async fn revoke(&self, lease_id: &str) -> Result<LeaseRevocation, RvError>;
+}
+
 /// The one refusal a viewer gets for a grant that is unknown, for another
 /// viewer, expired, exhausted, revoked or locked: no oracle between them.
 pub fn gone() -> RvError {
@@ -94,6 +110,40 @@ pub struct NewGrant {
 
 pub struct Service {
     storage: Arc<dyn Storage>,
+    dynamic: Option<Arc<dyn DynamicSource>>,
+}
+
+fn dynamic_unavailable() -> RvError {
+    bv_error_response_status!(503, "dynamic credentials are not available on this mount")
+}
+
+/// What a lease event says happened, for the audit record.
+struct LeaseEvent {
+    event: &'static str,
+    lease_id: String,
+    use_number: u32,
+    outcome: &'static str,
+}
+
+/// What a dynamic reveal carries out of the lock to mint with: the grant,
+/// the reservation it holds there and the credential's longest life.
+struct MintReservation {
+    grant_id: String,
+    id: String,
+    item: ItemRef,
+    remaining: u64,
+}
+
+/// A grant's use counter and what moves with it, to give an undelivered
+/// reveal's use back.
+type Counted = (u32, GrantState, Option<i64>, Option<i64>);
+
+fn counted(grant: &GrantRecord) -> Counted {
+    (grant.uses, grant.state, grant.ended_at, grant.last_reveal_at)
+}
+
+fn restore_counted(grant: &mut GrantRecord, before: Counted) {
+    (grant.uses, grant.state, grant.ended_at, grant.last_reveal_at) = before;
 }
 
 fn grant_key(id: &str) -> String {
@@ -113,7 +163,22 @@ fn random_hex_32() -> String {
 fn validate_item(item: &ItemRef) -> Result<(), RvError> {
     let path = item.path.as_str();
     let bad_segment = path.split('/').any(|s| s.is_empty() || s == "." || s == "..");
-    if path.is_empty() || path.len() > 512 || bad_segment || path.trim() != path || path.contains(char::is_control) {
+    let malformed =
+        path.is_empty() || path.len() > 512 || bad_segment || path.trim() != path || path.contains(char::is_control);
+    if item.item_type == ItemType::DynamicRole {
+        let segments: Vec<&str> = path.split('/').collect();
+        if malformed || segments.len() < 3 || segments[segments.len() - 2] != "creds" {
+            return Err(bv_error_response_status!(
+                400,
+                "item_path must name a dynamic-secrets role as <mount>/creds/<role>"
+            ));
+        }
+        if item.field.is_some() || item.version.is_some() {
+            return Err(bv_error_response_status!(400, "field and version apply to a KV secret, not a dynamic role"));
+        }
+        return Ok(());
+    }
+    if malformed {
         return Err(bv_error_response_status!(400, "item_path must name a KV secret as <mount>/<name>"));
     }
     if item.field.as_deref().is_some_and(|f| f.is_empty() || f.len() > 256) {
@@ -151,7 +216,18 @@ pub fn grant_fields(grant: &GrantRecord) -> Map<String, Value> {
 #[maybe_async::maybe_async]
 impl Service {
     pub fn new(storage: Arc<dyn Storage>) -> Self {
-        Self { storage }
+        Self { storage, dynamic: None }
+    }
+
+    /// Serve dynamic grants through `source`. Without one, creating or
+    /// revealing a dynamic grant is refused and its leases cannot be ended.
+    pub fn with_dynamic(mut self, source: Arc<dyn DynamicSource>) -> Self {
+        self.dynamic = Some(source);
+        self
+    }
+
+    fn dynamic_source(&self) -> Result<&dyn DynamicSource, RvError> {
+        self.dynamic.as_deref().ok_or_else(dynamic_unavailable)
     }
 
     async fn lock(&self) -> Result<WriteLock, RvError> {
@@ -320,8 +396,12 @@ impl Service {
             let Some(mut grant) = self.get_grant(&id).await? else {
                 continue;
             };
-            if grant.viewer != viewer || self.settle_expiry(&mut grant, audit, now).await? || grant.state.is_terminal()
-            {
+            if grant.viewer != viewer || self.settle_expiry(&mut grant, audit, now).await? {
+                continue;
+            }
+            if grant.state.is_terminal() {
+                // An exhausted dynamic grant's last credential ends here too.
+                self.end_outstanding(&mut grant, cause, audit, now).await?;
                 continue;
             }
             self.revoke_locked(&mut grant, cause, audit, now).await?;
@@ -364,7 +444,10 @@ impl Service {
         if !valid_grant_id(id) {
             return Ok(None);
         }
-        self.get("grant", &grant_key(id)).await
+        match self.storage.get_uncached(&grant_key(id)).await? {
+            Some(entry) => Ok(Some(decode_grant(&entry.value)?)),
+            None => Ok(None),
+        }
     }
 
     pub async fn list_grants(&self) -> Result<Vec<String>, RvError> {
@@ -385,22 +468,40 @@ impl Service {
         validate_label(&input.label)?;
         validate_item(&input.item)?;
         let max_uses = validate_uses(input.max_uses)?;
-        match input.kind {
-            GrantKind::Dynamic => {
-                return Err(bv_error_response_status!(
-                    400,
-                    "dynamic credentials cannot be shared externally yet; share a static secret instead"
-                ))
+        match (input.kind, input.item.item_type) {
+            (GrantKind::Static, ItemType::Kv) | (GrantKind::Dynamic, ItemType::DynamicRole) => {}
+            (GrantKind::Static, _) => return Err(bv_error_response_status!(400, "a static share names a KV secret")),
+            (GrantKind::Dynamic, _) => {
+                return Err(bv_error_response_status!(400, "a dynamic share names a role as <mount>/creds/<role>"))
             }
-            GrantKind::Static if !input.acknowledge_static_risk => {
-                return Err(bv_error_response_status!(
-                    400,
-                    format!("{STATIC_RISK_WARNING} Set acknowledge_static_risk=true to share it anyway.")
-                ))
-            }
-            GrantKind::Static => {}
         }
+        if input.kind == GrantKind::Static && !input.acknowledge_static_risk {
+            return Err(bv_error_response_status!(
+                400,
+                format!("{STATIC_RISK_WARNING} Set acknowledge_static_risk=true to share it anyway.")
+            ));
+        }
+        let dynamic = match input.kind {
+            GrantKind::Dynamic => Some(self.dynamic_source()?),
+            GrantKind::Static => None,
+        };
         let limits = authz.authorize(&input.item.path).await?;
+        if input.kind == GrantKind::Static && !limits.static_denied_by.is_empty() {
+            return Err(bv_error_response_status!(
+                403,
+                format!(
+                    "sharing rule(s) {} allow only dynamic third-party shares of {}",
+                    limits.static_denied_by.join(", "),
+                    input.item.path
+                )
+            ));
+        }
+        if let Some(cap) = limits.max_uses.filter(|cap| max_uses > *cap) {
+            return Err(bv_error_response_status!(
+                403,
+                format!("a sharing rule caps third-party shares of this item at {cap} uses; asked for {max_uses}")
+            ));
+        }
         let ttl = validate_ttl(input.ttl_secs, limits.max_ttl_secs)?;
         // Argon2id (19 MiB) only for an authorized caller, and outside the lock.
         let claim = match input.claim_code.as_deref() {
@@ -416,9 +517,18 @@ impl Service {
         if viewer.disabled {
             return Err(bv_error_response_status!(400, "viewer {} is disabled", viewer.name));
         }
-        let data = items.read(&input.item).await?;
-        if data.and_then(|d| select(d, input.item.field.as_deref())).is_none() {
-            return Err(bv_error_response_status!(400, "the item, version or field to share does not exist"));
+        match dynamic {
+            Some(source) => {
+                if !source.role_exists(&input.item).await? {
+                    return Err(bv_error_response_status!(400, "the dynamic-secrets role to share does not exist"));
+                }
+            }
+            None => {
+                let data = items.read(&input.item).await?;
+                if data.and_then(|d| select(d, input.item.field.as_deref())).is_none() {
+                    return Err(bv_error_response_status!(400, "the item, version or field to share does not exist"));
+                }
+            }
         }
         let signer = self.ensure_signing_key_locked(now).await?;
         let seed =
@@ -441,7 +551,7 @@ impl Service {
         };
         let sealed = token::seal(&body, &seed, &kem_public_key)
             .map_err(|e| bv_error_string!(format!("could not seal the share token: {e}")))?;
-        let grant = GrantRecord {
+        let mut grant = GrantRecord {
             version: RECORD_VERSION,
             id: body.grant_id.clone(),
             viewer: viewer.name.clone(),
@@ -457,12 +567,16 @@ impl Service {
             failures: 0,
             token_nonce: body.nonce.clone(),
             claim_code: claim,
-            acknowledged_static_risk: input.acknowledge_static_risk,
+            // Recorded, and audited, only where it means something.
+            acknowledged_static_risk: input.kind == GrantKind::Static && input.acknowledge_static_risk,
             created_by: input.created_by,
             activated_at: None,
             last_reveal_at: None,
             ended_at: None,
+            leases: Vec::new(),
+            pending_mint: None,
         };
+        grant.version = grant.record_version();
         self.put(&grant_key(&grant.id), &grant).await?;
         let mut fields = grant_fields(&grant);
         fields.insert("item_path".into(), json!(grant.item.path));
@@ -485,11 +599,128 @@ impl Service {
         let Some(mut grant) = self.get_grant(id).await? else {
             return Ok(None);
         };
-        if self.settle_expiry(&mut grant, audit, now).await? || grant.state.is_terminal() {
+        if self.settle_expiry(&mut grant, audit, now).await? {
+            return Ok(Some(grant));
+        }
+        if grant.state.is_terminal() {
+            // An exhausted grant's last credential, or a revoke that failed
+            // before: revoking again ends what is still outstanding.
+            self.end_outstanding(&mut grant, "operator", audit, now).await?;
             return Ok(Some(grant));
         }
         self.revoke_locked(&mut grant, "operator", audit, now).await?;
         Ok(Some(grant))
+    }
+
+    /// Under the write lock: end a terminal grant's outstanding leases and
+    /// write the outcome down.
+    async fn end_outstanding(
+        &self,
+        grant: &mut GrantRecord,
+        cause: &'static str,
+        audit: &dyn AuditSink,
+        now: i64,
+    ) -> Result<(), RvError> {
+        if !grant.has_outstanding_leases() {
+            return Ok(());
+        }
+        let events = self.end_leases(grant, now).await;
+        self.put(&grant_key(&grant.id), grant).await?;
+        self.audit_lease_events(grant, events, cause, audit).await
+    }
+
+    /// End every outstanding lease of a dynamic grant through the lease
+    /// manager and record each outcome on the grant (the caller writes it).
+    /// A failure never stops the rest and is never silent: it is kept on
+    /// the grant, logged, and audited as `grant.lease_revoke_failed`.
+    async fn end_leases(&self, grant: &mut GrantRecord, now: i64) -> Vec<LeaseEvent> {
+        let mut events = Vec::new();
+        let grant_id = grant.id.clone();
+        for lease in grant.leases.iter_mut().filter(|l| l.state.outstanding()) {
+            events.push(self.end_lease(&grant_id, lease, now).await);
+        }
+        events
+    }
+
+    /// End one lease of `grant_id` and record the outcome on it.
+    async fn end_lease(&self, grant_id: &str, lease: &mut GrantLease, now: i64) -> LeaseEvent {
+        let outcome = match self.dynamic.as_deref() {
+            Some(source) => source.revoke(&lease.lease_id).await,
+            None => Err(dynamic_unavailable()),
+        };
+        let (event, label) = match outcome {
+            Ok(LeaseRevocation::Revoked) => {
+                lease.state = LeaseState::Revoked;
+                lease.ended_at = Some(now);
+                ("grant.lease_revoke", "revoked")
+            }
+            Err(RvError::ErrLeaseNotFound) => {
+                lease.state = LeaseState::Gone;
+                lease.ended_at = Some(now);
+                ("grant.lease_revoke", "already_ended")
+            }
+            Ok(LeaseRevocation::Deferred { attempts }) => {
+                lease.state = LeaseState::RevokeDeferred;
+                lease.failed_attempts = lease.failed_attempts.saturating_add(1);
+                log::warn!(
+                    target: "security",
+                    "grant {grant_id}: revoking lease {} failed ({attempts} attempt(s)); the lease manager retries it",
+                    lease.lease_id
+                );
+                ("grant.lease_revoke_failed", "deferred")
+            }
+            Err(e) => {
+                lease.state = LeaseState::RevokeFailed;
+                lease.failed_attempts = lease.failed_attempts.saturating_add(1);
+                log::warn!(
+                    target: "security",
+                    "grant {grant_id}: lease {} could not be revoked ({e}); it ends at its TTL, and revoking \
+                     the grant again retries it",
+                    lease.lease_id
+                );
+                ("grant.lease_revoke_failed", "failed")
+            }
+        };
+        LeaseEvent { event, lease_id: lease.lease_id.clone(), use_number: lease.use_number, outcome: label }
+    }
+
+    async fn audit_lease_events(
+        &self,
+        grant: &GrantRecord,
+        events: Vec<LeaseEvent>,
+        cause: &'static str,
+        audit: &dyn AuditSink,
+    ) -> Result<(), RvError> {
+        for e in events {
+            let mut fields = grant_fields(grant);
+            fields.insert("lease_id".into(), json!(e.lease_id));
+            fields.insert("use".into(), json!(e.use_number));
+            fields.insert("cause".into(), json!(cause));
+            fields.insert("outcome".into(), json!(e.outcome));
+            audit.record(e.event, fields).await?;
+        }
+        Ok(())
+    }
+
+    /// Take back a credential that was minted but cannot be handed out. Not
+    /// on the grant's record, so a failure here is logged loudly; its lease
+    /// still ends at its TTL, which never outlives the grant.
+    async fn discard_minted(&self, grant_id: &str, lease_id: &str) {
+        let outcome = match self.dynamic.as_deref() {
+            Some(source) => source.revoke(lease_id).await,
+            None => Err(dynamic_unavailable()),
+        };
+        match outcome {
+            Ok(LeaseRevocation::Revoked) | Err(RvError::ErrLeaseNotFound) => {}
+            Ok(LeaseRevocation::Deferred { .. }) => log::warn!(
+                target: "security",
+                "grant {grant_id}: discarding unrecorded lease {lease_id} failed; the lease manager retries it"
+            ),
+            Err(e) => log::error!(
+                target: "security",
+                "grant {grant_id}: unrecorded lease {lease_id} could not be revoked ({e}); it ends at its TTL"
+            ),
+        }
     }
 
     /// Under the write lock: a live grant becomes `revoked`, goes on its
@@ -504,10 +735,12 @@ impl Service {
         grant.state = GrantState::Revoked;
         grant.ended_at = Some(now);
         self.append_revocation(grant, RevocationReason::Revoked, now).await?;
+        let events = self.end_leases(grant, now).await;
         self.put(&grant_key(&grant.id), grant).await?;
         let mut fields = grant_fields(grant);
         fields.insert("cause".into(), json!(cause));
-        audit.record("grant.revoke", fields).await
+        audit.record("grant.revoke", fields).await?;
+        self.audit_lease_events(grant, events, cause, audit).await
     }
 
     /// Write down an expiry the clock has already decided. `true` when the
@@ -518,8 +751,10 @@ impl Service {
         }
         grant.state = GrantState::Expired;
         grant.ended_at = Some(now);
+        let events = self.end_leases(grant, now).await;
         self.put(&grant_key(&grant.id), grant).await?;
         audit.record("grant.expire", grant_fields(grant)).await?;
+        self.audit_lease_events(grant, events, "expired", audit).await?;
         Ok(true)
     }
 
@@ -619,7 +854,7 @@ impl Service {
         if req.action == ViewerAction::Revocations {
             return Err(bv_error_response_status!(400, "redeem takes activate, reveal or report_failure"));
         }
-        let _lock = self.lock().await?;
+        let lock = self.lock().await?;
         let viewer = self.claim_nonce(&req, now).await?;
         let grant_id = req.grant_id.as_deref().ok_or_else(gone)?;
         let Some(mut grant) = self.get_grant(grant_id).await? else {
@@ -638,6 +873,13 @@ impl Service {
         }
         match req.action {
             ViewerAction::Activate => self.activate(grant, &req, audit, now).await,
+            ViewerAction::Reveal if grant.kind == GrantKind::Dynamic => {
+                let held = self.reserve_mint(&mut grant, now).await?;
+                // The mint reaches another mount and its target system: never
+                // under the lock, so no operator action or other grant waits.
+                drop(lock);
+                self.reveal_dynamic(held, &req, audit, now).await
+            }
             ViewerAction::Reveal => self.reveal(grant, &req, items, audit, now).await,
             ViewerAction::ReportFailure => {
                 if !matches!(grant.state, GrantState::Activated | GrantState::Active) {
@@ -707,11 +949,41 @@ impl Service {
             return Err(gone());
         }
         // Read before counting: an item that cannot be read consumes nothing.
-        let payload = items
+        let mut payload = items
             .read(&grant.item)
             .await?
             .and_then(|d| select(d, grant.item.field.as_deref()))
             .ok_or_else(|| bv_error_response_status!(409, "the shared item is no longer available"))?;
+        let before = counted(&grant);
+        Self::count_use(&mut grant, now);
+        if let Err(e) = self.put(&grant_key(&grant.id), &grant).await {
+            wipe_fields(&mut payload);
+            return Err(e);
+        }
+        let mut fields = grant_fields(&grant);
+        fields.insert("use".into(), json!(grant.uses));
+        fields.insert("client_addr".into(), json!(req.client_addr.as_deref().unwrap_or("")));
+        if let Err(e) = audit.record("grant.reveal", fields).await {
+            // Not audited, so not handed out: the use is given back.
+            wipe_fields(&mut payload);
+            restore_counted(&mut grant, before);
+            if let Err(put) = self.put(&grant_key(&grant.id), &grant).await {
+                log::error!(
+                    target: "security",
+                    "grant {}: a reveal that was not audited was not handed out, but giving its use back failed \
+                     ({put}); the use stays counted",
+                    grant.id
+                );
+            }
+            return Err(e);
+        }
+        let mut out = Self::state_map(&grant);
+        out.insert("payload".into(), Value::Object(payload));
+        Ok(out)
+    }
+
+    /// Count one use of `grant`, as a reveal does.
+    fn count_use(grant: &mut GrantRecord, now: i64) {
         grant.uses += 1;
         grant.last_reveal_at = Some(now);
         if grant.uses >= grant.max_uses {
@@ -720,14 +992,179 @@ impl Service {
         } else {
             grant.state = GrantState::Active;
         }
-        self.put(&grant_key(&grant.id), &grant).await?;
+    }
+
+    /// Under the write lock: hold one use of a dynamic grant for the reveal
+    /// about to mint its credential outside the lock. Refused with `409`,
+    /// nothing consumed, while another reveal of the grant is minting.
+    async fn reserve_mint(&self, grant: &mut GrantRecord, now: i64) -> Result<MintReservation, RvError> {
+        if !matches!(grant.state, GrantState::Activated | GrantState::Active) || grant.uses >= grant.max_uses {
+            return Err(gone());
+        }
+        self.dynamic_source()?;
+        let remaining = u64::try_from(grant.not_after.saturating_sub(now)).ok().filter(|r| *r > 0).ok_or_else(gone)?;
+        if grant.pending_mint.as_ref().is_some_and(|p| p.is_live(now)) {
+            return Err(bv_error_response_status!(
+                409,
+                "a reveal of this share is already in progress; nothing was consumed, retry shortly"
+            ));
+        }
+        let id = random_hex_32();
+        grant.pending_mint = Some(PendingMint { id: id.clone(), reserved_at: now });
+        self.put(&grant_key(&grant.id), grant).await?;
+        Ok(MintReservation { grant_id: grant.id.clone(), id, item: grant.item.clone(), remaining })
+    }
+
+    /// A dynamic grant's reveal (T613): a fresh credential, its lease cut to
+    /// the grant's remaining time and recorded on the grant, never the
+    /// credential. Minted with no lock held, then recorded under the lock
+    /// only if the reservation is still this reveal's. The previous reveal's
+    /// credential is revoked, so a grant has at most one live credential;
+    /// the last one lives until its TTL, the grant's end or a revoke.
+    async fn reveal_dynamic(
+        &self,
+        held: MintReservation,
+        req: &ViewerRequest,
+        audit: &dyn AuditSink,
+        now: i64,
+    ) -> Result<Map<String, Value>, RvError> {
+        let minted = self.dynamic_source()?.mint(&held.item, held.remaining).await;
+        let lock = match self.lock().await {
+            Ok(lock) => lock,
+            Err(e) => {
+                if let Ok(credential) = &minted {
+                    self.discard_minted(&held.grant_id, &credential.lease_id).await;
+                }
+                return Err(e);
+            }
+        };
+        let result = self.commit_mint(&held, minted, req, audit, now).await;
+        drop(lock);
+        result
+    }
+
+    /// Under the write lock: record a minted credential on its grant and hand
+    /// it out, or take it back. Never consumes a use for a credential that is
+    /// not handed out.
+    async fn commit_mint(
+        &self,
+        held: &MintReservation,
+        minted: Result<DelegatedCredential, RvError>,
+        req: &ViewerRequest,
+        audit: &dyn AuditSink,
+        now: i64,
+    ) -> Result<Map<String, Value>, RvError> {
+        let current = match self.get_grant(&held.grant_id).await {
+            Ok(current) => current,
+            Err(e) => {
+                if let Ok(credential) = &minted {
+                    self.discard_minted(&held.grant_id, &credential.lease_id).await;
+                }
+                return Err(e);
+            }
+        };
+        // Only the reveal still holding the reservation records anything: a
+        // newer reveal may have taken over an abandoned one.
+        let Some(mut grant) = current.filter(|g| g.pending_mint.as_ref().is_some_and(|p| p.id == held.id)) else {
+            if let Ok(credential) = &minted {
+                self.discard_minted(&held.grant_id, &credential.lease_id).await;
+            }
+            return Err(gone());
+        };
+        grant.pending_mint = None;
+        let mut credential = match minted {
+            Ok(credential) => credential,
+            Err(e) => {
+                log::warn!(target: "security", "grant {}: no credential was minted from {} ({e})", grant.id, grant.item.path);
+                self.put(&grant_key(&grant.id), &grant).await?;
+                return Err(bv_error_response_status!(409, "the shared item is no longer available"));
+            }
+        };
+        // Revoked, locked or ended while the credential was minted.
+        if grant.state.is_terminal() || grant.uses >= grant.max_uses {
+            self.discard_minted(&grant.id, &credential.lease_id).await;
+            self.put(&grant_key(&grant.id), &grant).await?;
+            return Err(gone());
+        }
+        let use_number = grant.uses + 1;
+        let ttl = credential.lease_duration.as_secs().min(held.remaining);
+        let lease = GrantLease {
+            lease_id: credential.lease_id.clone(),
+            use_number,
+            issued_at: now,
+            expires_at: now.saturating_add(ttl as i64),
+            state: LeaseState::Live,
+            ended_at: None,
+            failed_attempts: 0,
+        };
         let mut fields = grant_fields(&grant);
-        fields.insert("use".into(), json!(grant.uses));
-        fields.insert("client_addr".into(), json!(req.client_addr.as_deref().unwrap_or("")));
-        audit.record("grant.reveal", fields).await?;
+        fields.insert("use".into(), json!(use_number));
+        fields.insert("lease_id".into(), json!(lease.lease_id));
+        fields.insert("ttl".into(), json!(ttl));
+        if let Err(e) = audit.record("grant.lease_mint", fields).await {
+            self.discard_minted(&grant.id, &lease.lease_id).await;
+            if let Err(put) = self.put(&grant_key(&grant.id), &grant).await {
+                log::warn!("grant {}: releasing a failed reveal's reservation failed ({put}); it lapses", grant.id);
+            }
+            return Err(e);
+        }
+        let before = counted(&grant);
+        let superseded = self.end_leases(&mut grant, now).await;
+        grant.leases.push(lease.clone());
+        Self::count_use(&mut grant, now);
+        if let Err(e) = self.put(&grant_key(&grant.id), &grant).await {
+            self.discard_minted(&grant.id, &lease.lease_id).await;
+            return Err(e);
+        }
+        if let Err(e) = self.audit_reveal(&grant, superseded, &lease.lease_id, req, audit).await {
+            self.take_back_reveal(&mut grant, before, now).await;
+            return Err(e);
+        }
         let mut out = Self::state_map(&grant);
-        out.insert("payload".into(), Value::Object(payload));
+        out.insert("payload".into(), Value::Object(credential.take_data()));
+        out.insert("credential_expires_at".into(), json!(lease.expires_at));
         Ok(out)
+    }
+
+    async fn audit_reveal(
+        &self,
+        grant: &GrantRecord,
+        superseded: Vec<LeaseEvent>,
+        lease_id: &str,
+        req: &ViewerRequest,
+        audit: &dyn AuditSink,
+    ) -> Result<(), RvError> {
+        self.audit_lease_events(grant, superseded, "superseded", audit).await?;
+        let mut fields = grant_fields(grant);
+        fields.insert("use".into(), json!(grant.uses));
+        fields.insert("lease_id".into(), json!(lease_id));
+        fields.insert("client_addr".into(), json!(req.client_addr.as_deref().unwrap_or("")));
+        audit.record("grant.reveal", fields).await
+    }
+
+    /// A reveal whose audit failed after its use was written: its credential
+    /// is not handed out, so it is revoked (kept on the grant's record with
+    /// the outcome) and the use is given back. What it superseded stays
+    /// ended.
+    async fn take_back_reveal(&self, grant: &mut GrantRecord, before: Counted, now: i64) {
+        let grant_id = grant.id.clone();
+        if let Some(lease) = grant.leases.last_mut() {
+            let ended = self.end_lease(&grant_id, lease, now).await;
+            log::warn!(
+                target: "security",
+                "grant {grant_id}: the reveal could not be audited, so its credential was not handed out; lease {} \
+                 {} and the use was not counted",
+                ended.lease_id,
+                ended.outcome
+            );
+        }
+        restore_counted(grant, before);
+        if let Err(e) = self.put(&grant_key(&grant_id), grant).await {
+            log::error!(
+                target: "security",
+                "grant {grant_id}: giving back an undelivered reveal's use failed ({e}); the use stays counted"
+            );
+        }
     }
 
     /// One PIN or claim-code failure. The tenth locks the grant for good and
@@ -741,10 +1178,12 @@ impl Service {
     ) -> Result<GrantRecord, RvError> {
         grant.failures = grant.failures.saturating_add(1);
         let locked = grant.failures >= MAX_FAILURES;
+        let mut events = Vec::new();
         if locked {
             grant.state = GrantState::Locked;
             grant.ended_at = Some(now);
             self.append_revocation(&grant, RevocationReason::Locked, now).await?;
+            events = self.end_leases(&mut grant, now).await;
         }
         self.put(&grant_key(&grant.id), &grant).await?;
         let mut fields = grant_fields(&grant);
@@ -753,6 +1192,7 @@ impl Service {
         audit.record("grant.pin_failure", fields).await?;
         if locked {
             audit.record("grant.lock", grant_fields(&grant)).await?;
+            self.audit_lease_events(&grant, events, "locked", audit).await?;
         }
         Ok(grant)
     }

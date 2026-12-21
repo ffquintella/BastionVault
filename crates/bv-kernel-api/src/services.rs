@@ -52,7 +52,7 @@ use super::{
     auth::{AuthMountRegistry, TokenService},
     engines::{ConnectMfaGate, LoginClassPolicy, NotificationSink, PluginHost, TotpMfa},
     identity::IdentityService,
-    leases::OwnedLeaseRevoker,
+    leases::{DelegatedLeases, OwnedLeaseRevoker},
     mcp_sessions::BrokeredSessionEnv,
     namespace::NamespaceRegistry,
     pipeline::{DenialAudit, NsScopeDatafix, RequestPipeline, RerootActivation, UnsealHook},
@@ -72,6 +72,7 @@ pub struct KernelServices {
     tokens: ArcSwap<Option<Arc<dyn TokenService>>>,
     auth_mounts: ArcSwap<Option<Arc<dyn AuthMountRegistry>>>,
     lease_revoker: ArcSwap<Option<Arc<dyn OwnedLeaseRevoker>>>,
+    delegated_leases: ArcSwap<Option<Arc<dyn DelegatedLeases>>>,
     policy: ArcSwap<Option<Arc<dyn PolicyGate>>>,
     namespaces: ArcSwap<Option<Arc<dyn NamespaceRegistry>>>,
     resource_groups: ArcSwap<Option<Arc<dyn ResourceGroupIndex>>>,
@@ -123,6 +124,13 @@ impl KernelServices {
         lease_revoker,
         OwnedLeaseRevoker,
         "owner-initiated early lease revocation"
+    );
+    service_slot!(
+        set_delegated_leases,
+        delegated_leases,
+        delegated_leases,
+        DelegatedLeases,
+        "dynamic credentials minted for, and ended early by, another mount"
     );
     service_slot!(set_policy, policy, policy, PolicyGate, "policy gate");
     service_slot!(set_namespaces, namespaces, namespaces, NamespaceRegistry, "namespace registry");

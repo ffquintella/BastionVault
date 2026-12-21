@@ -265,6 +265,22 @@ The framework registers each generated credential with the existing lease manage
 4. On `PUT /v1/sys/leases/revoke`, the manager calls `revoke(ctx, internal)`. If the call fails, the lease enters a `revoke-failed` state and a background reaper retries with exponential backoff up to `max_revoke_attempts` (default 6).
 5. A periodic `lease_tidy` task scans `sys/leases/dynamic/` and drives any expired-but-not-yet-revoked leases through `revoke`.
 
+**Delegated credentials (T613).** Another mount can have a credential minted
+for it through `bv_kernel_api::leases::DelegatedLeases` (the third-party
+engine does, once per reveal of a dynamic share; see
+[third-party-sharing.md](third-party-sharing.md)). The lease manager reads
+`creds/<role>` under the vault's authority (so the credential cache never
+applies), accepts only a host-managed answer, cuts the lease's TTL and
+max_ttl to the delegate's limit, and indexes it under no token. The
+delegate must be a live mount of the root mount table; the lease row
+(version 3) records its UUID (`delegate_mount_uuid`, which `sys/remount`
+keeps) and its path at the time (`delegate_mount`; a version-2 row has only
+the path and is matched by it). The lease is ended early by its delegate
+(`revoke_delegated`), by the issuing mount (`OwnedLeaseRevoker`), by an
+operator (`sys/revoke`, `sys/revoke-prefix`), or by disabling the delegate's
+mount: `DELETE sys/mounts/<path>` revokes every lease minted for it, keeps
+a failed revoke as `revoke_failed` and says so in a warning.
+
 Crucially: a lease can outlive a plugin **load**. If the operator unloads the postgres plugin and a lease for it expires, the tidy task **reloads** the plugin to revoke it. The host refuses to silently drop a lease whose plugin it can no longer reach; it surfaces the unhealthy state via `LIST /sys/leases/dynamic/revoke-failed`.
 
 ### Roles vs. Targets vs. Connections

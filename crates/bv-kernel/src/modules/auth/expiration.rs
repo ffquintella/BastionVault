@@ -30,10 +30,12 @@ use crate::{
     bv_error_response_status, bv_error_string,
     errors::RvError,
     kernel_api::{
-        leases::{LeaseRevocation, OwnedLeaseRevoker},
+        leases::{
+            wipe_fields, DelegatedCredential, DelegatedLeases, LeaseDelegate, LeaseRevocation, OwnedLeaseRevoker,
+        },
         mcp_events::McpAuditEvent,
     },
-    logical::{lease::calculate_ttl, Auth, Request, Response, SecretData},
+    logical::{lease::calculate_ttl, Auth, Operation, Request, Response, SecretData},
     router::Router,
     storage::{barrier_view::BarrierView, Storage, StorageEntry},
     utils::{
@@ -100,9 +102,11 @@ fn publish_host_managed_lease_id(req: &Request, lease_id: &str) {
 }
 
 /// Format of a lease row. 0 is every row written before T62 (the field is
-/// absent there); 1 added `max_ttl_secs` and `revoke_failure`, both of which
-/// default to "none" for a version-0 row, so reading one needs no rewrite.
-pub const LEASE_ENTRY_VERSION: u32 = 1;
+/// absent there); 1 added `max_ttl_secs` and `revoke_failure`; 2 (T613) added
+/// `delegate_mount`; 3 added `delegate_mount_uuid`. Each defaults to "none"
+/// for an older row, so reading one needs no rewrite. A version-2 delegated
+/// row has a path and no UUID, and is matched by that path.
+pub const LEASE_ENTRY_VERSION: u32 = 3;
 
 /// Represents an old lease entry that may need to be converted to the new format.
 #[derive(Eq, Debug, Default, PartialEq, Clone, Serialize, Deserialize)]
@@ -157,6 +161,15 @@ struct LeaseEntry {
     /// Present while the issuing backend has failed to revoke this lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke_failure: Option<RevokeFailure>,
+    /// The router path of the mount a delegated credential was minted for
+    /// (T613, `DelegatedLeases`) when it was minted. Absent on every other
+    /// lease, so their rows are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_mount: Option<String>,
+    /// That mount's UUID (version 3): what the delegate check compares,
+    /// because a remount keeps it and a new mount at the path gets another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_mount_uuid: Option<String>,
 }
 
 impl fmt::Debug for LeaseEntry {
@@ -172,6 +185,8 @@ impl fmt::Debug for LeaseEntry {
             .field("version", &self.version)
             .field("max_ttl_secs", &self.max_ttl_secs)
             .field("revoke_failure", &self.revoke_failure)
+            .field("delegate_mount", &self.delegate_mount)
+            .field("delegate_mount_uuid", &self.delegate_mount_uuid)
             .finish_non_exhaustive()
     }
 }
@@ -564,13 +579,25 @@ impl ExpirationManager {
         req: &mut Request,
         resp: &mut Response,
     ) -> Result<String, RvError> {
-        match self.register_secret(req, resp).await {
+        self.register_host_managed_for(req, resp, None).await
+    }
+
+    /// [`Self::register_host_managed_secret`], recording `delegate` (T613)
+    /// on the row when the credential is minted for another mount.
+    #[maybe_async::maybe_async]
+    async fn register_host_managed_for(
+        &self,
+        req: &mut Request,
+        resp: &mut Response,
+        delegate: Option<&LeaseDelegate>,
+    ) -> Result<String, RvError> {
+        match self.register_secret_for(req, resp, delegate).await {
             Ok(lease_id) => {
                 publish_host_managed_lease_id(req, &lease_id);
                 Ok(lease_id)
             }
             Err(e) => {
-                self.take_back(req, resp, &e).await;
+                self.take_back(req, resp, &e, delegate).await;
                 Err(e)
             }
         }
@@ -580,7 +607,7 @@ impl ExpirationManager {
     /// through its own backend. A failed revoke is kept as `revoke_failed`
     /// (origin `registration`) so the reaper retries it and operators see it.
     #[maybe_async::maybe_async]
-    async fn take_back(&self, req: &Request, resp: &Response, error: &RvError) {
+    async fn take_back(&self, req: &Request, resp: &Response, error: &RvError, delegate: Option<&LeaseDelegate>) {
         let Some(mut secret) = resp.secret.clone() else {
             return;
         };
@@ -591,9 +618,13 @@ impl ExpirationManager {
             let _ = self.remove_index_by_token(&req.client_token, &partial).await;
         }
         // The answer's data rides along only so the backend can redact the
-        // credential from its error; it is not stored.
+        // credential from its error; it is not stored, and is wiped after.
         let mut revoke = Request::new_revoke_request(&req.path, Some(secret.clone()), resp.data.clone());
-        let Err(revoke_error) = self.router.handle_request(&mut revoke).await else {
+        let revoked = self.router.handle_request(&mut revoke).await;
+        if let Some(data) = revoke.data.as_mut() {
+            wipe_fields(data);
+        }
+        let Err(revoke_error) = revoked else {
             log::warn!("lease registration under {} failed ({error}); the credential it was for was revoked", req.path);
             return;
         };
@@ -609,10 +640,14 @@ impl ExpirationManager {
             secret: Some(secret),
             issue_time: now,
             expire_time: now,
+            delegate_mount: delegate.map(|d| d.mount_path.clone()),
+            delegate_mount_uuid: delegate.map(|d| d.mount_uuid.clone()),
             ..Default::default()
         };
-        if let Err(e) = self.create_index_by_token(&le.client_token, &lease_id).await {
-            log::warn!("revoke_failed lease {lease_id} is not indexed under its token: {e}");
+        if delegate.is_none() {
+            if let Err(e) = self.create_index_by_token(&le.client_token, &lease_id).await {
+                log::warn!("revoke_failed lease {lease_id} is not indexed under its token: {e}");
+            }
         }
         if let Err(e) = self.record_revoke_failure(le, RevokeOrigin::Registration, &revoke_error).await {
             log::error!(
@@ -624,6 +659,18 @@ impl ExpirationManager {
     }
 
     pub async fn register_secret(&self, req: &mut Request, resp: &mut Response) -> Result<String, RvError> {
+        self.register_secret_for(req, resp, None).await
+    }
+
+    /// [`Self::register_secret`], with the mount a delegated credential was
+    /// minted for (T613) recorded on the row.
+    #[maybe_async::maybe_async]
+    async fn register_secret_for(
+        &self,
+        req: &mut Request,
+        resp: &mut Response,
+        delegate: Option<&LeaseDelegate>,
+    ) -> Result<String, RvError> {
         if let Some(secret) = resp.secret.as_mut() {
             // Quota: refuse a new lease beyond the namespace's max_leases cap.
             self.enforce_lease_quota(req).await?;
@@ -662,11 +709,17 @@ impl ExpirationManager {
                 expire_time: secret.expiration_time(),
                 // At least 1 s: a sub-second max_ttl must not read back as 0 ("none").
                 max_ttl_secs: if secret.max_ttl.is_zero() { 0 } else { max_ttl.as_secs().max(1) },
+                delegate_mount: delegate.map(|d| d.mount_path.clone()),
+                delegate_mount_uuid: delegate.map(|d| d.mount_uuid.clone()),
                 ..Default::default()
             };
 
             self.persist_lease_entry(&le).await?;
-            self.create_index_by_token(&le.client_token, &le.lease_id).await?;
+            // A delegated lease belongs to its delegate's record, not to a
+            // token: no token's revocation may end it.
+            if le.delegate_mount.is_none() {
+                self.create_index_by_token(&le.client_token, &le.lease_id).await?;
+            }
 
             secret.ttl = le.expire_time.duration_since(now)?;
 
@@ -1404,6 +1457,239 @@ impl OwnedLeaseRevoker for ExpirationManager {
 
     async fn check_lease_quota(&self, namespace_path: &str) -> Result<(), RvError> {
         self.check_namespace_lease_quota(namespace_path).await
+    }
+}
+
+/// The router path a delegate is known by: `<mount>/`, never `/`, absolute
+/// or with `..`.
+fn delegate_path(mount: &str) -> Result<String, RvError> {
+    let mut owner = mount.trim().to_string();
+    if !owner.ends_with('/') {
+        owner.push('/');
+    }
+    if owner == "/" || owner.starts_with('/') || owner.contains("..") {
+        return Err(RvError::ErrPermissionDenied);
+    }
+    Ok(owner)
+}
+
+/// Whether `le` was minted for the mount `uuid`. A version-2 row records no
+/// UUID and is known by the router path `path` it was minted under.
+fn delegated_to(le: &LeaseEntry, uuid: &str, path: &str) -> bool {
+    if le.auth.is_some() {
+        return false;
+    }
+    match le.delegate_mount_uuid.as_deref() {
+        Some(recorded) => !uuid.is_empty() && recorded == uuid,
+        None => le.delegate_mount.as_deref() == Some(path),
+    }
+}
+
+/// Zeroize the fields of an answer that will not be handed out.
+fn wipe_answer(resp: &mut Response) {
+    if let Some(data) = resp.data.as_mut() {
+        wipe_fields(data);
+    }
+}
+
+/// What disabling a delegate's mount did to the leases minted for it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DelegateSweep {
+    pub revoked: usize,
+    /// Kept as `revoke_failed` by a backend failure, and retried.
+    pub deferred: usize,
+    /// Being revoked or renewed by another request, or unreadable: left in
+    /// place, ending at their TTL at the latest.
+    pub skipped: usize,
+}
+
+impl ExpirationManager {
+    /// `delegate` as a live, untainted mount of the root mount table: its
+    /// UUID names an entry there whose router path is its `mount_path`.
+    /// Anything else is refused, so no lease is recorded for a mount that is
+    /// gone, going or has moved.
+    fn live_delegate(&self, delegate: &LeaseDelegate) -> Result<LeaseDelegate, RvError> {
+        let path = delegate_path(&delegate.mount_path)?;
+        if !self.delegate_mounted(&delegate.mount_uuid, Some(&path))? {
+            return Err(RvError::ErrPermissionDenied);
+        }
+        Ok(LeaseDelegate { mount_uuid: delegate.mount_uuid.clone(), mount_path: path })
+    }
+
+    /// Whether the root mount table holds the untainted mount `uuid`, at the
+    /// router path `path` when one is given.
+    fn delegate_mounted(&self, uuid: &str, path: Option<&str>) -> Result<bool, RvError> {
+        if uuid.trim().is_empty() {
+            return Ok(false);
+        }
+        let core = self.core.upgrade().ok_or(RvError::ErrBarrierSealed)?;
+        let mounts = core.mounts_router();
+        let entries = mounts.mounts.entries.read()?;
+        Ok(entries.values().any(|entry| {
+            entry.read().is_ok_and(|e| {
+                !e.tainted && e.uuid == uuid && path.is_none_or(|p| format!("{}{}", mounts.router_prefix, e.path) == p)
+            })
+        }))
+    }
+
+    /// End every lease minted for the mount `mount_uuid` (or, for a
+    /// version-2 row, under the router path `mount_path`) because that mount
+    /// has been disabled: with its records gone nothing else would end them
+    /// early. Never stops on one lease: a backend failure keeps the lease as
+    /// `revoke_failed` (retried by the reaper), and a lease another request
+    /// holds is left to it; both are counted and logged.
+    #[maybe_async::maybe_async]
+    pub async fn revoke_delegated_to_mount(&self, mount_uuid: &str, mount_path: &str) -> DelegateSweep {
+        let path = delegate_path(mount_path).unwrap_or_default();
+        let ids: Vec<String> = match self.queue.read() {
+            Ok(queue) => queue
+                .iter()
+                .filter(|(le, _)| delegated_to(le, mount_uuid, &path))
+                .map(|(le, _)| le.lease_id.clone())
+                .collect(),
+            Err(_) => {
+                log::error!(
+                    "leases delegated to the disabled mount {mount_path} could not be listed; they end at their TTL"
+                );
+                return DelegateSweep::default();
+            }
+        };
+        let mut sweep = DelegateSweep::default();
+        for lease_id in ids {
+            let Ok(guard) = self.lease_locks.try_acquire(&lease_id) else {
+                log::warn!(
+                    "lease {lease_id}, delegated to the disabled mount {mount_path}, is busy; left to that request"
+                );
+                sweep.skipped += 1;
+                continue;
+            };
+            // The row decides, not the queue's copy of it.
+            match self.load_lease_entry(&lease_id).await {
+                Ok(Some(le)) if delegated_to(&le, mount_uuid, &path) => {}
+                Ok(_) => continue,
+                Err(e) => {
+                    log::warn!("lease {lease_id}, delegated to the disabled mount {mount_path}, is unreadable ({e})");
+                    sweep.skipped += 1;
+                    continue;
+                }
+            }
+            match self.revoke_lease_locked(&guard, &lease_id, true, RevokeOrigin::Owner).await {
+                Ok(RevokeOutcome::Revoked { failed_attempts }) => {
+                    self.emit_revoked(&lease_id, RevokeOrigin::Owner, failed_attempts).await;
+                    sweep.revoked += 1;
+                }
+                Ok(RevokeOutcome::Failed { .. }) => sweep.deferred += 1,
+                Ok(RevokeOutcome::Missing) => {}
+                Err(e) => {
+                    log::warn!("lease {lease_id}, delegated to the disabled mount {mount_path}, was not revoked ({e})");
+                    sweep.skipped += 1;
+                }
+            }
+        }
+        sweep
+    }
+}
+
+#[maybe_async::maybe_async]
+impl DelegatedLeases for ExpirationManager {
+    async fn issue_delegated(
+        &self,
+        delegate: &LeaseDelegate,
+        creds_path: &str,
+        max_ttl: Duration,
+    ) -> Result<DelegatedCredential, RvError> {
+        let delegate = self.live_delegate(delegate)?;
+        let malformed = creds_path.is_empty()
+            || creds_path.starts_with('/')
+            || creds_path.split('/').any(|s| s.is_empty() || s == "." || s == "..");
+        if malformed {
+            return Err(bv_error_response_status!(400, "invalid credential path: a relative path without '..'"));
+        }
+        if max_ttl.is_zero() {
+            return Err(bv_error_response_status!(400, "a delegated credential needs a max_ttl of at least 1 s"));
+        }
+        let mount = self.router.matching_mount(creds_path)?;
+        if mount.is_empty() {
+            return Err(bv_error_response_status!(400, "no mount serves {}", creds_path));
+        }
+        if mount == delegate.mount_path {
+            return Err(bv_error_response_status!(400, "a mount cannot mint a delegated credential from itself"));
+        }
+
+        let mut req = Request::new(creds_path);
+        req.operation = Operation::Read;
+        let not_dynamic = || {
+            bv_error_response_status!(
+                400,
+                "{} did not answer with a dynamic-secrets credential (a cached or static answer is not one); \
+                 nothing was registered",
+                creds_path
+            )
+        };
+        let mut resp = self.router.handle_request(&mut req).await?.ok_or_else(not_dynamic)?;
+        if let Some(other) = resp.secret.clone().filter(|s| !is_host_managed_secret(s)) {
+            // A lease of another kind was minted: end it, never hand it out.
+            let mut revoke = Request::new_revoke_request(creds_path, Some(other), None);
+            if let Err(e) = self.router.handle_request(&mut revoke).await {
+                log::warn!("{creds_path} answered with a lease this path cannot delegate, and revoking it failed: {e}");
+            }
+        }
+        let Some(secret) = resp.secret.as_mut().filter(|s| is_host_managed_secret(s)) else {
+            wipe_answer(&mut resp);
+            return Err(not_dynamic());
+        };
+        // Cut both lifetimes to the delegate's: no renewal may outlive it.
+        let ttl = if secret.ttl.is_zero() { DEFAULT_LEASE_DURATION_SECS } else { secret.ttl };
+        secret.ttl = ttl.min(max_ttl);
+        secret.max_ttl = if secret.max_ttl.is_zero() { max_ttl } else { secret.max_ttl.min(max_ttl) };
+
+        let lease_id = match self.register_host_managed_for(&mut req, &mut resp, Some(&delegate)).await {
+            Ok(lease_id) => lease_id,
+            Err(e) => {
+                wipe_answer(&mut resp);
+                return Err(e);
+            }
+        };
+        // Disabled while this credential was minted: the mount's sweep may
+        // have run before the lease was queued, so end it here. The UUID
+        // alone: a remount meanwhile keeps the mount, and the lease.
+        if !self.delegate_mounted(&delegate.mount_uuid, None).unwrap_or(false) {
+            wipe_answer(&mut resp);
+            if let Ok(guard) = self.lease_locks.try_acquire(&lease_id) {
+                if let Err(revoke) = self.revoke_lease_locked(&guard, &lease_id, true, RevokeOrigin::Owner).await {
+                    log::warn!("lease {lease_id}, minted for a mount disabled meanwhile, was not revoked ({revoke})");
+                }
+            }
+            return Err(RvError::ErrPermissionDenied);
+        }
+        // Whole seconds, never rounded up past the cap.
+        let lease_duration = Duration::from_secs(resp.secret.as_ref().map_or(0, |s| s.ttl.as_secs()));
+        Ok(DelegatedCredential::new(lease_id, lease_duration, resp.data.take().unwrap_or_default()))
+    }
+
+    async fn revoke_delegated(&self, delegate: &LeaseDelegate, lease_id: &str) -> Result<LeaseRevocation, RvError> {
+        if lease_id.is_empty() || lease_id.starts_with('/') || lease_id.contains("..") {
+            return Err(bv_error_response_status!(400, "invalid lease_id: must be a relative lease path without '..'"));
+        }
+        let path = delegate_path(&delegate.mount_path)?;
+        let guard = self.lease_locks.try_acquire(lease_id)?;
+        let Some(le) = self.load_lease_entry(lease_id).await? else {
+            return Err(RvError::ErrLeaseNotFound);
+        };
+        // The row, not the caller, says whose it is: the mount's UUID, which
+        // a remount keeps. A row an older build rewrote without the delegate
+        // is refused rather than guessed at.
+        if !delegated_to(&le, &delegate.mount_uuid, &path) {
+            return Err(RvError::ErrPermissionDenied);
+        }
+        match self.revoke_lease_locked(&guard, lease_id, true, RevokeOrigin::Owner).await? {
+            RevokeOutcome::Revoked { failed_attempts } => {
+                self.emit_revoked(lease_id, RevokeOrigin::Owner, failed_attempts).await;
+                Ok(LeaseRevocation::Revoked)
+            }
+            RevokeOutcome::Failed { attempts, .. } => Ok(LeaseRevocation::Deferred { attempts }),
+            RevokeOutcome::Missing => Err(RvError::ErrLeaseNotFound),
+        }
     }
 }
 

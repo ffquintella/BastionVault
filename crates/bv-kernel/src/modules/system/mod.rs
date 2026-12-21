@@ -834,6 +834,16 @@ impl SystemBackend {
                             required: false,
                             description: "restrict: the longest a share may last (e.g. 72h)."
                         },
+                        "deny_external_static": {
+                            field_type: FieldType::Bool,
+                            required: false,
+                            description: "restrict: a third-party share must be a dynamic credential (T613)."
+                        },
+                        "max_external_uses": {
+                            field_type: FieldType::Int,
+                            required: false,
+                            description: "restrict: the most reveals a third-party share may allow, 1-100 (T613)."
+                        },
                         "description": {
                             field_type: FieldType::Str,
                             required: false,
@@ -2061,9 +2071,53 @@ impl SystemBackend {
             Some((uuid, ns_path)) => {
                 self.namespace_registry()?.unmount(self.core.clone(), &uuid, &ns_path, &suffix).await?;
             }
-            None => self.core.unmount(&suffix).await?,
+            None => {
+                // Read before the entry goes: credentials minted for this
+                // mount (T613) are ended once it is disabled.
+                let delegate = self.root_mount_identity(&suffix)?;
+                self.core.unmount(&suffix).await?;
+                if let Some((mount_uuid, mount_path)) = delegate {
+                    return self.end_delegated_leases(&mount_uuid, &mount_path).await;
+                }
+            }
         }
         Ok(None)
+    }
+
+    /// The UUID and router path of the root-table mount at exactly `path`.
+    fn root_mount_identity(&self, path: &str) -> Result<Option<(String, String)>, RvError> {
+        let mut path = path.to_string();
+        if !path.ends_with('/') {
+            path.push('/');
+        }
+        let router = self.core.router();
+        if router.matching_mount(&path)? != path {
+            return Ok(None);
+        }
+        Ok(router.matching_mount_entry(&path)?.and_then(|e| e.read().ok().map(|e| (e.uuid.clone(), path.clone()))))
+    }
+
+    /// End the leases a disabled mount had minted credentials under
+    /// (`DelegatedLeases`). The unmount stands either way; what could not be
+    /// ended now is said in a warning, and stays with the lease manager.
+    async fn end_delegated_leases(&self, mount_uuid: &str, mount_path: &str) -> Result<Option<Response>, RvError> {
+        let sweep = self.expiration_manager()?.revoke_delegated_to_mount(mount_uuid, mount_path).await;
+        if sweep.revoked > 0 {
+            log::info!("disabling {mount_path} revoked {} credential(s) minted for it", sweep.revoked);
+        }
+        let open = sweep.deferred + sweep.skipped;
+        if open == 0 {
+            return Ok(None);
+        }
+        let warning = format!(
+            "{open} credential(s) minted for {mount_path} could not be revoked now: {} are kept as revoke_failed and \
+             retried (see v2/sys/leases/revoke-failed), {} were busy or unreadable and end at their TTL at the latest",
+            sweep.deferred, sweep.skipped
+        );
+        log::warn!("{warning}");
+        let mut resp = Response::default();
+        resp.add_warning(&warning);
+        Ok(Some(resp))
     }
 
     pub async fn handle_remount(&self, _backend: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {

@@ -171,7 +171,7 @@ Flow at the viewer:
 | What is shared | the stored value (a KV field/version or a resource account's secret) | a fresh credential minted at each reveal through the dynamic-secrets framework ([dynamic-secrets.md](dynamic-secrets.md)) |
 | After the grant ends | still valid, forever, until someone rotates it | the lease is revoked; the credential dies with the grant |
 | Warning | creation shows: **"Static passwords stay valid after this share ends and cannot be taken back. Dynamic credentials are safer: they are created for this share and revoked when it ends."** The API requires `acknowledge_static_risk=true`, and the acknowledgement is audited. | none |
-| TTL of the minted credential | n/a | `min(remaining grant time, role max_ttl)` |
+| TTL of the minted credential | n/a | `min(role TTL, remaining grant time)`; renewals capped at the role max_ttl cut to the same time |
 
 The GUI preselects dynamic whenever the item has a dynamic role available, and
 offers a one-click rotation reminder for static shares (rotate the secret after
@@ -354,7 +354,7 @@ with the *Send test* button.
 | 0 | This spec, research, roadmap rows | Done |
 | 1 | `bv-engine-third-party`: viewer registry, grant model, token seal/open, redeem with atomic counters, audit, `share-external` capability, API tests (old/malformed tokens, replay, wrong viewer, limits at 1/100 and 1 day/30 days) | Done (T611) |
 | 2 | `bv-share-viewer` binary + container: enrollment, PIN, lockout, reveal page, hardening headers | Done (T612); image not yet built in CI |
-| 3 | Dynamic credentials per reveal, lease revocation at grant end, static-risk warning and acknowledgement, sharing-rule integration | Planned (T613) |
+| 3 | Dynamic credentials per reveal, lease revocation at grant end, static-risk warning and acknowledgement, sharing-rule integration | Done (T613) |
 | 4 | GUI: share dialog, shares page, viewer registry; sender notifications | Planned (T614) |
 | 5 | Offline (sealed) mode, opt-in per viewer and per grant | Planned (T615) |
 | 7 | Delivery: e-mail access message (multi-language templates) and the generic REST channel for the second factor, GUI-configured | Planned (T617, T618) |
@@ -380,8 +380,9 @@ this spec left room, each the stricter reading:
   everyone, root included; a `restrict` rule naming grantees, or capping
   shares below `read`, refuses; its `max_ttl` caps the grant's lifetime.
   Revoke and list are plain path ACLs and are never refused by a lock.
-- **Kinds:** `dynamic` is in the format and refused at creation until T613;
-  `static` needs `acknowledge_static_risk = true` and carries the warning.
+- **Kinds:** `dynamic` was in the format and refused at creation until T613
+  (see "Phase 3 as built"); `static` needs `acknowledge_static_risk = true`
+  and carries the warning.
 - **Viewer authentication:** every `redeem` and `revocations` request is
   CBOR signed with the viewer's pinned ML-DSA-65 key, within 300 s of the
   vault's clock, with a single-use nonce, and addressed to the mount by its
@@ -403,6 +404,72 @@ this spec left room, each the stricter reading:
 - **Not yet:** the vault grant-signing key has no rotation endpoint (it is
   created on first use and kept, and it is also the request audience);
   rotating a viewer ends its open grants rather than re-sealing them.
+
+### Phase 3 as built (T613)
+
+Dynamic grants and the sharing-rule constraints are in `docs/api.md` ("Third
+Party Sharing", "Sharing rules"). Choices made where this spec left room,
+each the stricter reading:
+
+- **What is shared:** `kind = "dynamic"` names a role by its credential path,
+  `<mount>/creds/<role>`, on a dynamic-secrets plugin mount. Authorization is
+  `share-external` + `read` on that path; the role must exist at creation;
+  nothing is minted until a reveal.
+- **Minting:** a new kernel contract, `DelegatedLeases` in `bv-kernel-api`,
+  implemented by the lease manager: it reads `creds/<role>` under the
+  vault's authority, accepts only a dynamic-secrets (host-managed) answer,
+  and registers the lease for the third-party mount, indexed under no token.
+  The lease row (version 3) records the mount's UUID (`delegate_mount_uuid`,
+  with its path then in `delegate_mount`), so a `sys/remount` keeps the
+  leases its own and a mount enabled later at the old path gets none of
+  them. Early ends: that mount (`revoke_delegated` refuses any other), the
+  issuing plugin mount (`OwnedLeaseRevoker`), an operator (`sys/revoke`,
+  `sys/revoke-prefix`), and disabling the third-party mount, which revokes
+  every lease minted for it (a failed revoke stays `revoke_failed`, retried,
+  and is returned as a warning on the unmount).
+- **TTL:** `min(role TTL, remaining grant time)` for the lease and the role
+  max_ttl cut to the remaining time for renewals, so no credential outlives
+  its grant (the table above). The role TTL, not its max_ttl: the recipient
+  cannot renew, and a reveal past the TTL mints a fresh one.
+- **One live credential per grant:** each reveal revokes the previous
+  reveal's lease. The final reveal's credential lives until its TTL, the
+  grant's expiry, a revoke (an operator revoke of an `exhausted` grant
+  included), a lock, or a viewer rotation or disable. Revoking it at the
+  final reveal itself would make a one-use dynamic grant useless.
+- **Minting outside the lock:** a reveal reserves one use under the
+  mount's write lock (`pending_mint` on the grant), mints with no lock held,
+  and records the credential under the lock only if its reservation still
+  stands. One reveal at a time per grant: another meanwhile is `409`,
+  nothing consumed. An operator's revoke, a lock or a rotation never waits
+  for a mint; a credential minted for a grant that ended meanwhile is
+  revoked and nothing is handed out. A reservation lapses after 120 s, so a
+  node that stopped mid-mint blocks the grant no longer than that.
+- **Failures:** a failed mint is `409` and consumes nothing; a minted
+  credential that cannot be audited or recorded is revoked at once. A reveal
+  whose `grant.reveal` (or superseded-lease) event cannot be written gives
+  its use back and its credential is revoked; a static reveal likewise
+  gives its use back and returns no payload. A lease
+  revoke that fails never blocks the grant from ending: it is kept on the
+  grant (`revoke_deferred`, retried by the lease manager, or
+  `revoke_failed`, retried by the next revoke of the grant), logged, audited
+  as `grant.lease_revoke_failed` and returned as a warning.
+- **Records:** a dynamic grant is stored as version 2 with its `leases`
+  (lease id, use, times, state; never the credential); a static grant stays
+  version 1. An older build refuses a version-2 grant rather than read it as
+  static.
+- **Static warning:** returned in full on a refused static create and on
+  every static create; `acknowledged_static_risk` is audited on
+  `grant.create` and recorded only for static grants.
+- **Sharing rules:** `deny_external_static` and `max_external_uses`
+  (`sharing-rules.md`), rule version 2.
+- **Not yet:** the GUI (T614); no sweeper ends a grant at its expiry, so
+  until a request touches the grant its last credential ends by its own TTL,
+  which is cut to the same moment. Lease revokes (the superseded
+  credential's at a reveal, every outstanding one at a revoke) still run
+  under the mount's write lock, so a slow plugin's revoke delays the
+  mount's other writes; a mint no longer does. A credential minted by a
+  node that stopped before recording it is not on the grant: it ends at its
+  TTL, or when the third-party mount is disabled.
 
 ### Phase 2 as built (T612)
 

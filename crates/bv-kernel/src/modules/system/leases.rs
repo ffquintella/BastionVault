@@ -122,7 +122,7 @@ impl SystemBackend {
         }
     }
 
-    fn expiration_manager(&self) -> Result<Arc<ExpirationManager>, RvError> {
+    pub(super) fn expiration_manager(&self) -> Result<Arc<ExpirationManager>, RvError> {
         self.get_module::<AuthModule>("auth")?.expiration.load_full().ok_or(RvError::ErrBarrierSealed)
     }
 

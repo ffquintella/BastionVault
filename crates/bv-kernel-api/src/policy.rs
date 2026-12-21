@@ -71,8 +71,9 @@ pub trait PolicyGate: Send + Sync {
     /// features/third-party-sharing.md § Authorization)?
     ///
     /// `kv_key` is the share store's key for the secret: `<router mount><name>`
-    /// (`secret/team/db`), namespace prefix included. The item's lock and the
-    /// sharing rules decide first and bind everyone, root included; a
+    /// (`secret/team/db`), namespace prefix included; for a dynamic-secrets
+    /// role (T613), the role's `creds/` path, evaluated as written. The item's
+    /// lock and the sharing rules decide first and bind everyone, root included; a
     /// `restrict` rule that names its grantees, or caps the capabilities a
     /// share may carry below `read`, refuses an outsider too. Then the root
     /// token passes; anyone else needs `share-external` **and** `read` on the
@@ -101,6 +102,12 @@ pub struct ExternalShareLimits {
     /// The tightest `max_ttl` of the matching `restrict` rules, in seconds;
     /// `None` when no rule caps the lifetime.
     pub max_ttl_secs: Option<u64>,
+    /// The tightest `max_external_uses` of the matching `restrict` rules
+    /// (T613); `None` when no rule caps the reveals.
+    pub max_uses: Option<u32>,
+    /// The matching rules that set `deny_external_static` (T613), as their
+    /// labels: when not empty, only a dynamic credential may be shared.
+    pub static_denied_by: Vec<String>,
 }
 
 /// The SQL browser's privilege vocabulary and the synthetic paths it is

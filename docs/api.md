@@ -1241,8 +1241,14 @@ sharing_rule "prod-restricted" {
 ~~~
 
 - `share`: `deny` (refuse), `allow` (neutral; never overrides a `deny`) or
-  `restrict` (needs at least one of the four ceilings; they are refused on the
-  other two). `max_ttl` implies `require_expiry`. Grantees are stored as
+  `restrict` (needs at least one of the six ceilings; they are refused on the
+  other two). `max_ttl` implies `require_expiry`. Two ceilings bind only
+  third-party shares (T613): `deny_external_static` (`true`: a share to a
+  person outside the vault must be a dynamic credential) and
+  `max_external_uses` (1–100, the most reveals such a share may allow). A
+  rule using either is stored as version 2, which a build older than T613
+  refuses (so it refuses grants under it rather than ignore it): write such
+  rules once every node runs this release. Grantees are stored as
   `entity:<id>`, `group_user:<name>`, `group_app:<name>` (`group:` is a user
   group). Unknown fields, and any key in `match` but `path`, are a 400.
 - `path`: a policy-style glob (trailing `*` prefix, `+` one segment), matched
@@ -1252,7 +1258,8 @@ sharing_rule "prod-restricted" {
   (400 otherwise). Rules of every ancestor namespace apply too.
 - A rule as read: `name`, `namespace`, `version`, `match`, `path`, `share`,
   `allowed_grantees`, `max_capabilities`, `require_expiry`, `max_ttl`,
-  `max_ttl_seconds`, `description`, `hcl`, `updated_at`, `updated_by`. The
+  `max_ttl_seconds`, `deny_external_static`, `max_external_uses`,
+  `description`, `hcl`, `updated_at`, `updated_by`. The
   list returns `keys`, `rules` (this namespace) and `inherited` (ancestors').
 - Writes and deletes are recorded in the share history (`rule-write`,
   `rule-delete`, target kind `sharing-rule`).
@@ -3715,10 +3722,11 @@ POST   /v2/idp/ldap/passcode/{environment}    # {"ttl"}  (self-service)
 
 ### Third Party Sharing (`v2` only, root namespace)
 
-Phase 1 of [`features/third-party-sharing.md`](../features/third-party-sharing.md)
-(T611): publish one KV secret to a person outside the vault through a
-registered Share Viewer, under a grant with a use limit and an expiry. Not
-mounted by default; enable it once in the root namespace:
+Phases 1 and 3 of [`features/third-party-sharing.md`](../features/third-party-sharing.md)
+(T611, T613): publish one KV secret, or a credential minted per reveal from a
+dynamic-secrets role, to a person outside the vault through a registered
+Share Viewer, under a grant with a use limit and an expiry. Not mounted by
+default; enable it once in the root namespace:
 
 ~~~
 POST /v1/sys/mounts/third-party      {"type": "third-party"}
@@ -3727,8 +3735,9 @@ POST /v1/sys/mounts/third-party      {"type": "third-party"}
 Requests under `/v1/third-party/...` are refused (`400`), and so is any
 request from a child namespace or through a `third-party` mount a child
 namespace created (`403`). Records live in the mount's barrier-encrypted
-storage, versioned (`"version": 1`); a record of any other version is an
-error, never guessed at.
+storage, versioned (`"version": 1`; a dynamic grant is `"version": 2`, which
+a build older than T613 refuses rather than reads as a static share); a
+record of any other version is an error, never guessed at.
 
 ~~~
 LIST   /v2/third-party/viewers                       # keys + key_info {fingerprint, epoch, disabled}
@@ -3737,7 +3746,7 @@ GET    /v2/third-party/viewers/{name}
 POST   /v2/third-party/viewers/{name}/rotate         # new keys + fingerprint; epoch + 1
 POST   /v2/third-party/viewers/{name}/disable
 GET    /v2/third-party/signing-key                   # the vault's ML-DSA-65 grant-signing public key
-LIST   /v2/third-party/grants                        # keys + key_info {viewer, state, uses, max_uses, not_after, label}
+LIST   /v2/third-party/grants                        # keys + key_info {viewer, kind, state, uses, max_uses, not_after, label}
 POST   /v2/third-party/grants                        # create; returns the token once
 GET    /v2/third-party/grants/{id}
 DELETE /v2/third-party/grants/{id}                   # revoke
@@ -3763,8 +3772,12 @@ POST   /v2/third-party/revocations                   # viewer only, no vault tok
   `field` (one field; all fields when absent), `version` (kv-v2 only; the
   current version when absent), `max_uses` (1–100, default 1), `ttl`
   (seconds or a duration such as `24h`; 60 s to 30 days, default 1 day),
-  `kind` (`static`; `dynamic` is refused until T613),
-  `acknowledge_static_risk` (must be `true` for a static share), `label`
+  `kind` (`static`, the default, or `dynamic`, below),
+  `acknowledge_static_risk` (must be `true` for a static share; a refusal
+  carries the warning "Static passwords stay valid after this share ends
+  and cannot be taken back. Dynamic credentials are safer: they are created
+  for this share and revoked when it ends.", and the acknowledgement is
+  audited on `grant.create`), `label`
   (at most 128 characters, shown to the recipient) and `claim_code` (6–128
   characters, stored only as an Argon2id hash; the viewer must present it
   to activate). Out-of-range values are refused (`400`), never clamped. The
@@ -3772,9 +3785,47 @@ POST   /v2/third-party/revocations                   # viewer only, no vault tok
   the item is read, so a refusal (`403`) says nothing about whether it
   exists; owning the secret or holding `share` is not enough. An item lock
   or a `deny` sharing rule refuses everyone, root included; a `restrict`
-  rule refuses when it names its grantees or caps shares below `read`, and
-  its `max_ttl` caps `ttl` (`403`). The response carries the grant and
-  `token`, which is returned once and never stored.
+  rule refuses when it names its grantees or caps shares below `read`, its
+  `max_ttl` caps `ttl`, its `max_external_uses` caps `max_uses`, and its
+  `deny_external_static` refuses a static share naming the rule (`403`,
+  never clamped). The response carries the grant and `token`, which is
+  returned once and never stored, and the static-risk warning for a static
+  share.
+- **Dynamic grants** (T613): `kind: "dynamic"` with `item_path` the role's
+  credential path, `<mount>/creds/<role>` on a dynamic-secrets plugin mount
+  (`field` and `version` are refused). The caller needs `share-external`
+  and `read` on that path, and the role must exist (`400`); nothing is
+  minted at creation. Each `reveal` mints a fresh credential through the
+  lease manager (as `GET <mount>/creds/<role>` would, without the
+  credential cache) and returns it as `payload`, with
+  `credential_expires_at`. Its lease TTL is the role's TTL cut to the
+  grant's remaining time, and its max_ttl too, so no renewal outlives the
+  grant; the recipient cannot renew it. The lease belongs to this mount,
+  by its UUID, not to any token: it is ended early by this mount (still
+  after a `sys/remount`), by the plugin mount that issued it, by an
+  operator (`sys/revoke`, `sys/revoke-prefix`), and by disabling this
+  mount, which revokes every lease minted for it (`DELETE sys/mounts/<path>`
+  answers with a warning for any it could not end now; those stay
+  `revoke_failed` and are retried, or end at their TTL). A grant has at most one live
+  credential: each reveal revokes the previous reveal's lease. The last
+  one is revoked when the grant is revoked (an operator revoke of an
+  `exhausted` grant included), locked, expires (its TTL already ends there)
+  or its viewer is rotated or disabled. A failed mint is `409` and
+  consumes nothing. The mint runs with no lock held: the reveal reserves
+  one use first, so another `reveal` of the same grant meanwhile is `409`
+  ("already in progress", nothing consumed), and a grant revoked, locked or
+  rotated away meanwhile answers `410` and its fresh credential is revoked;
+  a reservation lapses after 120 s. The credential is never stored or audited; the grant
+  keeps `leases` (`lease_id`, `use`, `issued_at`, `expires_at`, `state`
+  `live`|`revoked`|`gone`|`revoke_deferred`|`revoke_failed`, `ended_at`,
+  `failed_attempts`). A lease revoke that fails never stops the grant from
+  ending: `revoke_deferred` means the lease manager keeps retrying it
+  (`sys/leases/revoke-failed`), `revoke_failed` that it could not be
+  handed over (revoking the grant again retries it); both are logged,
+  audited as `grant.lease_revoke_failed` and returned as warnings by
+  `DELETE`. Lease revokes run under the mount's write lock, so a slow
+  plugin's revoke delays this mount's other writes. A Share Viewer older than T613
+  cannot open a dynamic grant's token (`410`).
 - **Token**: base64url (no padding) of `BVSH` | format `1` | a clear header
   (`v`, `grant_id`, `viewer_id`, `viewer_epoch`, CBOR) | an ML-KEM-768 +
   ChaCha20-Poly1305 envelope with the header as associated data. Inside: the
@@ -3828,8 +3879,14 @@ POST   /v2/third-party/revocations                   # viewer only, no vault tok
   `grant.revoke` (`cause` `operator`|`viewer_rotated`|`viewer_disabled`)
   and `grant.expire`, each with `grant_id`, `viewer`,
   `viewer_epoch`, `kind`, `state`, `uses`, `max_uses` and `not_after`;
-  never the secret, the token, its nonce, a PIN or a claim code. An event
-  that cannot be recorded fails the request.
+  never the secret, the token, its nonce, a PIN or a claim code. Dynamic
+  grants add `grant.lease_mint` (`lease_id`, `use`, `ttl`),
+  `grant.lease_revoke` and `grant.lease_revoke_failed` (`lease_id`, `use`,
+  `cause` `superseded`|`operator`|`expired`|`locked`|`viewer_rotated`|`viewer_disabled`,
+  `outcome` `revoked`|`already_ended`|`deferred`|`failed`), never the
+  credential. An event that cannot be recorded fails the request; a reveal
+  whose events cannot be recorded counts no use and hands nothing out, and
+  a minted credential it cannot record is revoked.
 
 #### Share Viewer (recipient-facing, T612)
 

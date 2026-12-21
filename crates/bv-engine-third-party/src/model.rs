@@ -10,8 +10,12 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{bv_error_response_status, bv_error_string, errors::RvError};
 
-/// The only record version this build writes and reads.
+/// The record version this build writes for everything but a dynamic grant.
 pub const RECORD_VERSION: u32 = 1;
+/// A dynamic grant (T613): its item names a dynamic-secrets role and it
+/// records the leases minted for it. A build older than T613 refuses it
+/// rather than read it as a static share; a static grant stays version 1.
+pub const GRANT_RECORD_VERSION_DYNAMIC: u32 = 2;
 
 // Storage keys under the mount's barrier-encrypted view.
 pub const VIEWER_PREFIX: &str = "viewer/";
@@ -45,10 +49,10 @@ pub const REQUEST_SKEW_SECS: i64 = 300;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GrantKind {
-    /// The stored value is revealed. Phase 1 (T611) ships this kind only.
+    /// The stored value is revealed.
     Static,
-    /// A credential minted per reveal (T613). In the format from version 1
-    /// so T613 needs no format change; refused at creation until then.
+    /// A credential minted per reveal through the dynamic-secrets framework
+    /// and revoked when the grant ends (T613).
     Dynamic,
 }
 
@@ -107,6 +111,9 @@ impl GrantState {
 pub enum ItemType {
     /// A KV secret (kv or kv-v2 mount), optionally one field and one version.
     Kv,
+    /// A dynamic-secrets role, by its `<mount>/creds/<role>` path (T613).
+    #[serde(rename = "dynamic_role")]
+    DynamicRole,
 }
 
 /// What a grant shares: a **reference**, never the value (online mode). The
@@ -117,7 +124,8 @@ pub struct ItemRef {
     #[serde(rename = "type")]
     pub item_type: ItemType,
     /// The share store's key for the secret, `<router mount><name>`: e.g.
-    /// `secret/team/db` for the kv-v2 secret `team/db` on `secret/`.
+    /// `secret/team/db` for the kv-v2 secret `team/db` on `secret/`. For a
+    /// dynamic role, the path its credentials are read at, `<mount>/creds/<role>`.
     pub path: String,
     /// One field of the secret's data; `None` reveals the whole map.
     pub field: Option<String>,
@@ -194,9 +202,99 @@ pub struct GrantRecord {
     pub last_reveal_at: Option<i64>,
     /// When it reached a terminal state.
     pub ended_at: Option<i64>,
+    /// Dynamic grants (T613): one entry per credential minted, never the
+    /// credential itself. Absent from a static grant's record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leases: Vec<GrantLease>,
+    /// A dynamic reveal minting its credential now, outside the engine's
+    /// lock. At most one per grant; one older than [`MINT_RESERVATION_SECS`]
+    /// is abandoned. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_mint: Option<PendingMint>,
+}
+
+/// How long a dynamic reveal's reservation holds off the next reveal. A node
+/// that stopped mid-mint leaves one behind; after this it no longer counts.
+pub const MINT_RESERVATION_SECS: i64 = 120;
+
+/// A reveal's claim on a dynamic grant while its credential is minted: only
+/// the reveal holding `id` may record a credential on the grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMint {
+    pub id: String,
+    pub reserved_at: i64,
+}
+
+impl PendingMint {
+    /// Still holding off other reveals at `now`.
+    pub fn is_live(&self, now: i64) -> bool {
+        now < self.reserved_at.saturating_add(MINT_RESERVATION_SECS)
+    }
+}
+
+/// What became of a credential minted for a dynamic grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaseState {
+    /// Issued and not yet ended by this grant.
+    Live,
+    /// Ended by this grant.
+    Revoked,
+    /// Already gone when the grant ended it (its own TTL, or an operator).
+    Gone,
+    /// The revoke failed; the lease manager keeps retrying it
+    /// (`sys/leases/revoke-failed`).
+    RevokeDeferred,
+    /// The revoke could not be handed to the lease manager; the next
+    /// grant-ending operation (an operator revoke included) tries again.
+    RevokeFailed,
+}
+
+impl LeaseState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Revoked => "revoked",
+            Self::Gone => "gone",
+            Self::RevokeDeferred => "revoke_deferred",
+            Self::RevokeFailed => "revoke_failed",
+        }
+    }
+
+    /// Still this grant's to end.
+    pub fn outstanding(self) -> bool {
+        matches!(self, Self::Live | Self::RevokeFailed)
+    }
+}
+
+/// One credential minted for a dynamic grant: its lease, never its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantLease {
+    pub lease_id: String,
+    /// The reveal that minted it (1-based).
+    pub use_number: u32,
+    pub issued_at: i64,
+    /// When its lease ends on its own; never after the grant's `not_after`.
+    pub expires_at: i64,
+    pub state: LeaseState,
+    pub ended_at: Option<i64>,
+    /// Revoke attempts that failed.
+    pub failed_attempts: u32,
 }
 
 impl GrantRecord {
+    /// The version this grant is written as.
+    pub fn record_version(&self) -> u32 {
+        match self.kind {
+            GrantKind::Static => RECORD_VERSION,
+            GrantKind::Dynamic => GRANT_RECORD_VERSION_DYNAMIC,
+        }
+    }
+
+    pub fn has_outstanding_leases(&self) -> bool {
+        self.leases.iter().any(|l| l.state.outstanding())
+    }
+
     /// The state as of `now`: a live grant past `not_after` is expired, even
     /// before anything has written that down.
     pub fn effective_state(&self, now: i64) -> GrantState {
@@ -265,6 +363,24 @@ pub struct ReplayMarker {
 
 /// Decode a stored record, refusing any version but [`RECORD_VERSION`].
 pub fn decode_versioned<T: DeserializeOwned>(what: &str, bytes: &[u8]) -> Result<T, RvError> {
+    decode_versions(what, bytes, &[RECORD_VERSION])
+}
+
+/// Decode a stored grant: version 1, or 2 for a dynamic grant (T613). The
+/// version must agree with the kind, so neither can be read as the other.
+pub fn decode_grant(bytes: &[u8]) -> Result<GrantRecord, RvError> {
+    let grant: GrantRecord = decode_versions("grant", bytes, &[RECORD_VERSION, GRANT_RECORD_VERSION_DYNAMIC])?;
+    if grant.version != grant.record_version() {
+        return Err(bv_error_string!(format!(
+            "stored third-party grant record has version {} for a {} grant",
+            grant.version,
+            grant.kind.as_str()
+        )));
+    }
+    Ok(grant)
+}
+
+fn decode_versions<T: DeserializeOwned>(what: &str, bytes: &[u8], accepted: &[u32]) -> Result<T, RvError> {
     #[derive(Deserialize)]
     struct Probe {
         version: Option<u32>,
@@ -276,10 +392,10 @@ pub fn decode_versioned<T: DeserializeOwned>(what: &str, bytes: &[u8]) -> Result
         bv_error_string!(format!("stored third-party {what} record is not valid JSON ({})", located(e)))
     })?;
     match probe.version {
-        Some(RECORD_VERSION) => {}
+        Some(v) if accepted.contains(&v) => {}
         Some(v) => {
             return Err(bv_error_string!(format!(
-                "stored third-party {what} record has version {v}; this build reads version {RECORD_VERSION} only"
+                "stored third-party {what} record has version {v}; this build reads version(s) {accepted:?}"
             )))
         }
         None => return Err(bv_error_string!(format!("stored third-party {what} record carries no version"))),
@@ -463,6 +579,8 @@ pub(crate) mod tests {
             activated_at: None,
             last_reveal_at: None,
             ended_at: None,
+            leases: Vec::new(),
+            pending_mint: None,
         }
     }
 }

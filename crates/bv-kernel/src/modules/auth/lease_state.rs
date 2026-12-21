@@ -44,7 +44,8 @@ pub(crate) enum RevokeOrigin {
     Prefix,
     /// The token that owns the lease was revoked.
     Token,
-    /// The issuing mount revoked it early (`OwnedLeaseRevoker`).
+    /// The issuing mount revoked it early (`OwnedLeaseRevoker`), or, for a
+    /// delegated credential, its delegate did or its mount was disabled.
     Owner,
     /// Its registration failed, so the kernel took the credential back
     /// (host-managed secrets only).

@@ -22,6 +22,13 @@ use crate::{
 /// Version of a stored [`SharingRule`]. A record with another `v` is refused
 /// on read, never skipped: an unreadable rule must not read as "no rule".
 pub const SHARING_RULE_VERSION: u32 = 1;
+/// Version of a rule that carries a third-party constraint (T613:
+/// `deny_external_static`, `max_external_uses`). A rule without one is still
+/// written as version 1; a build older than T613 refuses version 2, so it
+/// refuses grants under the rule rather than ignore what it says.
+pub const SHARING_RULE_VERSION_EXTERNAL: u32 = 2;
+/// Most reveals a third-party grant may allow (`bv-engine-third-party`).
+const MAX_EXTERNAL_USES: u64 = 100;
 /// Version of a stored [`SharingLock`].
 pub const SHARING_LOCK_VERSION: u32 = 1;
 /// Sub-path of the system view holding every namespace's rules.
@@ -95,6 +102,14 @@ pub struct SharingRule {
     /// `restrict` only.
     #[serde(default)]
     pub max_ttl_secs: Option<u64>,
+    /// `restrict` only (T613): a third-party share of a matching item must be
+    /// a dynamic credential, never the stored (static) value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deny_external_static: bool,
+    /// `restrict` only (T613): the most reveals a third-party share of a
+    /// matching item may allow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_external_uses: Option<u32>,
     #[serde(default)]
     pub description: String,
     #[serde(default)]
@@ -158,6 +173,12 @@ impl SharingRule {
         if let Some(ttl) = self.max_ttl_secs {
             out.push_str(&format!("  max_ttl = {}\n", hcl_string(&format_ttl(ttl))));
         }
+        if self.deny_external_static {
+            out.push_str("  deny_external_static = true\n");
+        }
+        if let Some(uses) = self.max_external_uses {
+            out.push_str(&format!("  max_external_uses = {uses}\n"));
+        }
         if !self.description.is_empty() {
             out.push_str(&format!("  description = {}\n", hcl_string(&self.description)));
         }
@@ -179,11 +200,19 @@ impl SharingRule {
             "require_expiry": self.require_expiry,
             "max_ttl": self.max_ttl_secs.map(format_ttl),
             "max_ttl_seconds": self.max_ttl_secs,
+            "deny_external_static": self.deny_external_static,
+            "max_external_uses": self.max_external_uses,
             "description": self.description,
             "hcl": self.to_hcl(),
             "updated_at": self.updated_at,
             "updated_by": self.updated_by,
         })
+    }
+
+    /// Does the rule constrain third-party shares (T613)? Such a rule is
+    /// stored as [`SHARING_RULE_VERSION_EXTERNAL`].
+    pub fn has_external_constraints(&self) -> bool {
+        self.deny_external_static || self.max_external_uses.is_some()
     }
 
     /// Does the rule match any of `forms` (a target's policy paths)?
@@ -224,6 +253,10 @@ struct RuleDraft {
     require_expiry: bool,
     #[serde(default)]
     max_ttl: Option<String>,
+    #[serde(default)]
+    deny_external_static: bool,
+    #[serde(default)]
+    max_external_uses: Option<u64>,
     #[serde(default)]
     description: Option<String>,
 }
@@ -465,19 +498,31 @@ pub fn parse_rule(url_name: &str, ns: &str, fields: &Map<String, Value>) -> Resu
             Some(d.as_secs())
         }
     };
-    let constrained =
-        !allowed_grantees.is_empty() || !max_capabilities.is_empty() || draft.require_expiry || max_ttl_secs.is_some();
+    let max_external_uses = match draft.max_external_uses {
+        None => None,
+        Some(n) if (1..=MAX_EXTERNAL_USES).contains(&n) => Some(n as u32),
+        Some(n) => {
+            return Err(invalid(format!("max_external_uses must be between 1 and {MAX_EXTERNAL_USES}, got {n}")))
+        }
+    };
+    let constrained = !allowed_grantees.is_empty()
+        || !max_capabilities.is_empty()
+        || draft.require_expiry
+        || max_ttl_secs.is_some()
+        || draft.deny_external_static
+        || max_external_uses.is_some();
     match share {
         ShareEffect::Restrict if !constrained => {
             return Err(invalid(
-                "a `restrict` rule needs at least one of allowed_grantees, max_capabilities, require_expiry, max_ttl \
-                 (a rule without one restricts nothing: use `allow`)",
+                "a `restrict` rule needs at least one of allowed_grantees, max_capabilities, require_expiry, \
+                 max_ttl, deny_external_static, max_external_uses (a rule without one restricts nothing: use \
+                 `allow`)",
             ))
         }
         ShareEffect::Deny | ShareEffect::Allow if constrained => {
             return Err(invalid(format!(
-                "allowed_grantees, max_capabilities, require_expiry and max_ttl apply to `restrict` only, not to \
-                 `{}`",
+                "allowed_grantees, max_capabilities, require_expiry, max_ttl, deny_external_static and \
+                 max_external_uses apply to `restrict` only, not to `{}`",
                 share.as_str()
             )))
         }
@@ -487,8 +532,11 @@ pub fn parse_rule(url_name: &str, ns: &str, fields: &Map<String, Value>) -> Resu
     if description.len() > MAX_DESCRIPTION_LEN || description.chars().any(|c| c.is_control() && c != '\n') {
         return Err(invalid(format!("description: at most {MAX_DESCRIPTION_LEN} bytes, no control characters")));
     }
+    let external = draft.deny_external_static || max_external_uses.is_some();
     Ok(SharingRule {
-        v: SHARING_RULE_VERSION,
+        // Write-new only where needed: a rule without a third-party
+        // constraint stays readable by every build.
+        v: if external { SHARING_RULE_VERSION_EXTERNAL } else { SHARING_RULE_VERSION },
         name: url_name,
         namespace: ns.trim_matches('/').to_string(),
         matcher: RuleMatch { path },
@@ -498,6 +546,8 @@ pub fn parse_rule(url_name: &str, ns: &str, fields: &Map<String, Value>) -> Resu
         // `max_ttl` bounds an expiry, so it implies one.
         require_expiry: draft.require_expiry || max_ttl_secs.is_some(),
         max_ttl_secs,
+        deny_external_static: draft.deny_external_static,
+        max_external_uses,
         description,
         updated_at: String::new(),
         updated_by: String::new(),
@@ -580,6 +630,23 @@ pub struct Ceiling {
     pub max_capabilities: Option<BTreeSet<String>>,
     pub require_expiry: bool,
     pub max_ttl_secs: Option<u64>,
+    /// Labels of the rules that set `deny_external_static` (T613).
+    pub deny_external_static_by: Vec<String>,
+    /// The smallest `max_external_uses` (T613).
+    pub max_external_uses: Option<u32>,
+}
+
+fn push_unique(list: &mut Vec<String>, label: &str) {
+    if !list.iter().any(|l| l == label) {
+        list.push(label.to_string());
+    }
+}
+
+fn min_uses(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 fn intersect(acc: &mut Option<BTreeSet<String>>, next: BTreeSet<String>) {
@@ -599,6 +666,9 @@ fn min_ttl(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 impl Ceiling {
     fn add(&mut self, rule: &SharingRule) {
         let label = rule_label(&rule.namespace, &rule.name);
+        if rule.deny_external_static {
+            push_unique(&mut self.deny_external_static_by, &label);
+        }
         if !self.rules.contains(&label) {
             self.rules.push(label);
         }
@@ -611,6 +681,7 @@ impl Ceiling {
         }
         self.require_expiry |= rule.require_expiry;
         self.max_ttl_secs = min_ttl(self.max_ttl_secs, rule.max_ttl_secs);
+        self.max_external_uses = min_uses(self.max_external_uses, rule.max_external_uses);
     }
 
     fn merge(&mut self, other: &Ceiling) {
@@ -627,6 +698,10 @@ impl Ceiling {
         }
         self.require_expiry |= other.require_expiry;
         self.max_ttl_secs = min_ttl(self.max_ttl_secs, other.max_ttl_secs);
+        for label in &other.deny_external_static_by {
+            push_unique(&mut self.deny_external_static_by, label);
+        }
+        self.max_external_uses = min_uses(self.max_external_uses, other.max_external_uses);
     }
 
     pub fn to_json(&self) -> Value {
@@ -638,6 +713,8 @@ impl Ceiling {
             "require_expiry": self.require_expiry,
             "max_ttl": self.max_ttl_secs.map(format_ttl),
             "max_ttl_seconds": self.max_ttl_secs,
+            "deny_external_static": !self.deny_external_static_by.is_empty(),
+            "max_external_uses": self.max_external_uses,
         })
     }
 
@@ -857,9 +934,10 @@ fn ns_key_prefix(ns: &str) -> String {
 fn decode_rule(key: &str, bytes: &[u8]) -> Result<SharingRule, RvError> {
     let rule: SharingRule = serde_json::from_slice(bytes)
         .map_err(|e| bv_error_string!(format!("sharing rule record {key} is malformed ({e})")))?;
-    if rule.v != SHARING_RULE_VERSION {
+    if rule.v != SHARING_RULE_VERSION && rule.v != SHARING_RULE_VERSION_EXTERNAL {
         return Err(bv_error_string!(format!(
-            "sharing rule record {key} has version {} and this build reads version {SHARING_RULE_VERSION}",
+            "sharing rule record {key} has version {} and this build reads versions {SHARING_RULE_VERSION} and \
+             {SHARING_RULE_VERSION_EXTERNAL}",
             rule.v
         )));
     }

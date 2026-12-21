@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{json, Map, Value};
@@ -15,11 +15,16 @@ use crate::{
     bv_error_response_status, bv_error_string,
     context::Context,
     errors::RvError,
-    kernel_api::{namespace::caller_namespace, policy::ExternalShareLimits, VaultCtx},
+    kernel_api::{
+        leases::{DelegatedCredential, LeaseDelegate, LeaseRevocation},
+        namespace::caller_namespace,
+        policy::ExternalShareLimits,
+        VaultCtx,
+    },
     logical::{Backend, Field, FieldType, LogicalBackend, Operation, Path, PathOperation, Request, Response},
-    model::{parse_ttl, GrantKind, GrantRecord, ItemRef, ItemType, ViewerRecord, MAX_FAILURES},
+    model::{parse_ttl, GrantKind, GrantRecord, ItemRef, ItemType, LeaseState, ViewerRecord, MAX_FAILURES},
     new_fields, new_fields_internal, new_logical_backend, new_logical_backend_internal, new_path, new_path_internal,
-    service::{AuditSink, ItemSource, NewGrant, Service, ShareAuthorizer, STATIC_RISK_WARNING},
+    service::{AuditSink, DynamicSource, ItemSource, NewGrant, Service, ShareAuthorizer, STATIC_RISK_WARNING},
     viewer_request, THIRD_PARTY_LOGICAL_TYPE,
 };
 
@@ -27,8 +32,9 @@ use crate::{
 pub const UNAUTH_PATHS: &[&str] = &["redeem", "revocations"];
 
 static THIRD_PARTY_BACKEND_HELP: &str = r#"
-Third Party Sharing publishes one KV secret to a person outside the vault
-through a registered Share Viewer. An operator registers the viewer's public
+Third Party Sharing publishes one KV secret, or a credential minted per
+reveal from a dynamic-secrets role, to a person outside the vault through a
+registered Share Viewer. An operator registers the viewer's public
 keys, then creates a grant: one item, one viewer, a use limit (1-100) and a
 lifetime (up to 30 days). The grant's token is returned once; only that viewer
 can open it, and it names the item rather than carrying it. The viewer calls
@@ -120,12 +126,12 @@ impl ThirdPartyBackend {
                     pattern: r"grants/?$",
                     fields: {
                         "viewer": { field_type: FieldType::Str, required: false, description: "The viewer the grant is for." },
-                        "item_path": { field_type: FieldType::Str, required: false, description: "The KV secret, <mount>/<name>." },
+                        "item_path": { field_type: FieldType::Str, required: false, description: "The KV secret, <mount>/<name>; for kind=dynamic, the role as <mount>/creds/<role>." },
                         "field": { field_type: FieldType::Str, required: false, description: "One field of the secret; all fields when absent." },
                         "version": { field_type: FieldType::Int, required: false, description: "A pinned kv-v2 version; the current one when absent." },
                         "max_uses": { field_type: FieldType::Int, required: false, description: "Reveals allowed, 1-100 (default 1)." },
                         "ttl": { field_type: FieldType::DurationSecond, required: false, description: "Lifetime, at most 30 days (default 24h)." },
-                        "kind": { field_type: FieldType::Str, required: false, description: "static (default) or dynamic (not yet available)." },
+                        "kind": { field_type: FieldType::Str, required: false, description: "static (default) or dynamic: a credential minted per reveal and revoked when the grant ends." },
                         "acknowledge_static_risk": { field_type: FieldType::Bool, required: false, description: "Required for a static share." },
                         "label": { field_type: FieldType::Str, required: false, description: "Shown to the recipient." },
                         "claim_code": { field_type: FieldType::SecretStr, required: false, description: "Optional code the recipient must enter to activate." }
@@ -177,30 +183,32 @@ impl ThirdPartyBackend {
     }
 }
 
-/// Whether the request reached this backend through a `third-party` mount of
-/// the root mount table (the idp engine's rule, for the same reason).
-fn served_by_root_mount(ctx: &dyn VaultCtx, req: &Request) -> Result<bool, RvError> {
+/// The `third-party` mount of the root mount table the request reached this
+/// backend through, if it did (the idp engine's rule, for the same reason):
+/// its UUID, which a remount keeps, and its router path.
+fn served_by_root_mount(ctx: &dyn VaultCtx, req: &Request) -> Result<Option<LeaseDelegate>, RvError> {
     let Some(served) = req.storage.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let mounts = ctx.mounts_router();
     // Collect first: never hold a mount-table lock while taking the router's.
-    let mut paths = Vec::new();
+    let mut found = Vec::new();
     for entry in mounts.mounts.entries.read()?.values() {
         let entry = entry.read()?;
         if entry.logical_type == THIRD_PARTY_LOGICAL_TYPE {
-            paths.push(format!("{}{}", mounts.router_prefix, entry.path));
+            let mount_path = format!("{}{}", mounts.router_prefix, entry.path);
+            found.push(LeaseDelegate { mount_uuid: entry.uuid.clone(), mount_path });
         }
     }
     let router = ctx.router();
-    for path in paths {
-        if let Some(view) = router.matching_view(&path)? {
+    for delegate in found {
+        if let Some(view) = router.matching_view(&delegate.mount_path)? {
             if std::ptr::addr_eq(Arc::as_ptr(served), Arc::as_ptr(&view)) {
-                return Ok(true);
+                return Ok(Some(delegate));
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn now_secs() -> Result<i64, RvError> {
@@ -281,7 +289,39 @@ fn grant_map(g: &GrantRecord, now: i64) -> Result<Map<String, Value>, RvError> {
     m.insert("activated_at".into(), json!(g.activated_at));
     m.insert("last_reveal_at".into(), json!(g.last_reveal_at));
     m.insert("ended_at".into(), json!(g.ended_at));
+    if g.kind == GrantKind::Dynamic {
+        let leases: Vec<Value> = g
+            .leases
+            .iter()
+            .map(|l| {
+                json!({
+                    "lease_id": l.lease_id, "use": l.use_number, "issued_at": l.issued_at,
+                    "expires_at": l.expires_at, "state": l.state.as_str(), "ended_at": l.ended_at,
+                    "failed_attempts": l.failed_attempts,
+                })
+            })
+            .collect();
+        m.insert("leases".into(), Value::Array(leases));
+    }
     Ok(m)
+}
+
+/// A warning for every lease a grant could not end, so a failed revoke is
+/// never reported as a clean one.
+fn lease_warnings(g: &GrantRecord, resp: &mut Response) {
+    for l in &g.leases {
+        match l.state {
+            LeaseState::RevokeDeferred => resp.add_warning(&format!(
+                "lease {} was not revoked yet; the lease manager retries it (sys/leases/revoke-failed)",
+                l.lease_id
+            )),
+            LeaseState::RevokeFailed => resp.add_warning(&format!(
+                "lease {} could not be revoked; it ends at its TTL ({}), and revoking this grant again retries it",
+                l.lease_id, l.expires_at
+            )),
+            _ => {}
+        }
+    }
 }
 
 /// The caller as the audit record names it, without the request body (which
@@ -305,7 +345,9 @@ pub struct RouterItems {
 #[maybe_async::maybe_async]
 impl ItemSource for RouterItems {
     async fn read(&self, item: &ItemRef) -> Result<Option<Map<String, Value>>, RvError> {
-        let ItemType::Kv = item.item_type;
+        if item.item_type != ItemType::Kv {
+            return Ok(None);
+        }
         let router = self.core.router();
         let Some(entry) = router.matching_mount_entry(&item.path)? else {
             return Ok(None);
@@ -347,6 +389,67 @@ impl ItemSource for RouterItems {
             Some(Value::Object(m)) => Ok(Some(m.clone())),
             _ => Ok(None),
         }
+    }
+}
+
+/// Dynamic credentials through the kernel's lease manager, minted for and
+/// ended by this mount (`delegate`: its UUID and router path). The lease row
+/// records the mount's UUID, so a remount keeps its leases its own, and the
+/// lease manager refuses any other mount's revoke.
+pub struct RouterDynamic {
+    core: Arc<dyn VaultCtx>,
+    delegate: LeaseDelegate,
+}
+
+impl RouterDynamic {
+    fn leases(&self) -> Result<Arc<dyn crate::kernel_api::leases::DelegatedLeases>, RvError> {
+        self.core
+            .delegated_leases()
+            .ok_or_else(|| bv_error_response_status!(503, "the lease manager is unavailable; no credential was minted"))
+    }
+}
+
+#[maybe_async::maybe_async]
+impl DynamicSource for RouterDynamic {
+    async fn role_exists(&self, item: &ItemRef) -> Result<bool, RvError> {
+        if item.item_type != ItemType::DynamicRole {
+            return Ok(false);
+        }
+        let router = self.core.router();
+        let Some(entry) = router.matching_mount_entry(&item.path)? else {
+            return Ok(false);
+        };
+        let (logical_type, tainted) = {
+            let entry = entry.read()?;
+            (entry.logical_type.clone(), entry.tainted)
+        };
+        // Dynamic secrets are served by plugin mounts only.
+        if tainted || !logical_type.starts_with("plugin:") {
+            return Ok(false);
+        }
+        let mount = router.matching_mount(&item.path)?;
+        let role = item.path.strip_prefix(mount.as_str()).and_then(|rest| rest.strip_prefix("creds/"));
+        let Some(role) = role.filter(|r| !r.is_empty() && !r.contains('/')) else {
+            return Ok(false);
+        };
+        let mut sub = Request::new(format!("{mount}roles/{role}"));
+        sub.operation = Operation::Read;
+        match router.handle_request(&mut sub).await {
+            Ok(resp) => Ok(resp.and_then(|r| r.data).is_some_and(|d| !d.is_empty())),
+            Err(RvError::ErrResponseStatus(404, _)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn mint(&self, item: &ItemRef, max_ttl_secs: u64) -> Result<DelegatedCredential, RvError> {
+        if item.item_type != ItemType::DynamicRole {
+            return Err(bv_error_response_status!(400, "not a dynamic-secrets role"));
+        }
+        self.leases()?.issue_delegated(&self.delegate, &item.path, Duration::from_secs(max_ttl_secs)).await
+    }
+
+    async fn revoke(&self, lease_id: &str) -> Result<LeaseRevocation, RvError> {
+        self.leases()?.revoke_delegated(&self.delegate, lease_id).await
     }
 }
 
@@ -403,11 +506,12 @@ impl ThirdPartyBackendInner {
         if !caller_namespace(self.core.as_ref(), req).await?.is_empty() {
             return Err(root_only());
         }
-        if !served_by_root_mount(self.core.as_ref(), req)? {
+        let Some(delegate) = served_by_root_mount(self.core.as_ref(), req)? else {
             return Err(root_only());
-        }
+        };
         let storage = req.storage.clone().ok_or(RvError::ErrBarrierSealed)?;
-        Ok(Service::new(storage))
+        let dynamic = Arc::new(RouterDynamic { core: self.core.clone(), delegate });
+        Ok(Service::new(storage).with_dynamic(dynamic))
     }
 
     fn audit(&self, req: &mut Request) -> BrokerAudit {
@@ -503,6 +607,7 @@ impl ThirdPartyBackendInner {
             if let Some(g) = svc.get_grant(id).await? {
                 let mut m = Map::new();
                 m.insert("viewer".into(), json!(g.viewer));
+                m.insert("kind".into(), json!(g.kind.as_str()));
                 m.insert("state".into(), json!(g.effective_state(now).as_str()));
                 m.insert("uses".into(), json!(g.uses));
                 m.insert("max_uses".into(), json!(g.max_uses));
@@ -535,10 +640,14 @@ impl ThirdPartyBackendInner {
             Some(Value::Bool(b)) => b,
             Some(_) => return Err(bv_error_response_status!(400, "acknowledge_static_risk must be true or false")),
         };
+        let item_type = match kind {
+            GrantKind::Static => ItemType::Kv,
+            GrantKind::Dynamic => ItemType::DynamicRole,
+        };
         let input = NewGrant {
             viewer: required_str(req, "viewer")?,
             item: ItemRef {
-                item_type: ItemType::Kv,
+                item_type,
                 path: required_str(req, "item_path")?,
                 field: str_field(req, "field")?,
                 version,
@@ -566,7 +675,9 @@ impl ThirdPartyBackendInner {
         let mut data = grant_map(&grant, now)?;
         data.insert("token".into(), json!(token));
         let mut resp = Response::data_response(Some(data));
-        resp.add_warning(STATIC_RISK_WARNING);
+        if grant.kind == GrantKind::Static {
+            resp.add_warning(STATIC_RISK_WARNING);
+        }
         resp.add_warning("The token is shown once and is not stored; send it to the recipient now.");
         Ok(Some(resp))
     }
@@ -590,7 +701,9 @@ impl ThirdPartyBackendInner {
             .revoke_grant(&id, &audit, now)
             .await?
             .ok_or_else(|| bv_error_response_status!(404, format!("no grant {id}")))?;
-        Ok(Some(Response::data_response(Some(grant_map(&grant, now)?))))
+        let mut resp = Response::data_response(Some(grant_map(&grant, now)?));
+        lease_warnings(&grant, &mut resp);
+        Ok(Some(resp))
     }
 
     fn signed_request(req: &Request) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), RvError> {

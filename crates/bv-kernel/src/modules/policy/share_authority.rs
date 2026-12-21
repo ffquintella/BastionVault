@@ -151,7 +151,12 @@ pub fn decide_share_external(
             ));
         }
     }
-    let limits = ExternalShareLimits { max_ttl_secs: rules.ceiling.as_ref().and_then(|c| c.max_ttl_secs) };
+    let ceiling = rules.ceiling.as_ref();
+    let limits = ExternalShareLimits {
+        max_ttl_secs: ceiling.and_then(|c| c.max_ttl_secs),
+        max_uses: ceiling.and_then(|c| c.max_external_uses),
+        static_denied_by: ceiling.map(|c| c.deny_external_static_by.clone()).unwrap_or_default(),
+    };
     if authority.is_root || (authority.share_external && authority.read) {
         return Ok(limits);
     }
@@ -540,6 +545,8 @@ mod tests {
             max_capabilities: vec![],
             require_expiry: false,
             max_ttl_secs: None,
+            deny_external_static: false,
+            max_external_uses: None,
             description: String::new(),
             updated_at: String::new(),
             updated_by: String::new(),
@@ -577,6 +584,8 @@ mod tests {
             max_capabilities: max_capabilities.iter().map(|s| s.to_string()).collect(),
             require_expiry: max_ttl_secs.is_some(),
             max_ttl_secs,
+            deny_external_static: false,
+            max_external_uses: None,
             description: String::new(),
             updated_at: String::new(),
             updated_by: String::new(),

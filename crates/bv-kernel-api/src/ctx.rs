@@ -94,7 +94,7 @@ use crate::{
     dos::DosGuard,
     engines::{ConnectMfaGate, LoginClassPolicy, NotificationSink, PluginHost, TotpMfa},
     identity::IdentityService,
-    leases::OwnedLeaseRevoker,
+    leases::{DelegatedLeases, OwnedLeaseRevoker},
     mount::{MountsMonitor, MountsRouter},
     namespace::NamespaceRegistry,
     policy::PolicyGate,
@@ -223,6 +223,12 @@ pub trait VaultCtx: Send + Sync {
     /// Early revocation of a secret lease by the mount that issued it.
     fn lease_revoker(&self) -> Option<Arc<dyn OwnedLeaseRevoker>> {
         self.kernel().lease_revoker()
+    }
+
+    /// Dynamic credentials minted for another mount, which may end them
+    /// early (T613).
+    fn delegated_leases(&self) -> Option<Arc<dyn DelegatedLeases>> {
+        self.kernel().delegated_leases()
     }
 
     /// The authorization questions an engine may ask.
