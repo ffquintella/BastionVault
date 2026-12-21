@@ -1,0 +1,378 @@
+# Feature: Third Party Sharing
+
+## Summary
+
+Let an operator hand a **secret** to a person who has no account in the vault
+(a contractor, a vendor, a customer) without creating an identity for them and
+without sending the secret over e-mail or chat.
+
+Two pieces:
+
+1. **The vault side** (a new Tier 3 engine, `bv-engine-third-party`, mounted at
+   `v2/third-party/`): creates a *share grant* for one item, with a use limit
+   and an expiry, and emits a **share token**.
+2. **The Share Viewer** (`bv-share-viewer`, a separate binary shipped as its own
+   container, installed on a machine the operator picks, typically in a DMZ).
+   The recipient opens the token in the viewer, registers an 8-digit **PIN**,
+   and reveals the secret. The viewer is the only thing the third party ever
+   talks to; the vault is never exposed to them.
+
+The share token is **signed by the vault and encrypted to the viewer's public
+key**, so only that viewer can read it and only the vault can have issued it.
+
+## Decisions taken from the request
+
+| Rule | Value |
+|---|---|
+| Max accesses per grant | 1 to **100**, default **1** |
+| Max lifetime per grant | up to **30 days**, default **1 day** |
+| Which limit wins | Whichever is hit first; both are always set |
+| Recipient PIN | exactly **8 digits**, chosen by the recipient at first open, required for every later access |
+| Static password | allowed, but the creation UI/API shows a warning that dynamic credentials are safer, and requires an explicit acknowledgement |
+| Dynamic password | supported, minted per access through the dynamic-secrets framework |
+| Viewer | its own container, its own key pair, pinned by the vault |
+
+"Access" means one **reveal** of the secret, not a page load. Opening the page,
+setting the PIN and failing a PIN attempt never consume an access.
+
+## Research: what the field recommends
+
+Done 2026-12-21. The sources are mostly product documentation and secondary
+summaries; no standards body publishes a "share a secret with an outsider"
+guide, so each row says what we took and what is our own judgement.
+
+| Finding | Source | What we do with it |
+|---|---|---|
+| Shortest practical expiry; offer burn-before-read | [Onetime Secret security docs](https://docs.onetimesecret.com/en/security-best-practices) | Default 1 day / 1 use; sender can revoke at any time |
+| Burn only on an explicit **POST** "Reveal", so link previews and crawlers (GET) cannot consume it | [burnote FAQ](https://osmicro.com.au/burnote/faq.html) | Reveal is POST-only; GET renders no secret and consumes nothing |
+| Put the key/token in the URL **fragment** so it never reaches server logs | same family of tools | Token delivered as `https://viewer/s#<token>`; the page posts it in a body |
+| Expired, burned and unknown links return the same response (no oracle) | Onetime Secret docs | One uniform `410` for invalid / expired / exhausted / revoked |
+| Send link and passphrase over different channels | Onetime Secret docs | PIN is chosen by the recipient and never travels; sender may add an out-of-band claim code (Phase 1) |
+| Prefer dynamic, per-session, short-TTL credentials; static ones force a leak window | [OWASP Secrets Management Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html) (via secondary summaries; verify the primary page) | Dynamic is the recommended mode; static needs an acknowledgement |
+| For third parties prefer delegated, scoped access over handing over a long-lived key | [AWS Well-Architected SEC02-BP03](https://docs.aws.amazon.com/wellarchitected/latest/security-pillar/sec_identities_secrets.html) | Same: warn on static, mint dynamic |
+| Lockout threshold of 5 to 10 failures; escalating delay; an attacker can abuse lockout for denial of service | [OWASP WSTG weak lock-out](https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/04-Authentication_Testing/03-Testing_for_Weak_Lock_Out_Mechanism) | Per-grant lockout (below); the lock is on the grant, not on the recipient's IP alone |
+| A low-entropy PIN is only as strong as the attempt counter, and a counter that can be rolled back is a bypass | [Android rate limiting](https://source.android.com/docs/security/features/authentication/rate-limiting); Windows Hello PIN paper on arXiv | The counter is persisted and fsynced **before** the comparison and lives in the viewer's authenticated store; the vault holds a second, authoritative count |
+| HPKE-style encryption to a single recipient key, with the header bound as AAD | [IETF HPKE in JWE draft](https://datatracker.ietf.org/doc/html/draft-ietf-jose-hpke-encrypt-22) (still a draft) | Same shape using `bv_crypto` (ML-KEM-768 + AEAD), grant header bound as AAD. We do not use JOSE. |
+
+Not found, and decided by us: sign-then-encrypt versus encrypt-then-sign for
+this token. See "Token format".
+
+## Threat model
+
+| Threat | Answer |
+|---|---|
+| Token intercepted in transit (e-mail, chat) | Encrypted to the viewer, so useless elsewhere. Still a bearer: the interceptor who reaches the viewer **before** the recipient can set the PIN first. Mitigated by the activation alert to the sender, the short default window and the optional claim code (Phase 1). Stated openly, not hidden. |
+| Recipient forwards token | Same as above after activation: the PIN is required. |
+| PIN guessing (10^8 values) | Lockout and a hard burn, below. Memory-hard hash. |
+| Compromised viewer host | It holds no standing secret: in online mode (default) it gets a payload only at reveal time, for a live grant, and the vault counts. Blast radius is the grants being revealed while it is compromised, plus its own key until revoked. |
+| Rogue viewer asks for someone else's grant | The vault releases a payload only to the viewer named inside the signed grant, over mTLS, with a per-reveal proof. |
+| Replay of an old token | Grant id, use counter, expiry and nonce, enforced by the vault. |
+| Token re-encrypted to another viewer | The viewer id is inside the **signed** body. |
+| Secret in logs, browser history, referrers | Fragment delivery, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, no secret in any URL, redaction in the viewer's logger. |
+| Crawler or preview bot consumes the grant | Reveal is POST with a per-page nonce. |
+| Sender wants to withdraw | `revoke` on the vault; honoured at the next reveal and pushed to the viewer's revocation list. |
+| Viewer cannot reach the vault | Fails closed: no reveal. Offline mode is a later, opt-in, weaker phase. |
+
+## Design
+
+### Actors and trust
+
+```
+operator (GUI/CLI) --creates grant--> VAULT --emits token--> operator hands token to recipient
+recipient --token + PIN--> VIEWER --mTLS redeem (online mode)--> VAULT
+```
+
+The recipient never reaches the vault. The viewer reaches the vault outbound
+only, over mTLS, so the vault needs no inbound hole toward the DMZ.
+
+### Viewer enrollment
+
+1. First start: the viewer generates its key pair (ML-KEM-768 for receiving
+   tokens, ML-DSA-65 for signing its redeem requests) and prints the
+   **fingerprint**. The private keys never leave it and are stored encrypted
+   under a key supplied by the operator at start (environment secret, file or
+   unseal-style prompt).
+2. The operator registers it in the vault (`v2/third-party/viewers/<name>`)
+   with its public keys and the **fingerprint, which the operator confirms
+   out of band**. The vault pins it. A separate enrollment token (single use,
+   short TTL) authorises the viewer's first mTLS credential.
+3. The viewer pins the vault's grant-signing public key. Rotation of either side
+   is explicit and audited; a grant names the viewer key epoch it was sealed to.
+
+### Token format
+
+`sign-then-encrypt`, with the viewer binding inside the signature:
+
+1. **Body** (CBOR, versioned): `v`, `grant_id`, `viewer_id` + key epoch, `kind`
+   (`static` | `dynamic`), `max_uses`, `not_after`, `created_at`, `nonce`,
+   a **reference** to the item (never the secret in online mode), a display
+   label chosen by the sender.
+2. **Signature**: ML-DSA-65 by the vault over the body. Because the viewer id is
+   inside the signed bytes, a token cannot be re-wrapped for another viewer.
+3. **Encryption**: ML-KEM-768 encapsulation to the viewer key, then AEAD from
+   `bv_crypto`, with the grant id, version and viewer id as AAD.
+
+Size is several KB (an ML-DSA-65 signature alone is 3,309 bytes), so the token
+is offered as a link with the token in the fragment **and** as a downloadable
+`.bvshare` file. The format is versioned from day one; the viewer refuses an
+unknown version.
+
+Online mode (default, Phase 1) carries **no secret** in the token. That is a
+deliberate departure from "the token carries the secret": it is the only way the
+vault can be the authority on counts, revocation, and dynamic minting.
+**Offline mode** (payload inside the token, viewer-enforced counters, static
+only, decided as a second mode on 2026-12-21) is Phase 5. It is opt-in per
+viewer **and** per grant, the creation dialog states that counts and revocation
+are best-effort on a compromised or cloned viewer, and sharing rules may
+forbid it. Online stays the default.
+
+### Lifecycle of a grant
+
+| State | Meaning |
+|---|---|
+| `issued` | token emitted, not yet opened |
+| `activated` | recipient set the PIN; sender is notified |
+| `active` | at least one reveal done, uses left, not expired |
+| `exhausted` / `expired` / `revoked` / `locked` | terminal; the viewer answers `410` for all of them |
+
+Flow at the viewer:
+
+1. Recipient opens the link. The viewer decrypts and verifies the token, and
+   checks viewer id, expiry and its local revocation list. Anything wrong: `410`.
+2. First time: the recipient chooses an **8-digit PIN** (twice). Weak PINs
+   (all one digit, ascending/descending runs, `00000000`) are refused. The viewer
+   stores a memory-hard hash (Argon2id, already in the workspace) with a
+   per-grant salt and a viewer-side pepper. The vault is told `activated`.
+3. Every later visit needs token **and** PIN.
+4. "Reveal" (POST) → the viewer redeems at the vault: the vault checks the grant
+   is live, increments the use counter **atomically**, and returns the payload
+   (or mints a dynamic credential, see below). The viewer shows it once, hides
+   it after a timeout, never persists it, and never logs it.
+5. Use counter reaches `max_uses` or time runs out: terminal. For a dynamic
+   grant the lease is revoked at that point, not only on its own TTL.
+
+### PIN protection
+
+- 5 consecutive failures: exponential delay (30 s doubling, cap 15 min).
+- 10 total failures: the grant becomes `locked`, permanently. The sender must
+  issue a new one. This is the price of an 8-digit secret; the denial of
+  service this allows only affects that one grant.
+- The counter is written and synced **before** the hash comparison, and the
+  vault keeps its own failure count reported by the viewer, so wiping the
+  viewer's disk does not reset the budget.
+- A per-IP limit on the viewer comes on top, never in place of the above.
+- Identical wrong PINs in a row count once (duplicate-guess detection), so a
+  fat-fingered retry is not punished twice.
+
+### Static versus dynamic passwords
+
+| | Static | Dynamic |
+|---|---|---|
+| What is shared | the stored value (a KV field/version or a resource account's secret) | a fresh credential minted at each reveal through the dynamic-secrets framework ([dynamic-secrets.md](dynamic-secrets.md)) |
+| After the grant ends | still valid, forever, until someone rotates it | the lease is revoked; the credential dies with the grant |
+| Warning | creation shows: **"Static passwords stay valid after this share ends and cannot be taken back. Dynamic credentials are safer: they are created for this share and revoked when it ends."** The API requires `acknowledge_static_risk=true`, and the acknowledgement is audited. | none |
+| TTL of the minted credential | n/a | `min(remaining grant time, role max_ttl)` |
+
+The GUI preselects dynamic whenever the item has a dynamic role available, and
+offers a one-click rotation reminder for static shares (rotate the secret after
+the grant ends, tracked as a reminder, not done silently). A sharing rule
+([sharing-rules.md](sharing-rules.md)) may forbid static sharing for a path, or
+cap `max_uses` / TTL below the global limits; those rules bind everyone,
+including the owner, as they do today.
+
+### What can be shared in v1
+
+Two kinds of grant (decided 2026-12-21):
+
+- **`reveal`** (Phases 1 to 4): (a) a KV secret field or version, (b) the
+  account secret of a resource, (c) a dynamic credential from a dynamic-secrets
+  role. The recipient sees the secret.
+- **`connect`** (Phase 6): the recipient opens a **brokered session** to a
+  resource (SSH, RDP, web) through the viewer. The credential is injected
+  server-side and **never reaches the recipient**, the same exposure level as
+  the isolated sessions in [mcp-brokered-sessions.md](mcp-brokered-sessions.md)
+  and [resource-connect.md](resource-connect.md). The grant's limits then count
+  **sessions** (1 to 100) and the expiry also caps session length; revocation
+  or expiry terminates a live session. The viewer needs network reach to the
+  target, so a connect grant also names the egress the viewer may use. A
+  recording is mandatory and stored in the vault. Details are settled in the
+  Phase 6 design pass, because they depend on how Rustion and the existing
+  session broker are reused.
+
+### Authorization
+
+A new ACL capability `share-external` on the item, separate from `share` (which
+shares with identities): an operator able to share with a colleague may not
+publish to the outside. Item locks and sharing rules apply first, exactly as in
+S126. Revoking and listing are never refused by a lock.
+
+### API (all `v2/`)
+
+| Path | Purpose |
+|---|---|
+| `v2/third-party/viewers/<name>` | register, read, rotate, disable a viewer |
+| `v2/third-party/grants` (POST) | create a grant, returns the token **once**; optional `delivery` plan: recipient e-mail and phone, locale, the second-factor channel |
+| `v2/third-party/grants/<id>/resend` | resend the access message or the second factor (capped) |
+| `v2/sys/notifications/rest-channels/<name>` | administer REST delivery endpoints (sudo); secrets write-only |
+| `v2/third-party/grants/<id>` | read state and use count, revoke |
+| `v2/third-party/grants` (LIST) | list by owner / state |
+| `v2/third-party/redeem` | viewer-only (mTLS + signed request): activate, reveal, report failure |
+| `v2/third-party/revocations` | viewer-only: revocation list since a cursor |
+
+The viewer's own HTTP surface is just: `GET /s` (static page), `POST /s/open`,
+`POST /s/pin`, `POST /s/reveal`, `GET /healthz`. Nothing else.
+
+### Storage (persisted formats)
+
+Grant records, viewer records and counters are versioned from the first
+version, under the engine's barrier-encrypted mount storage. Only the grant
+**metadata** is stored; in online mode no payload is stored at all. The viewer
+keeps a small authenticated local store (grant id → PIN hash, failure counter,
+state), written with an fsync and a HMAC so truncation is detected and fails
+closed.
+
+### Delivery: e-mail for the token, SMS/WhatsApp for the second factor
+
+The vault delivers the share itself, over **two different channels**, so that
+one intercepted message is never enough.
+
+| Message | Carries | Channel |
+|---|---|---|
+| **Access message** | the share link (token in the fragment), the `.bvshare` file, the sender's label, the expiry and use limit, the viewer address | **e-mail** |
+| **Second factor** | the **claim code** (6 to 8 digits, generated by the vault, shown to nobody else) | **SMS or WhatsApp**, through a configurable REST call |
+
+The 8-digit PIN stays what it was: chosen by the recipient, never sent by
+anyone. The claim code is the *second factor*: the viewer asks for it before it
+accepts a PIN, so someone who intercepts only the e-mail cannot activate the
+grant. The two messages must go through **different channels**; the vault
+refuses a delivery plan that sends both over e-mail. When the second factor is
+not used, the creation dialog says that the e-mail alone is a bearer.
+
+**Reuse.** E-mail goes through the existing notifications delivery engine and
+the reference `bastion-plugin-email` channel (SMTP or Office 365), see
+[notifications.md](notifications.md). No new mail client. The new piece in that
+engine is a **generic REST channel**.
+
+#### Generic REST channel (configured in the GUI)
+
+The vault ships no SMS or WhatsApp client. An administrator configures one or
+more **REST delivery endpoints** (Settings → Notification channels), and the
+vault makes an outbound call to them with the parameters the provider needs.
+
+| Field | Notes |
+|---|---|
+| Name, kind (`sms`, `whatsapp`, `other`) | what a share picks from a list |
+| URL | HTTPS only; no redirects followed |
+| Method | `POST` (default), `PUT`, `GET` |
+| Headers | values may reference a **barrier-encrypted secret** (API key, bearer token); never shown again after saving |
+| Body template | JSON or form; placeholders below |
+| Success rule | accepted status codes; optional JSON-pointer check on the response |
+| Timeout, retry | short timeout; a bounded retry that sends an **idempotency key**, so a retry cannot double-send a code |
+| Allowed hosts | the administrator's allow-list; the call is refused outside it |
+
+Placeholders: `{{recipient.phone}}`, `{{recipient.email}}`, `{{message}}`
+(already rendered in the recipient's language), `{{code}}`, `{{locale}}`,
+`{{sender.name}}`, `{{grant.label}}`, `{{grant.expires_at}}`, `{{grant.id}}`,
+`{{idempotency_key}}`. A *Send test* button calls the endpoint with a dummy
+code and shows the provider's status, with secrets and the recipient's number
+masked.
+
+Rules for this channel (it is an outbound call made by the vault, so it is also
+an SSRF and a leak surface):
+
+- Destinations are checked after DNS resolution; loopback, link-local and
+  private ranges are refused unless the administrator listed the exact host.
+- The claim code and the headers' secrets are **redacted** from audit, logs and
+  error messages. The audit records "second factor sent through channel X to a
+  number ending in 21", never the code.
+- A response body is read up to a small cap and never echoed to the sender.
+- Resends: the sender may resend up to 3 times per grant; a resend sends the
+  same code, and counts against a per-sender rate limit.
+- Delivery failure never silently downgrades: if the second factor cannot be
+  sent, the grant is created in `issued` state with the failure visible, or not
+  created, as the sender chose; the access e-mail is not sent alone unless the
+  sender explicitly accepts "e-mail only".
+- The provider sees the code and the phone number, never the token, and the
+  GUI says so.
+
+#### Multi-language, well-formed messages
+
+- Templates per **locale** with fallback: the sender picks the recipient's
+  language when creating the share; initial set `pt-BR`, `en`, `es`, and a
+  grant records the locale it was sent in. Missing keys fall back to `en`, then
+  fail the render loudly in tests rather than send a half-translated message.
+- The e-mail is `multipart/alternative`: plain text and HTML, UTF-8, correct
+  `Content-Language`, accessible HTML (semantic structure, real button plus the
+  link in text, sufficient contrast, no images required).
+- All sender-supplied text (label, name, note) is **escaped**; the label cannot
+  inject markup or a second link. A subject never contains the secret, the
+  token or the code. No tracking pixel, no click-tracking redirect.
+- The link is the only active element; the message states the expiry, the use
+  limit and what to do if the recipient did not expect it, and carries the
+  viewer address in text so it can be verified.
+- Operators may override the stock templates per locale (stored in the vault,
+  validated against the placeholder list); the SMS/WhatsApp text is a short
+  template of the same kind with the code and sender only.
+
+### Audit and notification
+
+Vault audit events: `grant.create`, `grant.activate`, `grant.reveal` (with use
+number, viewer, source IP as seen by the viewer), `grant.pin_failure`,
+`grant.lock`, `grant.revoke`, `grant.expire`. No secret, token or PIN is ever
+logged. The viewer queues its events in a durable outbox and delivers them over
+the redeem channel; undelivered events are visible on the viewer's health page.
+The sender is notified (existing notifications engine) on activation, every
+reveal, lock and exhaustion. Delivery events are audited too:
+`grant.deliver` (channel, masked destination, locale, result) and
+`grant.deliver_failed`.
+
+### Viewer container
+
+Follows the pattern of the downloads website: `cmd/bv-share-viewer`,
+[`deploy/share-viewer/`](../deploy/share-viewer), Wolfi base, non-root, no shell,
+no outbound connection except to the configured vault. TLS is mandatory (the
+viewer refuses to start without it). Response headers: `Cache-Control: no-store`,
+`Referrer-Policy: no-referrer`, `X-Robots-Tag: noindex`, strict CSP, no third-party
+assets. The page works without JavaScript except for the fragment handoff and
+the hide-after-timeout.
+
+### GUI
+
+A **Share externally** action on KV secrets and resources, a *Third-party shares*
+page (state, uses left, expiry, revoke) and a viewer registry page. The create
+dialog: limits with the bounds above, the static/dynamic switch with the warning,
+the token as link and file, shown once, the recipient's e-mail, phone and
+language, the second-factor channel picker, and a preview of both messages. The
+REST delivery endpoints are managed under Settings → Notification channels,
+with the *Send test* button.
+
+## Current State
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | This spec, research, roadmap rows | Done |
+| 1 | `bv-engine-third-party`: viewer registry, grant model, token seal/open, redeem with atomic counters, audit, `share-external` capability, API tests (old/malformed tokens, replay, wrong viewer, limits at 1/100 and 1 day/30 days) | Planned (T611) |
+| 2 | `bv-share-viewer` binary + container: enrollment, PIN, lockout, reveal page, hardening headers | Planned (T612) |
+| 3 | Dynamic credentials per reveal, lease revocation at grant end, static-risk warning and acknowledgement, sharing-rule integration | Planned (T613) |
+| 4 | GUI: share dialog, shares page, viewer registry; sender notifications | Planned (T614) |
+| 5 | Offline (sealed) mode, opt-in per viewer and per grant | Planned (T615) |
+| 7 | Delivery: e-mail access message (multi-language templates) and the generic REST channel for the second factor, GUI-configured | Planned (T617, T618) |
+| 6 | `connect` grants: brokered, recorded sessions for outsiders | Planned (T616) |
+
+The optional out-of-band **claim code** ships in Phase 1 (T611): the sender
+chooses it, tells the recipient by another channel, and the viewer requires it
+before it accepts a PIN.
+
+## Decisions (2026-12-21)
+
+1. **Redeem:** online by default, offline as an opt-in second mode (Phase 5).
+2. **Resource:** both `reveal` (v1) and `connect` (Phase 6).
+3. **Claim code:** Phase 1.
+4. **Viewers:** several registered per vault; each grant targets exactly one.
+
+## Release notes for the future implementer
+
+New capability, so `make bump minor` when it ships. Crypto, token format and a
+new authz capability: `make test-release` before release, and `reviewer` on
+Opus. Do not add `[workspace.dependencies]`; declare deps per crate and justify
+each in its manifest.
