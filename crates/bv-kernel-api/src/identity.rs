@@ -220,3 +220,42 @@ pub fn caller_audit_actor(req: &Request) -> String {
     }
     String::new()
 }
+
+/// A human-readable label for who a request acts for, to name them in places
+/// an entity id would be opaque (an SSH certificate's key id, so the target's
+/// sshd log reads `vault-<role>-<requester>`). The login name a user session
+/// carries (`username`, stamped by the auth backends and by FerroGate for the
+/// user bound to a machine session) wins; a machine-only session falls back
+/// to its display name (the SPIFFE id), and no auth yields an empty string.
+/// Labels only: never an authorization input.
+pub fn requester_label(req: &Request) -> String {
+    let Some(auth) = req.auth.as_ref() else {
+        return String::new();
+    };
+    auth.metadata.get("username").filter(|u| !u.is_empty()).cloned().unwrap_or_else(|| auth.display_name.clone())
+}
+
+#[cfg(test)]
+mod requester_label_tests {
+    use super::requester_label;
+    use bv_logical::{Auth, Request};
+
+    fn req(display: &str, username: Option<&str>) -> Request {
+        let mut auth = Auth { display_name: display.into(), ..Default::default() };
+        if let Some(u) = username {
+            auth.metadata.insert("username".into(), u.into());
+        }
+        Request { auth: Some(auth), ..Default::default() }
+    }
+
+    #[test]
+    fn user_login_name_beats_machine_display_name() {
+        assert_eq!(requester_label(&req("ferrogate-spiffe://x/host/1", Some("felipe"))), "felipe");
+    }
+
+    #[test]
+    fn machine_only_falls_back_to_display_name_and_no_auth_is_empty() {
+        assert_eq!(requester_label(&req("ferrogate-spiffe://x/host/1", None)), "ferrogate-spiffe://x/host/1");
+        assert_eq!(requester_label(&Request::default()), "");
+    }
+}

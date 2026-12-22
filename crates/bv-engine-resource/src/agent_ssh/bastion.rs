@@ -135,6 +135,7 @@ pub(crate) async fn resolve_sealed_credential(
                 critical_options,
                 ttl_secs: Some(CERT_VALIDITY_SECS),
                 target_host: Some(target_host),
+                requester: Some(actor),
             };
             let minted = ssh_credentials::mint_brokered_ssh_cert(ctx, ns_prefix, &ssh_mount, &ssh_role, &request)
                 .await

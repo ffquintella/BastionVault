@@ -11,6 +11,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use base64::Engine as _;
 use bv_kernel_api::{
     engines::profile_gate_flag,
+    identity::requester_label,
     mcp_events::{self, AbortCause, AgentAborted, AgentRefused, SshExecEvent},
     mcp_sessions::BrokeredSessionEnv,
     mcp_transcripts::{
@@ -248,6 +249,7 @@ async fn resolve_login(
                 critical_options,
                 ttl_secs: Some(CERT_VALIDITY_SECS),
                 target_host: Some(target_host),
+                requester: Some(actor),
             };
             let minted = ssh_credentials::mint_brokered_ssh_cert(ctx, ns_prefix, &ssh_mount, &ssh_role, &request)
                 .await
@@ -335,7 +337,16 @@ pub(crate) async fn prepare_and_run(
         .await
         .map_err(|error| CallError::Vault { reason: "namespace_unresolvable", error })?;
     let ns_prefix = if ns.is_empty() { String::new() } else { format!("{ns}/") };
-    let actor = gated.binding.operator.as_ref().map(|o| o.username.clone()).unwrap_or_default();
+    // The human behind the pairing; a machine-only session has none, so the
+    // calling token's own label stands in rather than leaving the cert's key
+    // id (and the target's sshd log) unattributed.
+    let actor = gated
+        .binding
+        .operator
+        .as_ref()
+        .map(|o| o.username.clone())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| requester_label(req));
 
     let mut who = req.clone();
     who.body = None;

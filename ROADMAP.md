@@ -924,6 +924,8 @@ Next-up list recorded before the migration, in its order:
 - [ ] T619 Bind the Share Viewer's client certificate to its viewer record, enroll it with a single-use token, and build its image in CI (S128)
   - initiative: Follow-up to T612 in [Third Party Sharing](features/third-party-sharing.md). The third-party engine checks that the redeem's client certificate belongs to the signing viewer (today only the listener-wide `tls_require_and_verify_client_cert` applies), a single-use enrollment token issues the viewer's first mTLS credential (step 2 of "Viewer enrollment"), and CI plus a make target build and publish the `deploy/share-viewer` image. Authn and TLS: `make test-release` before release.
 
+- [x] T620 Name the requester in the key id of the SSH certificates the vault mints for brokered sessions, so the target's sshd log attributes the login to a person (S111, S58, S57)
+  - note: The in-process `ssh/sign` sub-request carried no `auth`, so `{{token_display_name}}` rendered `unknown` (`ID vault-agents-esi-unknown`) and the target saw only the bastion's address. `BrokeredCertRequest.requester` now stamps the operator's login name (the machine's label only when no operator is bound) as the sub-request's display name; no token, policies or metadata ride along. Role templates are unchanged.
 ## [M9] Packaging and distribution
 > outcome: Done when the signed server image, native client installers and the downloads website with a signed manifest are published by release CI.
 

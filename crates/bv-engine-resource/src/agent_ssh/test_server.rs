@@ -198,9 +198,10 @@ impl server::Handler for Handler {
         let options: Vec<String> = cert.critical_options().iter().map(|(k, v)| format!("{k}={v}")).collect();
         let extensions: Vec<&str> = cert.extensions().keys().map(String::as_str).collect();
         self.record(format!(
-            "auth_cert:{user}:options[{}]:extensions[{}]:validity={}",
+            "auth_cert:{user}:options[{}]:extensions[{}]:key_id={}:validity={}",
             options.join(","),
             extensions.join(","),
+            cert.key_id(),
             cert.valid_before().saturating_sub(cert.valid_after())
         ));
         let trusted = self.config.trusted_ca.as_ref().is_some_and(|ca| cert.signature_key() == ca.key_data());

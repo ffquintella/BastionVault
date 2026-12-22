@@ -937,6 +937,11 @@ mod mod_test {
         let cert_line = seen.iter().find(|e| e.starts_with("auth_cert:ops:")).unwrap_or_else(|| panic!("{seen:?}"));
         assert!(cert_line.contains("options[force-command=uptime]"), "{cert_line}");
         assert!(cert_line.contains(":extensions[]:"), "{cert_line}");
+        // Regression: the in-process sign request carried no identity, so the
+        // key id (what the target's sshd logs) read `vault-agent-unknown`.
+        // It must name the requester instead.
+        let key_id = cert_line.split(":key_id=").nth(1).and_then(|r| r.split(":validity=").next()).unwrap();
+        assert_eq!(key_id, "vault-agent-felipe", "the key id must name the requester");
         let validity: u64 = cert_line.rsplit("validity=").next().unwrap().parse().unwrap();
         assert!(validity <= 60 + 30, "validity {validity} s");
         let exec = events(&rig.audit_log, "connect.agent.ssh.exec");

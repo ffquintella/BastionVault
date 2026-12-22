@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use bv_errors::{bv_error_response_status, bv_error_string, RvError};
-use bv_logical::{Operation, Request};
+use bv_logical::{Auth, Operation, Request};
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
@@ -139,6 +139,13 @@ pub struct BrokeredCertRequest<'a> {
     /// a role with `require_target_host` refuses a sign without it and signs
     /// the principal as `<login>@<host>`, any other role ignores it.
     pub target_host: Option<&'a str>,
+    /// Who the certificate is minted for, as a human label (the operator's
+    /// login name). Stamped as the sign request's `auth.display_name`, which
+    /// is what a role's `{{token_display_name}}` key-id template renders, so
+    /// the target's sshd log (`ID vault-<role>-<requester>`) names the
+    /// person. Without it the in-process sign request carries no identity
+    /// and the key id reads `unknown`. Empty or `None` keeps that behaviour.
+    pub requester: Option<&'a str>,
 }
 
 /// An ephemeral key and the certificate the SSH engine signed for it.
@@ -209,6 +216,7 @@ pub async fn mint_brokered_ssh_cert(
     let path = format!("{ns_prefix}{ssh_mount}/sign/{ssh_role}");
     let mut sub = Request::new_write_request(&path, Some(body));
     sub.operation = Operation::Write;
+    sub.auth = requester_auth(request.requester);
     let resp = ctx.router().handle_request(&mut sub).await?.ok_or_else(|| {
         bv_error_response_status!(502, &format!("ssh engine `{path}` returned no response while minting brokered cert"))
     })?;
@@ -224,6 +232,14 @@ pub async fn mint_brokered_ssh_cert(
     let serial = data.get("serial_number").and_then(|v| v.as_str()).unwrap_or_default().to_string();
 
     Ok(MintedSshCert { private_key_openssh, certificate, serial })
+}
+
+/// The identity the sign sub-request carries: display name only. It is a
+/// label for the key id, not a credential, so no token, policies or
+/// metadata ride along and it grants the sub-request nothing.
+fn requester_auth(requester: Option<&str>) -> Option<Auth> {
+    let name = requester.map(str::trim).filter(|n| !n.is_empty())?;
+    Some(Auth { display_name: name.to_string(), ..Default::default() })
 }
 
 /// What a signed certificate actually says, read back from its own bytes
@@ -321,5 +337,19 @@ mod tests {
         assert_eq!((facts.valid_after, facts.valid_before), (1_000, 1_060));
         assert_eq!(facts.critical_options.get("force-command").map(String::as_str), Some("uptime"));
         assert!(facts.extensions.contains_key("permit-pty"));
+    }
+
+    #[test]
+    fn requester_becomes_display_name_only() {
+        let auth = requester_auth(Some("felipe")).expect("auth");
+        assert_eq!(auth.display_name, "felipe");
+        assert!(auth.client_token.is_empty() && auth.policies.is_empty() && auth.metadata.is_empty());
+    }
+
+    #[test]
+    fn blank_or_absent_requester_carries_no_identity() {
+        assert!(requester_auth(None).is_none());
+        assert!(requester_auth(Some("")).is_none());
+        assert!(requester_auth(Some("  ")).is_none());
     }
 }

@@ -2516,6 +2516,7 @@ impl RustionBackendInner {
                                         .ok()
                                         .and_then(|v| v.as_str().map(|s| s.to_string()))
                                         .as_deref(),
+                                    &kernel_api::identity::requester_label(req),
                                 )
                                 .await?;
                             let data = req.data.get_or_insert_with(Map::new);
@@ -2686,11 +2687,16 @@ impl RustionBackendInner {
         principal: Option<&str>,
         exec: Option<&str>,
         target_host: Option<&str>,
+        requester: &str,
     ) -> Result<MintedSshCert, RvError> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-        let mut request =
-            kernel_api::ssh_credentials::BrokeredCertRequest { principal, target_host, ..Default::default() };
+        let mut request = kernel_api::ssh_credentials::BrokeredCertRequest {
+            principal,
+            target_host,
+            requester: Some(requester),
+            ..Default::default()
+        };
         // The exec form: the certificate binds the command as
         // `force-command`, lives at most a minute and carries no extension,
         // as the direct agent path's does (features/mcp-brokered-sessions.md
