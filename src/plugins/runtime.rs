@@ -1180,7 +1180,19 @@ fn plugin_notify_service(
 ) -> Option<(Arc<dyn crate::kernel_api::engines::NotificationSink>, String)> {
     let core = caller.data().core.clone()?;
     let sink = core.notifications()?;
-    Some((sink, caller.data().plugin_name.clone()))
+    // The sink reads an empty author as the server itself (`system`), so a
+    // plugin must never reach it without a name.
+    let plugin_name = caller.data().plugin_name.clone();
+    if !plugin_may_notify(&plugin_name) {
+        return None;
+    }
+    Some((sink, plugin_name))
+}
+
+/// A blank plugin name must never reach the notification sink, which reads
+/// an empty author as the server itself.
+fn plugin_may_notify(plugin_name: &str) -> bool {
+    !plugin_name.trim().is_empty()
 }
 
 async fn notify_send_impl(
@@ -1337,6 +1349,13 @@ fn read_memory_slice(
 mod tests {
     use super::*;
     use crate::plugins::manifest::{Capabilities, RuntimeKind};
+
+    #[test]
+    fn a_blank_plugin_name_cannot_notify_as_the_server() {
+        assert!(!plugin_may_notify(""));
+        assert!(!plugin_may_notify("  \t"));
+        assert!(plugin_may_notify("my-plugin"));
+    }
     use sha2::{Digest, Sha256};
 
     fn manifest_for(bytes: &[u8]) -> PluginManifest {

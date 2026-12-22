@@ -575,6 +575,19 @@ pub fn run() {
             commands::idp::idp_ssh_sign,
             commands::idp::idp_radius_passcode,
             commands::idp::idp_ldap_passcode,
+            // Third Party Sharing (T614): v2-only, root namespace; the
+            // create answer's token passes through once, never stored.
+            commands::third_party::third_party_enable_mount,
+            commands::third_party::third_party_list_viewers,
+            commands::third_party::third_party_read_viewer,
+            commands::third_party::third_party_register_viewer,
+            commands::third_party::third_party_rotate_viewer,
+            commands::third_party::third_party_disable_viewer,
+            commands::third_party::third_party_signing_key,
+            commands::third_party::third_party_list_grants,
+            commands::third_party::third_party_create_grant,
+            commands::third_party::third_party_read_grant,
+            commands::third_party::third_party_revoke_grant,
             // MCP Access: vault-side app registry + local pairing store.
             commands::mcp::mcp_list_apps,
             commands::mcp::mcp_write_app,

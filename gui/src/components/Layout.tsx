@@ -96,6 +96,8 @@ const userNav: NavItem[] = [
   { path: "/secrets", label: "Secrets", requiresMountType: "kv-v2" },
   { path: "/files", label: "Files", requiresMountType: "files" },
   { path: "/sharing", label: "Sharing" },
+  // T614: third-party grants live in the root namespace's third-party/ mount.
+  { path: "/third-party-shares", label: "External shares", rootOnly: true, requiresMountType: "third-party" },
   {
     path: "/pki",
     label: "PKI",
@@ -158,6 +160,8 @@ const adminNav: NavItem[] = [
   // T52: the idp engine is root-namespace only and not a default mount, so
   // the link is not mount-gated: the page itself offers to enable it.
   { path: "/identity-provider", label: "Identity Provider", rootOnly: true },
+  // T614: like idp, root-only and not mount-gated: the page offers to enable it.
+  { path: "/third-party-viewers", label: "Share viewers", rootOnly: true },
   { path: "/mcp-apps", label: "MCP Apps" },
   { path: "/groups", label: "Identity Groups" },
   { path: "/asset-groups", label: "Asset Groups" },

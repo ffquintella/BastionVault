@@ -355,7 +355,7 @@ with the *Send test* button.
 | 1 | `bv-engine-third-party`: viewer registry, grant model, token seal/open, redeem with atomic counters, audit, `share-external` capability, API tests (old/malformed tokens, replay, wrong viewer, limits at 1/100 and 1 day/30 days) | Done (T611) |
 | 2 | `bv-share-viewer` binary + container: enrollment, PIN, lockout, reveal page, hardening headers | Done (T612); image not yet built in CI |
 | 3 | Dynamic credentials per reveal, lease revocation at grant end, static-risk warning and acknowledgement, sharing-rule integration | Done (T613) |
-| 4 | GUI: share dialog, shares page, viewer registry; sender notifications | Planned (T614) |
+| 4 | GUI: share dialog, shares page, viewer registry; sender notifications | Done (T614) |
 | 5 | Offline (sealed) mode, opt-in per viewer and per grant | Planned (T615) |
 | 7 | Delivery: e-mail access message (multi-language templates) and the generic REST channel for the second factor, GUI-configured | Planned (T617, T618) |
 | 6 | `connect` grants: brokered, recorded sessions for outsiders | Planned (T616) |
@@ -462,7 +462,7 @@ each the stricter reading:
   `grant.create` and recorded only for static grants.
 - **Sharing rules:** `deny_external_static` and `max_external_uses`
   (`sharing-rules.md`), rule version 2.
-- **Not yet:** the GUI (T614); no sweeper ends a grant at its expiry, so
+- **Not yet:** no sweeper ends a grant at its expiry, so
   until a request touches the grant its last credential ends by its own TTL,
   which is cut to the same moment. Lease revokes (the superseded
   credential's at a reveal, every outstanding one at a revoke) still run
@@ -470,6 +470,64 @@ each the stricter reading:
   mount's other writes; a mint no longer does. A credential minted by a
   node that stopped before recording it is not on the grant: it ends at its
   TTL, or when the third-party mount is disabled.
+
+### Phase 4 as built (T614)
+
+The GUI and the sender notifications; the notification shape is in
+`docs/api.md` ("Third Party Sharing", "Sender notifications"). Choices made
+where this spec left room:
+
+- **Notifications** come from the engine through the existing
+  `NotificationSink` contract (no `bv-kernel-api` change), with an empty
+  author, which the notifications engine now records as `source`
+  `system` (no plugin rate limit). The plugin runtime refuses an empty
+  plugin name, so no plugin can send as the server.
+
+- **Who is told:** the creator, in the in-app inbox only, and only when
+  `created_by` is an identity entity: the root token's or another
+  entity-less token's display name is an inbox other operators share.
+  Delivery runs after the redeem's lock is released, best-effort, and a
+  failure is logged (grant id and event only).
+
+- **When:** activation, each reveal, the last reveal as one "used up"
+  notice (it reminds a static sender to rotate), and a lock, including the
+  lock a wrong claim code causes on a request that fails. A reveal given
+  back because its audit failed sends nothing. Expiry, revoke and an
+  ordinary wrong PIN send nothing.
+
+- **List:** `LIST grants` adds `created_by`, `created_at` and `item_path`
+  to `key_info` (additive), so the shares page filters by owner and state
+  in the client. Records are unchanged.
+
+- **Share dialog:** on a KV secret (Secrets, root namespace) and on each
+  dynamic-secrets role (Secrets → Dynamic). Uses 1–100 (default 1),
+  lifetime in minutes, hours or days up to 30 days (default 1 day), field
+  and kv-v2 version, label, optional claim code. A static share shows the
+  engine's warning and needs the acknowledgement; a KV secret may instead
+  be shared as a dynamic credential from any role the caller can list.
+
+- **Token hand-over:** shown once, as `https://<viewer>/s#<token>`, as
+  text to copy and as a `.bvshare` file; kept only in the dialog's state,
+  never in storage or logs. The dialog asks before closing while the
+  token was neither copied nor downloaded. The vault does not store a
+  viewer's public address, so the dialog asks for it and remembers it per
+  viewer in the browser's local storage (not a secret).
+
+- **Pages:** *External shares* (`/third-party-shares`, Workspace, shown
+  when the `third-party` mount is visible to the caller): owner and state
+  filters, uses left, expiry, revoke, detail with the dynamic leases; a
+  notification opens it at `?grant=<id>`. *Share viewers*
+  (`/third-party-viewers`, Admin): enable the mount, the signing key for
+  the viewers' configuration, register (paste `viewer-public.json`, an
+  out-of-band fingerprint confirmation is required), view, rotate, and
+  disable by typing the name. Both are root-namespace only.
+
+- **Not yet:** resources and files have no "Share externally": the engine
+  shares KV secrets and dynamic roles only, and resource secrets need a new
+  item type and token field. No e-mail or second-factor delivery (T617,
+  T618): the dialog only hands the token over, with a place reserved for
+  a delivery section. External notification channels for these notices
+  are not offered.
 
 ### Phase 2 as built (T612)
 

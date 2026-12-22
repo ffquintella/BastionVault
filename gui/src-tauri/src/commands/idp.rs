@@ -146,7 +146,8 @@ impl IdpIdentityState {
 /// One caller-supplied path segment. The engine validates names itself; this
 /// only guarantees the value stays inside the segment the template gives it
 /// (no `/`, no `.`/`..`, nothing a URL or the router would reinterpret).
-fn segment(what: &str, value: &str) -> Result<String, CommandError> {
+/// Shared with the other root-namespace `/v2` engines (`third_party.rs`).
+pub(crate) fn segment(what: &str, value: &str) -> Result<String, CommandError> {
     let bad = value.is_empty()
         || value.len() > MAX_SEGMENT_LEN
         || value == "."

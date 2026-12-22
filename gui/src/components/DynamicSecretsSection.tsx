@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { Badge, Button, Card, EmptyState } from "./ui";
 import { DynamicCredsModal } from "./DynamicCredsModal";
+import { ShareExternallyModal } from "./ShareExternallyModal";
+import { roleCredsPath } from "../lib/thirdParty";
+import { useNamespaceStore } from "../stores/namespaceStore";
 import * as api from "../lib/api";
 import { extractError, isPermissionDenied } from "../lib/error";
 
@@ -26,6 +29,9 @@ export function DynamicSecretsSection() {
   const [error, setError] = useState<string | null>(null);
   const [roles, setRoles] = useState<Record<string, Roles>>({});
   const [generating, setGenerating] = useState<{ mount: string; role: string } | null>(null);
+  // T614: a third-party share mints from the role at each reveal; root namespace only.
+  const [sharing, setSharing] = useState<string | null>(null);
+  const isRoot = useNamespaceStore((s) => s.active) === "";
 
   useEffect(() => {
     let cancelled = false;
@@ -114,9 +120,20 @@ export function DynamicSecretsSection() {
                       className="flex items-center justify-between gap-3 rounded-md border border-[var(--color-border)] px-3 py-2 text-sm"
                     >
                       <span className="font-mono truncate min-w-0" title={role}>{role}</span>
-                      <Button size="sm" onClick={() => setGenerating({ mount: m.path, role })}>
-                        Generate credential
-                      </Button>
+                      <div className="flex gap-2 shrink-0">
+                        {isRoot && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => setSharing(roleCredsPath(m.path, role))}
+                          >
+                            Share externally
+                          </Button>
+                        )}
+                        <Button size="sm" onClick={() => setGenerating({ mount: m.path, role })}>
+                          Generate credential
+                        </Button>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -125,6 +142,9 @@ export function DynamicSecretsSection() {
           );
         })}
       </div>
+      {sharing && (
+        <ShareExternallyModal target={{ kind: "dynamic", path: sharing }} onClose={() => setSharing(null)} />
+      )}
       {generating && (
         <DynamicCredsModal
           mount={generating.mount}

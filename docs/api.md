@@ -3722,8 +3722,8 @@ POST   /v2/idp/ldap/passcode/{environment}    # {"ttl"}  (self-service)
 
 ### Third Party Sharing (`v2` only, root namespace)
 
-Phases 1 and 3 of [`features/third-party-sharing.md`](../features/third-party-sharing.md)
-(T611, T613): publish one KV secret, or a credential minted per reveal from a
+Phases 1, 3 and 4 of [`features/third-party-sharing.md`](../features/third-party-sharing.md)
+(T611, T613, T614): publish one KV secret, or a credential minted per reveal from a
 dynamic-secrets role, to a person outside the vault through a registered
 Share Viewer, under a grant with a use limit and an expiry. Not mounted by
 default; enable it once in the root namespace:
@@ -3746,7 +3746,7 @@ GET    /v2/third-party/viewers/{name}
 POST   /v2/third-party/viewers/{name}/rotate         # new keys + fingerprint; epoch + 1
 POST   /v2/third-party/viewers/{name}/disable
 GET    /v2/third-party/signing-key                   # the vault's ML-DSA-65 grant-signing public key
-LIST   /v2/third-party/grants                        # keys + key_info {viewer, kind, state, uses, max_uses, not_after, label}
+LIST   /v2/third-party/grants                        # keys + key_info {viewer, kind, state, uses, max_uses, not_after, label, created_by, created_at, item_path}
 POST   /v2/third-party/grants                        # create; returns the token once
 GET    /v2/third-party/grants/{id}
 DELETE /v2/third-party/grants/{id}                   # revoke
@@ -3871,6 +3871,24 @@ POST   /v2/third-party/revocations                   # viewer only, no vault tok
   page.
 - **Revoke** is never refused by an item lock or a sharing rule; revoking a
   grant that already ended returns it unchanged.
+- **Listing** (T614): `key_info` also carries `created_by` (the creator's
+  entity id, else its display name), `created_at` and `item_path`, so a
+  client can filter by owner and state; older servers omit them. A policy
+  that grants `list` on `third-party/grants` without `read` now sees every
+  grant's `item_path` and creator entity id.
+- **Sender notifications** (T614): the grant's creator is told in the
+  in-app notifications inbox (`v2/notifications/inbox`) when the share is
+  activated, at each reveal, when it is used up (the last reveal, one
+  notice instead of two) and when it is locked. They come from the server
+  (`source` `system`), carry `action_url` `/third-party-shares?grant=<id>`
+  and `metadata` (`origin` `third-party`, `event`
+  `activated`|`revealed`|`exhausted`|`locked`, `grant_id`, `viewer`,
+  `kind`, `item_path`, `uses`, `max_uses`, `not_after`); the body names
+  the recipient's address as the viewer reported it, when it is a plain IP
+  address. Never the secret, the token, a PIN or a claim code. Only a creator with an identity entity is
+  notified (root and other entity-less tokens are not). A reveal that is
+  taken back (its audit failed) sends nothing; delivery is best-effort and
+  a failure is logged, never fails the redeem.
 - **Claim code** hashing (Argon2id, 19 MiB) runs only after the caller is
   authorized, so a caller without `share-external` cannot make the vault
   spend it.

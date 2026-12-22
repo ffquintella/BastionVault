@@ -26,6 +26,7 @@ import {
 } from "../components/ui";
 import { SecretsTree, TagEditor, OwnerIcon, ShareIcon, type LeafMeta } from "../components/SecretsTree";
 import { DynamicSecretsSection } from "../components/DynamicSecretsSection";
+import { ShareExternallyModal, type ShareTarget } from "../components/ShareExternallyModal";
 import { TransferToNamespaceModal } from "../components/TransferToNamespaceModal";
 import * as api from "../lib/api";
 import { extractError } from "../lib/error";
@@ -85,6 +86,8 @@ export function SecretsPage() {
   // the rest of the detail view, and so the shares-subsection can
   // show a stable target even if the user navigates away.
   const [shareTarget, setShareTarget] = useState<string | null>(null);
+  // T614: a third-party share of the selected secret (root namespace only).
+  const [externalShare, setExternalShare] = useState<ShareTarget | null>(null);
 
   // Copy / Move to another namespace. The target keeps the mount and the
   // secret's own name exactly as the transfer API takes them (the mount path
@@ -1056,6 +1059,23 @@ export function SecretsPage() {
                       >
                         Share
                       </Button>
+                      {activeNamespace === "" && selectedKey && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          title="Publish this secret to someone outside the vault through a Share Viewer"
+                          onClick={() =>
+                            setExternalShare({
+                              kind: "kv",
+                              path: secretOwnPath(selectedKey),
+                              fields: Object.keys(secretData).sort(),
+                              versioned: mountType === "kv-v2",
+                            })
+                          }
+                        >
+                          Share externally
+                        </Button>
+                      )}
                       <Button
                         size="sm"
                         variant="secondary"
@@ -1200,6 +1220,9 @@ export function SecretsPage() {
             />
           )}
         </Modal>
+        {externalShare && (
+          <ShareExternallyModal target={externalShare} onClose={() => setExternalShare(null)} />
+        )}
       </div>
     </Layout>
   );

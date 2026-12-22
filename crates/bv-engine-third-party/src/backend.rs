@@ -24,6 +24,7 @@ use crate::{
     logical::{Backend, Field, FieldType, LogicalBackend, Operation, Path, PathOperation, Request, Response},
     model::{parse_ttl, GrantKind, GrantRecord, ItemRef, ItemType, LeaseState, ViewerRecord, MAX_FAILURES},
     new_fields, new_fields_internal, new_logical_backend, new_logical_backend_internal, new_path, new_path_internal,
+    notice::SenderNotice,
     service::{AuditSink, DynamicSource, ItemSource, NewGrant, Service, ShareAuthorizer, STATIC_RISK_WARNING},
     viewer_request, THIRD_PARTY_LOGICAL_TYPE,
 };
@@ -613,6 +614,11 @@ impl ThirdPartyBackendInner {
                 m.insert("max_uses".into(), json!(g.max_uses));
                 m.insert("not_after".into(), json!(g.not_after));
                 m.insert("label".into(), json!(g.label));
+                // T614: the GUI lists by sender and shows what is shared
+                // without reading every grant.
+                m.insert("created_by".into(), json!(g.created_by));
+                m.insert("created_at".into(), json!(g.created_at));
+                m.insert("item_path".into(), json!(g.item.path));
                 info.insert(id.clone(), Value::Object(m));
             }
         }
@@ -719,8 +725,58 @@ impl ThirdPartyBackendInner {
         let svc = self.guard(req).await?;
         let (bytes, signature) = Self::signed_request(req)?;
         let audit = self.audit(req);
-        let out = svc.redeem(&bytes, &signature, &self.items(), &audit, now_secs()?).await?;
-        Ok(Some(Response::data_response(Some(out))))
+        let out = svc.redeem(&bytes, &signature, &self.items(), &audit, now_secs()?).await;
+        // A failed redeem can still have locked its grant: deliver either way.
+        self.deliver_notices(svc.take_notices()).await;
+        Ok(Some(Response::data_response(Some(out?))))
+    }
+
+    /// Each notice to its grant's sender, in the sender's own inbox (T614).
+    /// Best-effort: a failure is logged and the request stands.
+    async fn deliver_notices(&self, notices: Vec<SenderNotice>) {
+        if notices.is_empty() {
+            return;
+        }
+        let Some(sink) = self.core.notifications() else {
+            log::debug!("third-party: no notification sink; {} sender notice(s) not sent", notices.len());
+            return;
+        };
+        for notice in notices {
+            if !self.sender_has_inbox(&notice).await {
+                continue;
+            }
+            // An empty author is the server itself, never a plugin.
+            if let Err(e) = sink.send_from_plugin("", notice.to_notification(), "").await {
+                log::warn!(
+                    "grant {}: the {} notice to its sender was not delivered ({e})",
+                    notice.grant_id,
+                    notice.event.as_str()
+                );
+            }
+        }
+    }
+
+    /// Only a sender who is an identity entity has an inbox of their own.
+    /// `created_by` falls back to a display name (`root`, `token`) that many
+    /// tokens share, and a notice there would reach all of them.
+    async fn sender_has_inbox(&self, notice: &SenderNotice) -> bool {
+        let Some(identity) = self.core.identity() else {
+            return false;
+        };
+        if notice.sender.is_empty() {
+            return false;
+        }
+        match identity.entity_profile(&notice.sender).await {
+            Ok(Some(_)) => true,
+            Ok(None) => {
+                log::debug!("grant {}: its sender is not an identity entity; no notice", notice.grant_id);
+                false
+            }
+            Err(e) => {
+                log::warn!("grant {}: could not resolve its sender for a notice ({e})", notice.grant_id);
+                false
+            }
+        }
     }
 
     pub async fn handle_revocations(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {

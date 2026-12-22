@@ -30,6 +30,7 @@ use crate::{
         RevocationEntry, RevocationReason, SigningKeyRecord, ViewerRecord, GRANT_PREFIX, MAX_FAILURES, RECORD_VERSION,
         REPLAY_PREFIX, REQUEST_SKEW_SECS, REVOCATION_PREFIX, SIGNING_KEY, VIEWER_PREFIX,
     },
+    notice::{NoticeQueue, SenderEvent, SenderNotice},
     storage::{Storage, StorageEntry},
     token::{self, TokenBody, TOKEN_FORMAT_V1},
     viewer_request::{self, ViewerAction, ViewerRequest},
@@ -111,6 +112,9 @@ pub struct NewGrant {
 pub struct Service {
     storage: Arc<dyn Storage>,
     dynamic: Option<Arc<dyn DynamicSource>>,
+    /// The sender notices this request produced (T614), for the backend to
+    /// deliver once the request is done; see `notice.rs`.
+    notices: NoticeQueue,
 }
 
 fn dynamic_unavailable() -> RvError {
@@ -216,7 +220,18 @@ pub fn grant_fields(grant: &GrantRecord) -> Map<String, Value> {
 #[maybe_async::maybe_async]
 impl Service {
     pub fn new(storage: Arc<dyn Storage>) -> Self {
-        Self { storage, dynamic: None }
+        Self { storage, dynamic: None, notices: NoticeQueue::default() }
+    }
+
+    /// The notices queued so far for grants' senders, handed over once.
+    pub fn take_notices(&self) -> Vec<SenderNotice> {
+        self.notices.take()
+    }
+
+    /// A reveal that stands: `Exhausted` when it used the last use.
+    fn notice_reveal(&self, grant: &GrantRecord, req: &ViewerRequest) {
+        let event = if grant.state == GrantState::Exhausted { SenderEvent::Exhausted } else { SenderEvent::Revealed };
+        self.notices.push(SenderNotice::new(event, grant, req.client_addr.as_deref()));
     }
 
     /// Serve dynamic grants through `source`. Without one, creating or
@@ -933,6 +948,7 @@ impl Service {
         grant.state = GrantState::Activated;
         grant.activated_at = Some(now);
         self.put(&grant_key(&grant.id), &grant).await?;
+        self.notices.push(SenderNotice::new(SenderEvent::Activated, &grant, req.client_addr.as_deref()));
         audit.record("grant.activate", grant_fields(&grant)).await?;
         Ok(Self::state_map(&grant))
     }
@@ -977,6 +993,7 @@ impl Service {
             }
             return Err(e);
         }
+        self.notice_reveal(&grant, req);
         let mut out = Self::state_map(&grant);
         out.insert("payload".into(), Value::Object(payload));
         Ok(out)
@@ -1120,6 +1137,7 @@ impl Service {
             self.take_back_reveal(&mut grant, before, now).await;
             return Err(e);
         }
+        self.notice_reveal(&grant, req);
         let mut out = Self::state_map(&grant);
         out.insert("payload".into(), Value::Object(credential.take_data()));
         out.insert("credential_expires_at".into(), json!(lease.expires_at));
@@ -1186,6 +1204,9 @@ impl Service {
             events = self.end_leases(&mut grant, now).await;
         }
         self.put(&grant_key(&grant.id), &grant).await?;
+        if locked {
+            self.notices.push(SenderNotice::new(SenderEvent::Locked, &grant, None));
+        }
         let mut fields = grant_fields(&grant);
         fields.insert("factor".into(), json!(factor));
         fields.insert("failures".into(), json!(grant.failures));

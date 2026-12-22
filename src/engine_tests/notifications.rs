@@ -128,6 +128,48 @@ mod notifications_tests {
         assert_eq!(items.len(), 0);
     }
 
+    /// T614: through the kernel sink, an empty author is the server itself
+    /// (`system`) and a named one stays a plugin's (`plugin:<name>`), so the
+    /// new branch cannot relabel a plugin's notice. A body needs no `id`.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn the_sink_sends_as_the_server_only_with_an_empty_author() {
+        let (_bvault, core, root) = new_unseal_test_bastion_vault("notif_sink_author").await;
+        test_mount_auth_api(&core, &root, "userpass", "pass").await;
+        test_write_api(&core, &root, "auth/pass/users/carol", true, obj(json!({ "password": "123qwe!@#", "ttl": 0 })))
+            .await
+            .unwrap();
+        let login = test_write_api(&core, "", "auth/pass/login/carol", true, obj(json!({ "password": "123qwe!@#" })))
+            .await
+            .unwrap()
+            .unwrap();
+        let carol_token = login.auth.unwrap().client_token;
+
+        let sink = core.notifications().expect("the notifications module is mounted");
+        let body = |title: &str| {
+            json!({
+                "title": title,
+                "body": "b",
+                "severity": "loud",
+                "target": { "kind": "username", "name": "carol" },
+                "channels": []
+            })
+        };
+        sink.send_from_plugin("", body("from the server"), "").await.unwrap();
+        sink.send_from_plugin("acme", body("from a plugin"), "").await.unwrap();
+        assert!(sink.send_from_plugin("", json!("not an object"), "").await.is_err());
+
+        let inbox = test_read_api(&core, &carol_token, "notifications/inbox", true).await.unwrap().unwrap();
+        let items = inbox.data.unwrap().get("notifications").unwrap().as_array().unwrap().clone();
+        let source_of = |title: &str| {
+            let item = items.iter().find(|n| n["title"] == title).unwrap_or_else(|| panic!("no notice {title}"));
+            assert_eq!(item["severity"], "info", "an unknown severity is read as info");
+            item["source"].as_str().unwrap().to_string()
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(source_of("from the server"), "system");
+        assert_eq!(source_of("from a plugin"), "plugin:acme");
+    }
+
     /// Helper: issue a DELETE against the inbox dismiss route (the
     /// generic test helpers only cover read/write/list).
     async fn dismiss(

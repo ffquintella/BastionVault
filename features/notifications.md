@@ -175,6 +175,11 @@ instead of surfacing later as a delivery failure. See the plugin README.
 - **Blast radius:** plugin sends are audited (no body) and per-plugin
   rate-limited; channel/notify capabilities obey the widening guard + the
   ABI-minor gate (old hosts reject `1.2` cleanly).
+- **Server-originated (T614):** a built-in engine sends through the
+  `NotificationSink` kernel contract with an empty author; the notice is
+  recorded with `source` `system` and skips the plugin rate limit. The
+  plugin runtime refuses an empty plugin name, so no plugin can send as the
+  server. The third-party engine uses this for its sender notices.
 - **Egress:** the email plugin uses process-runtime OS networking
   (documented trust, like the postgres reference plugin); WASM channel
   plugins needing HTTP go through the admin-granted `bv.net_http`.

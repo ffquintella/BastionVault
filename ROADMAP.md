@@ -911,7 +911,7 @@ Next-up list recorded before the migration, in its order:
   - initiative: Phase 2 of [Third Party Sharing](features/third-party-sharing.md). `crates/bv-share-viewer` + `deploy/share-viewer/` (binary and Containerfile): key generation and fingerprint, an encrypted keystore and an authenticated local store, signed redeem over TLS 1.3 with `X25519MLKEM768` that presents the viewer's client certificate, 8-digit PIN with Argon2id and a durable failure counter (5 failures delay, 10 lock), POST-only reveal behind a single-use nonce, uniform `410`. The vault-side certificate binding, the enrollment token and the CI image build are T619.
 - [x] T613 Share static or dynamic passwords, mint dynamic credentials per reveal, and warn that static ones are less safe (S128, S13, S126)
   - initiative: Phase 3 of [Third Party Sharing](features/third-party-sharing.md). Static sharing needs `acknowledge_static_risk`; dynamic leases are revoked when the grant ends; sharing rules may forbid static or cap the limits.
-- [ ] T614 Add the external-share dialog, shares page and viewer registry to the GUI, with sender notifications (S128)
+- [x] T614 Add the external-share dialog, shares page and viewer registry to the GUI, with sender notifications (S128)
   - initiative: Phase 4 of [Third Party Sharing](features/third-party-sharing.md). Token shown once as link and `.bvshare` file.
 - [ ] T615 Add an opt-in offline mode where the token carries a static secret and the viewer enforces the limits (S128)
   - initiative: Phase 5 of [Third Party Sharing](features/third-party-sharing.md). Per viewer and per grant, weaker guarantees stated at creation, forbiddable by a sharing rule.

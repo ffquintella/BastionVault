@@ -34,6 +34,8 @@ const UsersPage = lazyPage(() => import("./routes/UsersPage"), "UsersPage");
 const AppRolePage = lazyPage(() => import("./routes/AppRolePage"), "AppRolePage");
 const FerroGatePage = lazyPage(() => import("./routes/FerroGatePage"), "FerroGatePage");
 const IdentityProviderPage = lazyPage(() => import("./routes/IdentityProviderPage"), "IdentityProviderPage");
+const ThirdPartySharesPage = lazyPage(() => import("./routes/ThirdPartySharesPage"), "ThirdPartySharesPage");
+const ThirdPartyViewersPage = lazyPage(() => import("./routes/ThirdPartyViewersPage"), "ThirdPartyViewersPage");
 const McpAppsPage = lazyPage(() => import("./routes/McpAppsPage"), "McpAppsPage");
 const AiAssistantsPage = lazyPage(() => import("./routes/AiAssistantsPage"), "AiAssistantsPage");
 const GroupsPage = lazyPage(() => import("./routes/GroupsPage"), "GroupsPage");
@@ -159,6 +161,14 @@ export default function App() {
             <Route
               path="/identity-provider"
               element={<ProtectedRoute><IdentityProviderPage /></ProtectedRoute>}
+            />
+            <Route
+              path="/third-party-shares"
+              element={<ProtectedRoute><ThirdPartySharesPage /></ProtectedRoute>}
+            />
+            <Route
+              path="/third-party-viewers"
+              element={<ProtectedRoute><ThirdPartyViewersPage /></ProtectedRoute>}
             />
             <Route
               path="/mcp-apps"

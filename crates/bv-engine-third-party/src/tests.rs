@@ -23,6 +23,7 @@ use crate::{
     },
     keys::viewer_fingerprint,
     model::{GrantKind, GrantRecord, GrantState, ItemRef, ItemType, LeaseState, GRANT_PREFIX, REVOCATION_PREFIX},
+    notice::SenderEvent,
     service::{AuditSink, DynamicSource, ItemSource, NewGrant, Service, ShareAuthorizer, STATIC_RISK_WARNING},
     storage::{Storage, StorageEntry},
     token::{self, TokenBody, ViewerIdentity},
@@ -1340,4 +1341,96 @@ async fn a_static_reveal_that_cannot_be_audited_is_not_counted() {
     *f.audit.fail_on.lock().unwrap() = None;
     let out = f.act(ViewerAction::Reveal, &body).await.unwrap();
     assert_eq!((out["state"].clone(), out["payload"]["password"].clone()), (json!("exhausted"), json!(SECRET)));
+}
+
+// ── Sender notices (T614) ────────────────────────────────────────────
+
+impl Fx {
+    fn notices(&self) -> Vec<(SenderEvent, u32)> {
+        self.svc.take_notices().into_iter().map(|n| (n.event, n.uses)).collect()
+    }
+}
+
+#[tokio::test]
+async fn the_sender_hears_of_the_activation_each_reveal_and_the_last_one() {
+    let f = fx().await;
+    let (g, text) = f.create(NewGrant { max_uses: Some(2), ..new_grant("acme-viewer") }).await.unwrap();
+    assert!(f.svc.take_notices().is_empty(), "creating a grant notifies nobody");
+    let body = f.open(&text, &f.viewer).await.unwrap();
+
+    f.act(ViewerAction::Activate, &body).await.unwrap();
+    let activated = f.svc.take_notices();
+    assert_eq!(activated.len(), 1);
+    assert_eq!((activated[0].event, activated[0].sender.as_str()), (SenderEvent::Activated, "entity-1"));
+    assert_eq!(
+        (activated[0].grant_id.as_str(), activated[0].client_addr.as_deref()),
+        (g.id.as_str(), Some("203.0.113.7"))
+    );
+
+    f.act(ViewerAction::Reveal, &body).await.unwrap();
+    assert_eq!(f.notices(), [(SenderEvent::Revealed, 1)]);
+    let last = f.act(ViewerAction::Reveal, &body).await.unwrap();
+    assert_eq!(last["state"], "exhausted");
+    let exhausted = f.svc.take_notices();
+    assert_eq!(exhausted.iter().map(|n| (n.event, n.uses)).collect::<Vec<_>>(), [(SenderEvent::Exhausted, 2)]);
+
+    // A refused reveal of the ended grant tells the sender nothing more, and
+    // no notice ever carries the secret or the token.
+    assert_eq!(status(f.act(ViewerAction::Reveal, &body).await.unwrap_err()), 410);
+    assert!(f.svc.take_notices().is_empty());
+    let rendered = serde_json::to_string(&exhausted[0].to_notification()).unwrap();
+    assert!(!rendered.contains(SECRET) && !rendered.contains(&text) && !rendered.contains(&body.nonce));
+}
+
+#[tokio::test]
+async fn a_lock_is_noticed_once_and_an_ordinary_failure_is_not() {
+    let f = fx().await;
+    let (_, text) = f.create(new_grant("acme-viewer")).await.unwrap();
+    let body = f.open(&text, &f.viewer).await.unwrap();
+    f.act(ViewerAction::Activate, &body).await.unwrap();
+    f.svc.take_notices();
+
+    for _ in 1..=9 {
+        f.act(ViewerAction::ReportFailure, &body).await.unwrap();
+    }
+    assert!(f.svc.take_notices().is_empty(), "failures below the lock are audited, not notified");
+    f.act(ViewerAction::ReportFailure, &body).await.unwrap();
+    assert_eq!(f.notices(), [(SenderEvent::Locked, 0)]);
+    assert_eq!(status(f.act(ViewerAction::ReportFailure, &body).await.unwrap_err()), 410);
+    assert!(f.svc.take_notices().is_empty(), "a locked grant is noticed once");
+}
+
+#[tokio::test]
+async fn a_lock_by_claim_code_failures_is_noticed_although_the_request_fails() {
+    let f = fx().await;
+    let input = NewGrant { claim_code: Some(Zeroizing::new("correct horse".into())), ..new_grant("acme-viewer") };
+    let (_, text) = f.create(input).await.unwrap();
+    let body = f.open(&text, &f.viewer).await.unwrap();
+    for _ in 1..=10 {
+        let signed = f.request_with(&f.viewer, ViewerAction::Activate, Some(&body), Some("wrong guess"), None, NOW);
+        assert!(f.redeem(&signed, NOW).await.is_err());
+    }
+    assert_eq!(f.notices(), [(SenderEvent::Locked, 0)], "never an activation");
+}
+
+#[tokio::test]
+async fn a_reveal_that_is_taken_back_is_not_noticed() {
+    let f = fx().await;
+    let (_, text) = f.create(NewGrant { max_uses: Some(2), ..new_grant("acme-viewer") }).await.unwrap();
+    let body = f.open(&text, &f.viewer).await.unwrap();
+    f.act(ViewerAction::Activate, &body).await.unwrap();
+    f.svc.take_notices();
+    *f.audit.fail_on.lock().unwrap() = Some("grant.reveal");
+    assert_eq!(status(f.act(ViewerAction::Reveal, &body).await.unwrap_err()), 500);
+    assert!(f.svc.take_notices().is_empty(), "static: the use was given back");
+
+    *f.audit.fail_on.lock().unwrap() = None;
+    let (_, body) = f.dynamic(1, 3600).await;
+    f.svc.take_notices();
+    *f.audit.fail_on.lock().unwrap() = Some("grant.reveal");
+    assert_eq!(status(f.act(ViewerAction::Reveal, &body).await.unwrap_err()), 500);
+    assert!(f.svc.take_notices().is_empty(), "dynamic: the credential was revoked");
+    *f.audit.fail_on.lock().unwrap() = None;
+    f.act(ViewerAction::Reveal, &body).await.unwrap();
+    assert_eq!(f.notices(), [(SenderEvent::Exhausted, 1)]);
 }

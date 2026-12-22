@@ -154,6 +154,7 @@ pub mod sso_admin;
 /// The SSO second factor's `v2/mfa/*` steps (T590).
 pub mod sso_mfa;
 pub mod system;
+pub mod third_party;
 pub mod totp;
 pub mod users;
 pub mod vaults;

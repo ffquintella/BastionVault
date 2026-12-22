@@ -19,7 +19,7 @@ mod third_party_tests {
             token::{self, TokenBody, ViewerIdentity},
             viewer_request::{self, ViewerAction, ViewerRequest, VIEWER_REQUEST_V1},
         },
-        test_utils::{new_unseal_test_bastion_vault, test_mount_api, test_write_api},
+        test_utils::{new_unseal_test_bastion_vault, test_mount_api, test_mount_auth_api, test_write_api},
     };
 
     async fn call(
@@ -258,5 +258,94 @@ mod third_party_tests {
         assert_eq!(stored["state"], "issued");
         let out = data(v2(ctx, "", Operation::Write, "third-party/redeem", Some(activate(3))).await);
         assert_eq!(out["state"], "activated");
+    }
+    /// T614: a grant's sender hears of its activation, each reveal and the
+    /// last one in their own inbox, from the system, without the secret or
+    /// the token. A grant created by a token with no entity notifies nobody:
+    /// `root` is a display name every root token shares, not an inbox.
+    #[maybe_async::test(feature = "sync_handler", async(all(not(feature = "sync_handler")), tokio::test))]
+    async fn the_sender_is_notified_in_their_own_inbox() {
+        let (_bvault, core, root) = new_unseal_test_bastion_vault("third_party_sender_notices").await;
+        let ctx: &dyn VaultCtx = core.as_ref();
+        test_mount_api(ctx, &root, "kv-v2", "kv").await;
+        test_mount_api(ctx, &root, "third-party", "third-party").await;
+        let secret = "s3cr3t-never-notified";
+        call(ctx, &root, Operation::Write, "kv/data/team/db", Some(json!({ "data": { "password": secret } })), 1)
+            .await
+            .unwrap();
+        let publisher = r#"
+            path "kv/data/team/*" { capabilities = ["read", "share-external"] }
+            path "third-party/grants" { capabilities = ["create", "update"] }
+        "#;
+        call(ctx, &root, Operation::Write, "sys/policy/tp-publisher", Some(json!({ "policy": publisher })), 1)
+            .await
+            .unwrap();
+        test_mount_auth_api(ctx, &root, "userpass", "pass").await;
+        let user = json!({ "password": "123qwe!@#", "policies": "tp-publisher" });
+        call(ctx, &root, Operation::Write, "auth/pass/users/alice", Some(user), 1).await.unwrap();
+        let login =
+            call(ctx, "", Operation::Write, "auth/pass/login/alice", Some(json!({ "password": "123qwe!@#" })), 1);
+        let alice = login.await.unwrap().unwrap().auth.unwrap().client_token;
+
+        let signer = data(v2(ctx, &root, Operation::Read, "third-party/signing-key", None).await);
+        let vault_pk = STANDARD.decode(signer["public_key"].as_str().unwrap()).unwrap();
+        let audience = signer["fingerprint"].as_str().unwrap();
+        let kem = MlKem768Provider.generate_keypair().unwrap();
+        let dsa = MlDsa65Provider.generate_keypair().unwrap();
+        let viewer = json!({
+            "kem_public_key": STANDARD.encode(kem.public_key()),
+            "dsa_public_key": STANDARD.encode(dsa.public_key()),
+            "fingerprint": viewer_fingerprint(kem.public_key(), dsa.public_key()),
+        });
+        data(v2(ctx, &root, Operation::Write, "third-party/viewers/acme", Some(viewer)).await);
+        let id = ViewerIdentity { id: "acme", epoch: 1, kem_secret_key: kem.secret_key() };
+
+        let grant = |label: &str| {
+            json!({ "viewer": "acme", "item_path": "kv/team/db", "max_uses": 2,
+                    "acknowledge_static_risk": true, "label": label })
+        };
+        let mine = data(v2(ctx, &alice, Operation::Write, "third-party/grants", Some(grant("for ACME"))).await);
+        let by_root = data(v2(ctx, &root, Operation::Write, "third-party/grants", Some(grant("by root"))).await);
+        let mut n = 0;
+        let mut redeem = |token: &Value, actions: &[ViewerAction]| {
+            let text = token.as_str().unwrap();
+            let body = token::open(&token::decode_text(text).unwrap(), &id, &vault_pk).unwrap();
+            let mut requests = Vec::new();
+            for action in actions {
+                n += 1;
+                requests.push(signed(&dsa, audience, *action, &body, n));
+            }
+            requests
+        };
+        let all = [ViewerAction::Activate, ViewerAction::Reveal, ViewerAction::Reveal];
+        for request in redeem(&mine["token"], &all).into_iter().chain(redeem(&by_root["token"], &all)) {
+            data(v2(ctx, "", Operation::Write, "third-party/redeem", Some(request)).await);
+        }
+
+        let inbox = data(call(ctx, &alice, Operation::Read, "notifications/inbox", None, 1).await);
+        let items = inbox["notifications"].as_array().unwrap().clone();
+        let mut titles: Vec<&str> = items.iter().map(|i| i["title"].as_str().unwrap()).collect();
+        titles.sort_unstable();
+        assert_eq!(
+            titles,
+            [
+                "External share opened: for ACME",
+                "External share revealed: for ACME",
+                "External share used up: for ACME"
+            ]
+        );
+        let link = format!("/third-party-shares?grant={}", mine["id"].as_str().unwrap());
+        for item in &items {
+            assert_eq!((item["source"].as_str(), item["action_url"].as_str()), (Some("system"), Some(link.as_str())));
+        }
+        let rendered = Value::Array(items).to_string();
+        assert!(!rendered.contains(secret) && !rendered.contains(mine["token"].as_str().unwrap()));
+
+        // Nothing was sent about root's grant, to anyone.
+        let sent = data(call(ctx, &root, Operation::Read, "notifications/sent", None, 1).await);
+        let sent = sent["notifications"].as_array().unwrap();
+        assert_eq!(sent.iter().filter(|s| s["metadata"]["origin"] == "third-party").count(), 3);
+        let root_grant = by_root["id"].as_str().unwrap();
+        assert!(sent.iter().all(|s| s["metadata"]["grant_id"].as_str() != Some(root_grant)));
     }
 }

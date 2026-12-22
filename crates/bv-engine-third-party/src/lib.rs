@@ -31,6 +31,7 @@ pub mod backend;
 pub mod claim_code;
 pub mod keys;
 pub mod model;
+pub mod notice;
 pub mod service;
 pub mod token;
 pub mod viewer_request;
