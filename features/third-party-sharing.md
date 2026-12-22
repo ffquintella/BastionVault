@@ -124,7 +124,7 @@ vault can be the authority on counts, revocation, and dynamic minting.
 only, decided as a second mode on 2026-12-21) is Phase 5. It is opt-in per
 viewer **and** per grant, the creation dialog states that counts and revocation
 are best-effort on a compromised or cloned viewer, and sharing rules may
-forbid it. Online stays the default.
+forbid it. Online stays the default. Built in T615; see "Phase 5 as built".
 
 ### Lifecycle of a grant
 
@@ -134,6 +134,7 @@ forbid it. Online stays the default.
 | `activated` | recipient set the PIN; sender is notified |
 | `active` | at least one reveal done, uses left, not expired |
 | `exhausted` / `expired` / `revoked` / `locked` | terminal; the viewer answers `410` for all of them |
+| `released` | offline grant only (T615): the secret left in the token; the vault sees no use, only `revoked` or `expired` follow |
 
 Flow at the viewer:
 
@@ -356,7 +357,7 @@ with the *Send test* button.
 | 2 | `bv-share-viewer` binary + container: enrollment, PIN, lockout, reveal page, hardening headers | Done (T612); image not yet built in CI |
 | 3 | Dynamic credentials per reveal, lease revocation at grant end, static-risk warning and acknowledgement, sharing-rule integration | Done (T613) |
 | 4 | GUI: share dialog, shares page, viewer registry; sender notifications | Done (T614) |
-| 5 | Offline (sealed) mode, opt-in per viewer and per grant | Planned (T615) |
+| 5 | Offline (sealed) mode, opt-in per viewer and per grant | Done (T615) |
 | 7 | Delivery: e-mail access message (multi-language templates) and the generic REST channel for the second factor, GUI-configured | Planned (T617, T618) |
 | 6 | `connect` grants: brokered, recorded sessions for outsiders | Planned (T616) |
 
@@ -588,6 +589,81 @@ spec left room:
   make target; there is no binding of the client certificate to the viewer
   and no enrollment token. Rotating the viewer's keys means a new data
   directory.
+
+### Phase 5 as built (T615)
+
+Routes and fields are in `docs/api.md` ("Offline grants", and "Offline
+shares" under "Share Viewer"). Where this spec left room, the stricter
+reading was taken:
+
+- **Token:** a new format `2` with its own signature context
+  (`bv-third-party/token/v2`), so an offline body can never verify as an
+  online one or the other way round. The frame byte, the clear header's `v`
+  and the signed body's `v` must agree. A format-1 body never carries a
+  payload, a format-2 body always carries one and is static; anything else
+  is refused, and an unknown format is refused before decryption. Format 1
+  is unchanged byte for byte, so every token issued before still opens. The
+  payload is `offline: {fields: {name: value}}` (a JSON string as is,
+  anything else as its JSON text), at most 16 KiB of CBOR, wiped on drop
+  and never in `Debug` output. It is the value at creation: an edit to the
+  secret afterwards does not reach the token.
+- **Double opt-in:** the vault side is `viewers/<name>/offline` with a
+  required `allowed`, off at registration and reset by a key rotation
+  (new keys may be a new machine). Turning it off revokes the viewer's live
+  offline grants onto its revocation list. The viewer side is
+  `--allow-offline`, off by default and warned about at start; without it an
+  offline token gets the uniform `410`.
+- **Per grant:** `mode: "offline"` needs `acknowledge_offline_risk` and
+  `acknowledge_static_risk`. It is refused for a dynamic kind and with a
+  claim code: the vault checks a claim code at activation and never sees an
+  offline grant activated, so it could only be a false promise.
+- **Sharing rules:** `deny_external_static` forbids offline shares, since an
+  offline share is static by construction; `max_ttl` and
+  `max_external_uses` cap them as any other. *Rejected:* a separate
+  `deny_external_offline` flag. It needs a new `ExternalShareLimits` field
+  in `bv-kernel-api` (a rebuild of most of the workspace and a breaking
+  struct change), a third sharing-rule record version that older nodes
+  refuse, and the rule editor, all outside this phase's crates. It is a
+  follow-up if a rule must allow static online shares but not offline ones.
+- **Vault records:** an offline grant is record version 3 (`mode`
+  `offline`, `acknowledged_offline_risk`) and is stored as `released`; it
+  moves only to `revoked` or `expired`. A viewer that accepts offline grants
+  is viewer version 2. The version must match the content, so neither is
+  read as something else, and a build older than T615 refuses both. Records
+  written before T615 read as online and are rewritten unchanged.
+- **What the vault can no longer see:** `uses` and `failures` are `null` on
+  `GET` and `LIST`; `redeem` for an offline grant is `410` for every action
+  and counts nothing; no sender notification follows. The release itself
+  is audited at creation as `grant.offline_release` (never the value), and
+  if it cannot be recorded no token is returned.
+- **Viewer counters:** kept in the authenticated local store, now format 2
+  (a format-1 store is read and rewritten as format 2 at its first change;
+  a viewer older than T615 refuses format 2). A use is written durably
+  before the payload is shown; a store that cannot be written or does not
+  authenticate shows nothing. The PIN and lockout work as for online
+  shares, but failures stay local: ten lock the share here for good.
+- **Store reset and clock:** the store records when it was created; an
+  offline token sealed before that is refused, so deleting or replacing the
+  store does not reset a count (the cost: offline tokens sealed before a
+  viewer's store existed never open there). It also keeps the latest clock
+  reading it wrote down (on every offline write, every prune and every
+  failed revocation sync), and offline expiry is checked against it, so a
+  clock turned back does not revive an expired token.
+- **Revocation:** best effort, through the viewer's periodic revocation
+  sync. `DELETE` on an offline grant says so in a warning.
+- **GUI:** the share dialog offers the offline toggle only for a static
+  secret and a viewer with `offline_allowed`; it shows the warning, needs
+  its own acknowledgement and disables the claim code. The shares page
+  marks offline grants, shows their uses as counted by the viewer and
+  explains what revoking one is worth; the viewers page shows and changes
+  the opt-in after a confirmation that repeats the warning.
+- **Not covered, by design:** a viewer whose store is rolled back to an
+  older copy across a restart gets its counts back (online grants are
+  bounded by the vault's count; offline ones are not), and a compromised
+  viewer holds the secret itself. This is the "best effort" the creation
+  dialog states.
+- **Upgrade order:** enable offline on a viewer and create offline grants
+  only once every vault node and the viewer run T615 or later.
 
 ## Decisions (2026-12-21)
 

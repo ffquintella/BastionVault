@@ -140,4 +140,40 @@ describe("ThirdPartySharesPage", () => {
     renderPage();
     expect(await screen.findByText(/third-party sharing is not enabled/i)).toBeInTheDocument();
   });
+
+  it("shows an offline share as counted by its viewer, and says what revoking it is worth", async () => {
+    const user = userEvent.setup();
+    const OFFLINE = "44444444-4444-4444-8444-444444444444";
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "third_party_list_grants") {
+        return Promise.resolve({
+          keys: [OFFLINE],
+          key_info: {
+            [OFFLINE]: { viewer: "partners", kind: "static", mode: "offline", state: "released", uses: null, max_uses: 2, not_after: FAR, label: "Sealed", created_by: "e-me", created_at: 9, item_path: "secret/z" },
+          },
+        });
+      }
+      if (cmd === "third_party_read_grant") {
+        const g = grant(args?.id as string);
+        return Promise.resolve({
+          ...g,
+          data: { ...g.data, kind: "static", mode: "offline", state: "released", uses: null, failures: null, leases: undefined },
+        });
+      }
+      return backend(cmd, args);
+    });
+    renderPage();
+    expect(await screen.findByText("Sealed")).toBeInTheDocument();
+    expect(screen.getByText("offline")).toBeInTheDocument();
+    expect(screen.getByText("counted by the viewer (max 2)")).toBeInTheDocument();
+    expect(screen.getByText("released")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Details" }));
+    expect(await screen.findByText(/secret left the vault in the token/i)).toBeInTheDocument();
+    expect(screen.getByText("offline (sealed in the token)")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Close" }));
+
+    await user.click(screen.getByRole("button", { name: "Revoke" }));
+    expect(screen.getByText(/next revocation sync/i)).toBeInTheDocument();
+  });
 });

@@ -3722,8 +3722,8 @@ POST   /v2/idp/ldap/passcode/{environment}    # {"ttl"}  (self-service)
 
 ### Third Party Sharing (`v2` only, root namespace)
 
-Phases 1, 3 and 4 of [`features/third-party-sharing.md`](../features/third-party-sharing.md)
-(T611, T613, T614): publish one KV secret, or a credential minted per reveal from a
+Phases 1, 3, 4 and 5 of [`features/third-party-sharing.md`](../features/third-party-sharing.md)
+(T611, T613, T614, T615): publish one KV secret, or a credential minted per reveal from a
 dynamic-secrets role, to a person outside the vault through a registered
 Share Viewer, under a grant with a use limit and an expiry. Not mounted by
 default; enable it once in the root namespace:
@@ -3736,17 +3736,20 @@ Requests under `/v1/third-party/...` are refused (`400`), and so is any
 request from a child namespace or through a `third-party` mount a child
 namespace created (`403`). Records live in the mount's barrier-encrypted
 storage, versioned (`"version": 1`; a dynamic grant is `"version": 2`, which
-a build older than T613 refuses rather than reads as a static share); a
-record of any other version is an error, never guessed at.
+a build older than T613 refuses rather than reads as a static share; an
+offline grant is `"version": 3` and a viewer that accepts offline grants is
+viewer `"version": 2`, both refused by a build older than T615); a record of
+any other version is an error, never guessed at.
 
 ~~~
-LIST   /v2/third-party/viewers                       # keys + key_info {fingerprint, epoch, disabled}
+LIST   /v2/third-party/viewers                       # keys + key_info {fingerprint, epoch, disabled, offline_allowed}
 POST   /v2/third-party/viewers/{name}                # register: kem_public_key, dsa_public_key, fingerprint
 GET    /v2/third-party/viewers/{name}
 POST   /v2/third-party/viewers/{name}/rotate         # new keys + fingerprint; epoch + 1
 POST   /v2/third-party/viewers/{name}/disable
+POST   /v2/third-party/viewers/{name}/offline        # allowed: true|false (T615)
 GET    /v2/third-party/signing-key                   # the vault's ML-DSA-65 grant-signing public key
-LIST   /v2/third-party/grants                        # keys + key_info {viewer, kind, state, uses, max_uses, not_after, label, created_by, created_at, item_path}
+LIST   /v2/third-party/grants                        # keys + key_info {viewer, kind, mode, state, uses, max_uses, not_after, label, created_by, created_at, item_path}
 POST   /v2/third-party/grants                        # create; returns the token once
 GET    /v2/third-party/grants/{id}
 DELETE /v2/third-party/grants/{id}                   # revoke
@@ -3826,6 +3829,48 @@ POST   /v2/third-party/revocations                   # viewer only, no vault tok
   `DELETE`. Lease revokes run under the mount's write lock, so a slow
   plugin's revoke delays this mount's other writes. A Share Viewer older than T613
   cannot open a dynamic grant's token (`410`).
+- **Offline grants** (T615, opt-in per viewer and per grant): the static
+  value is sealed into the token, and the viewer alone enforces the PIN,
+  the use count, the expiry and the revocation list. On a compromised or
+  cloned viewer, use counts and revocation are best effort; online stays
+  the default and keeps the vault as the authority.
+  - Opt in per viewer with `POST viewers/{name}/offline` and `allowed`
+    (required, `true` or `false`; audited as `viewer.offline`). It is off
+    at registration, off again after `rotate`, and refused (`400`) for a
+    disabled viewer. Turning it off revokes the viewer's live offline
+    grants (`cause` `viewer_offline_disabled`, on its revocation list). The
+    response to `true` carries the offline warning. The viewer must also be
+    started with `--allow-offline` (below).
+  - Create with `mode: "offline"` (default `online`) and
+    `acknowledge_offline_risk: true`, besides `acknowledge_static_risk`.
+    Refused (`400`) for a `dynamic` kind, with a `claim_code` (the vault
+    never sees the grant activated, so it cannot check one), without the
+    acknowledgement (the refusal carries the warning "An offline share
+    carries the secret inside the token. The viewer alone counts its uses,
+    checks its PIN and expiry, and learns of a revocation only when it next
+    reaches the vault: on a compromised or cloned viewer, use counts and
+    revocation are best effort. Online shares keep the vault as the
+    authority."), for a viewer that has not opted in, or when the value
+    takes more than 16 KiB of CBOR. `share-external` and `read` are still
+    required. A `deny_external_static` rule refuses an offline share like
+    any static one (`403`), and `max_ttl` and `max_external_uses` cap it.
+    The value (the field, or every field, at the version named or current
+    now) is read once, at creation: later changes to the secret do not
+    reach the token.
+  - The grant is stored as `mode` `offline`, `state` `released`, with
+    `acknowledged_offline_risk`; it then moves only to `revoked` or
+    `expired`. `GET` and `LIST` report its `uses` and `failures` as `null`:
+    only the viewer counts them. `redeem` for an offline grant is `410` for
+    every action and counts nothing. `DELETE` revokes it onto the viewer's
+    revocation list and answers with a warning that the viewer learns of it
+    only at its next sync, and may ignore it if compromised.
+  - The response to create carries the offline warning and a reminder that
+    the token holds the secret. `grant.create` adds `mode` and
+    `acknowledged_offline_risk`, and `grant.offline_release` (`item_path`,
+    `item_field`, `item_version`, `payload_fields`, never the value) records
+    that the secret left the vault; if either cannot be recorded, no token
+    is returned. No sender notification follows: the vault sees no
+    activation, reveal or lock.
 - **Token**: base64url (no padding) of `BVSH` | format `1` | a clear header
   (`v`, `grant_id`, `viewer_id`, `viewer_epoch`, CBOR) | an ML-KEM-768 +
   ChaCha20-Poly1305 envelope with the header as associated data. Inside: the
@@ -3833,7 +3878,13 @@ POST   /v2/third-party/revocations                   # viewer only, no vault tok
   `max_uses`, `not_after`, `created_at`, `nonce`, `item` — a reference
   `{type, path, field, version}`, never the value — `label`) and its ML-DSA-65
   signature under the vault's grant-signing key (context
-  `bv-third-party/token/v1`).
+  `bv-third-party/token/v1`). An offline token (T615) is format `2`: the
+  same frame, header `v` 2, a body with `v` 2 that adds `offline`
+  (`{fields: {name: value}}`, the static value) and is signed under context
+  `bv-third-party/token/v2`. Format, header and body versions must agree; a
+  format-1 token never carries `offline`, a format-2 token always does and
+  is static, and any other format is refused. Old tokens still open; a
+  viewer older than T615 refuses format 2.
 - **Viewer requests** (`redeem`, `revocations`): `{"request", "signature"}`,
   both base64url. `request` is a CBOR map (`v` = 1, `audience`,
   `viewer_id`, `viewer_epoch`, `action`, `grant_id`, `token_nonce`,
@@ -3894,9 +3945,10 @@ POST   /v2/third-party/revocations                   # viewer only, no vault tok
   spend it.
 - **Audit**: `grant.create`, `grant.activate`, `grant.reveal`,
   `grant.pin_failure` (`factor` `pin`|`claim_code`), `grant.lock`,
-  `grant.revoke` (`cause` `operator`|`viewer_rotated`|`viewer_disabled`)
-  and `grant.expire`, each with `grant_id`, `viewer`,
-  `viewer_epoch`, `kind`, `state`, `uses`, `max_uses` and `not_after`;
+  `grant.revoke` (`cause` `operator`|`viewer_rotated`|`viewer_disabled`|`viewer_offline_disabled`),
+  `grant.expire` and `grant.offline_release` (T615), each with `grant_id`, `viewer`,
+  `viewer_epoch`, `kind`, `mode`, `state`, `uses`, `max_uses` and `not_after`;
+  `viewer.offline` (`viewer`, `viewer_epoch`, `offline_allowed`, `changed`);
   never the secret, the token, its nonce, a PIN or a claim code. Dynamic
   grants add `grant.lease_mint` (`lease_id`, `use`, `ttl`),
   `grant.lease_revoke` and `grant.lease_revoke_failed` (`lease_id`, `use`,
@@ -3933,6 +3985,24 @@ authentication and tells nothing about any grant.
 - A share that cannot be opened, for any reason, answers the same `410` page
   with the same headers. A PIN delay answers `429` with `Retry-After`; the
   vault or the local store being unusable answers `503` and consumes nothing.
+- **Offline shares** (T615): served only when the viewer runs with
+  `--allow-offline` (`BV_SHARE_VIEWER_ALLOW_OFFLINE`, off by default; a
+  warning is logged at start). Without it, an offline token gets the same
+  `410`. With it, the PIN is set and checked, the use counted, the expiry
+  checked and the payload shown here, with no call to the vault; a claim
+  code typed at enrollment is ignored. Each use is written durably to the
+  local store before the payload is shown, and a store that cannot be
+  written shows nothing (`503`). Ten wrong PINs lock the share here; they
+  are not reported to the vault. Revocations arrive with the periodic
+  revocation sync. The local store (format 2; a format-1 store is read and
+  rewritten as format 2 at its first change, and a viewer older than T615
+  refuses format 2) keeps each offline share's counter, the time it was
+  created (an offline token sealed before then is refused, so a deleted or
+  replaced store cannot reset a count) and the latest clock reading it
+  wrote down (offline expiry holds against a clock turned back; the
+  reading is also written when a revocation sync fails). A store rolled
+  back to an older copy across a restart is not detected: offline counts
+  are best effort.
 - Every response: `Cache-Control: no-store, max-age=0`, `Referrer-Policy:
   no-referrer`, `X-Robots-Tag: noindex, nofollow, noarchive`,
   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, HSTS,

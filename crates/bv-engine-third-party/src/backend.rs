@@ -22,10 +22,13 @@ use crate::{
         VaultCtx,
     },
     logical::{Backend, Field, FieldType, LogicalBackend, Operation, Path, PathOperation, Request, Response},
-    model::{parse_ttl, GrantKind, GrantRecord, ItemRef, ItemType, LeaseState, ViewerRecord, MAX_FAILURES},
+    model::{parse_ttl, GrantKind, GrantMode, GrantRecord, ItemRef, ItemType, LeaseState, ViewerRecord, MAX_FAILURES},
     new_fields, new_fields_internal, new_logical_backend, new_logical_backend_internal, new_path, new_path_internal,
     notice::SenderNotice,
-    service::{AuditSink, DynamicSource, ItemSource, NewGrant, Service, ShareAuthorizer, STATIC_RISK_WARNING},
+    service::{
+        AuditSink, DynamicSource, ItemSource, NewGrant, Service, ShareAuthorizer, OFFLINE_RISK_WARNING,
+        STATIC_RISK_WARNING,
+    },
     viewer_request, THIRD_PARTY_LOGICAL_TYPE,
 };
 
@@ -40,6 +43,9 @@ keys, then creates a grant: one item, one viewer, a use limit (1-100) and a
 lifetime (up to 30 days). The grant's token is returned once; only that viewer
 can open it, and it names the item rather than carrying it. The viewer calls
 `redeem` with signed requests to activate the grant and reveal the item.
+An offline grant (mode=offline, opt-in per viewer and per grant) seals a
+static value inside the token instead; the viewer alone then enforces its
+limits, best effort on a compromised or cloned viewer.
 Served under /v2 only, from the root namespace only.
 "#;
 
@@ -62,6 +68,7 @@ impl ThirdPartyBackend {
         let h_viewer_register = self.inner.clone();
         let h_viewer_rotate = self.inner.clone();
         let h_viewer_disable = self.inner.clone();
+        let h_viewer_offline = self.inner.clone();
         let h_signing_key = self.inner.clone();
         let h_grant_list = self.inner.clone();
         let h_grant_create = self.inner.clone();
@@ -117,6 +124,17 @@ impl ThirdPartyBackend {
                     help: "Disable a viewer: no new grant targets it, its requests are refused and its live grants are revoked."
                 },
                 {
+                    pattern: r"viewers/(?P<name>[^/]+)/offline$",
+                    fields: {
+                        "name": { field_type: FieldType::Str, required: false, description: "Viewer name." },
+                        "allowed": { field_type: FieldType::Bool, required: false, description: "Required: whether offline grants may target this viewer. Turning it off revokes its live offline grants." }
+                    },
+                    operations: [
+                        {op: Operation::Write, handler: h_viewer_offline.handle_viewer_offline}
+                    ],
+                    help: "Allow or forbid offline grants for a viewer. Off by default, and off again after a key rotation."
+                },
+                {
                     pattern: r"signing-key$",
                     operations: [
                         {op: Operation::Read, handler: h_signing_key.handle_signing_key}
@@ -135,7 +153,9 @@ impl ThirdPartyBackend {
                         "kind": { field_type: FieldType::Str, required: false, description: "static (default) or dynamic: a credential minted per reveal and revoked when the grant ends." },
                         "acknowledge_static_risk": { field_type: FieldType::Bool, required: false, description: "Required for a static share." },
                         "label": { field_type: FieldType::Str, required: false, description: "Shown to the recipient." },
-                        "claim_code": { field_type: FieldType::SecretStr, required: false, description: "Optional code the recipient must enter to activate." }
+                        "claim_code": { field_type: FieldType::SecretStr, required: false, description: "Optional code the recipient must enter to activate." },
+                        "mode": { field_type: FieldType::Str, required: false, description: "online (default) or offline: the static value sealed into the token, for a viewer that allows it." },
+                        "acknowledge_offline_risk": { field_type: FieldType::Bool, required: false, description: "Required for an offline share." }
                     },
                     operations: [
                         {op: Operation::List, handler: h_grant_list.handle_grant_list},
@@ -254,12 +274,21 @@ fn int_field(req: &Request, key: &str) -> Result<Option<i64>, RvError> {
     }
 }
 
+fn bool_field(req: &Request, key: &str) -> Result<bool, RvError> {
+    match field(req, key)? {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(b),
+        Some(_) => Err(bv_error_response_status!(400, format!("{key} must be true or false"))),
+    }
+}
+
 fn viewer_map(v: &ViewerRecord) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("name".into(), json!(v.name));
     m.insert("fingerprint".into(), json!(v.fingerprint));
     m.insert("epoch".into(), json!(v.epoch));
     m.insert("disabled".into(), json!(v.disabled));
+    m.insert("offline_allowed".into(), json!(v.offline_allowed));
     m.insert("kem_public_key".into(), json!(v.kem_public_key));
     m.insert("dsa_public_key".into(), json!(v.dsa_public_key));
     m.insert("created_at".into(), json!(v.created_at));
@@ -275,17 +304,20 @@ fn grant_map(g: &GrantRecord, now: i64) -> Result<Map<String, Value>, RvError> {
     m.insert("viewer".into(), json!(g.viewer));
     m.insert("viewer_epoch".into(), json!(g.viewer_epoch));
     m.insert("kind".into(), json!(g.kind.as_str()));
+    m.insert("mode".into(), json!(g.mode.as_str()));
     m.insert("item".into(), serde_json::to_value(&g.item)?);
     m.insert("label".into(), json!(g.label));
     m.insert("state".into(), json!(g.effective_state(now).as_str()));
-    m.insert("uses".into(), json!(g.uses));
+    // Only the viewer counts an offline grant's uses and failures.
+    m.insert("uses".into(), vault_counted(g, g.uses));
     m.insert("max_uses".into(), json!(g.max_uses));
-    m.insert("failures".into(), json!(g.failures));
+    m.insert("failures".into(), vault_counted(g, g.failures));
     m.insert("max_failures".into(), json!(MAX_FAILURES));
     m.insert("created_at".into(), json!(g.created_at));
     m.insert("not_after".into(), json!(g.not_after));
     m.insert("claim_code_required".into(), json!(g.claim_code.is_some()));
     m.insert("acknowledged_static_risk".into(), json!(g.acknowledged_static_risk));
+    m.insert("acknowledged_offline_risk".into(), json!(g.acknowledged_offline_risk));
     m.insert("created_by".into(), json!(g.created_by));
     m.insert("activated_at".into(), json!(g.activated_at));
     m.insert("last_reveal_at".into(), json!(g.last_reveal_at));
@@ -306,6 +338,21 @@ fn grant_map(g: &GrantRecord, now: i64) -> Result<Map<String, Value>, RvError> {
     }
     Ok(m)
 }
+
+/// A count the vault keeps, or `null` for an offline grant, whose counts
+/// only its viewer knows.
+fn vault_counted(g: &GrantRecord, count: u32) -> Value {
+    if g.is_offline() {
+        Value::Null
+    } else {
+        json!(count)
+    }
+}
+
+/// What an offline grant's revocation is worth, on every response that
+/// revokes one.
+const OFFLINE_REVOKE_WARNING: &str = "This grant is offline: its viewer learns of the revocation only when it next \
+     reaches the vault, and a compromised or cloned viewer may ignore it.";
 
 /// A warning for every lease a grant could not end, so a failed revoke is
 /// never reported as a clean one.
@@ -533,6 +580,7 @@ impl ThirdPartyBackendInner {
                 m.insert("fingerprint".into(), json!(v.fingerprint));
                 m.insert("epoch".into(), json!(v.epoch));
                 m.insert("disabled".into(), json!(v.disabled));
+                m.insert("offline_allowed".into(), json!(v.offline_allowed));
                 info.insert(name.clone(), Value::Object(m));
             }
         }
@@ -588,6 +636,28 @@ impl ThirdPartyBackendInner {
         Ok(Some(Response::data_response(Some(viewer_map(&viewer)))))
     }
 
+    pub async fn handle_viewer_offline(
+        &self,
+        _b: &dyn Backend,
+        req: &mut Request,
+    ) -> Result<Option<Response>, RvError> {
+        let svc = self.guard(req).await?;
+        let name = required_str(req, "name")?;
+        // Required: a bare write must not revoke offline grants by default.
+        let allowed = match field(req, "allowed")? {
+            Some(Value::Bool(b)) => b,
+            _ => return Err(bv_error_response_status!(400, "`allowed` is required and must be true or false")),
+        };
+        let audit = self.audit(req);
+        let viewer = svc.set_viewer_offline(&name, allowed, &audit, now_secs()?).await?;
+        let mut resp = Response::data_response(Some(viewer_map(&viewer)));
+        if allowed {
+            resp.add_warning(OFFLINE_RISK_WARNING);
+            resp.add_warning("The viewer must also be started with --allow-offline before it opens an offline share.");
+        }
+        Ok(Some(resp))
+    }
+
     pub async fn handle_signing_key(&self, _b: &dyn Backend, req: &mut Request) -> Result<Option<Response>, RvError> {
         let svc = self.guard(req).await?;
         let key = svc.signing_key(now_secs()?).await?;
@@ -609,8 +679,9 @@ impl ThirdPartyBackendInner {
                 let mut m = Map::new();
                 m.insert("viewer".into(), json!(g.viewer));
                 m.insert("kind".into(), json!(g.kind.as_str()));
+                m.insert("mode".into(), json!(g.mode.as_str()));
                 m.insert("state".into(), json!(g.effective_state(now).as_str()));
-                m.insert("uses".into(), json!(g.uses));
+                m.insert("uses".into(), vault_counted(&g, g.uses));
                 m.insert("max_uses".into(), json!(g.max_uses));
                 m.insert("not_after".into(), json!(g.not_after));
                 m.insert("label".into(), json!(g.label));
@@ -641,11 +712,14 @@ impl ThirdPartyBackendInner {
             None => None,
             Some(v) => Some(u64::try_from(v).map_err(|_| bv_error_response_status!(400, "version must be positive"))?),
         };
-        let acknowledge_static_risk = match field(req, "acknowledge_static_risk")? {
-            None => false,
-            Some(Value::Bool(b)) => b,
-            Some(_) => return Err(bv_error_response_status!(400, "acknowledge_static_risk must be true or false")),
+        let acknowledge_static_risk = bool_field(req, "acknowledge_static_risk")?;
+        let mode = match str_field(req, "mode")? {
+            None => GrantMode::Online,
+            Some(s) => {
+                GrantMode::parse(&s).ok_or_else(|| bv_error_response_status!(400, "mode must be online or offline"))?
+            }
         };
+        let acknowledge_offline_risk = bool_field(req, "acknowledge_offline_risk")?;
         let item_type = match kind {
             GrantKind::Static => ItemType::Kv,
             GrantKind::Dynamic => ItemType::DynamicRole,
@@ -665,6 +739,8 @@ impl ThirdPartyBackendInner {
             label: str_field(req, "label")?.unwrap_or_default(),
             claim_code: str_field(req, "claim_code")?.map(Zeroizing::new),
             created_by,
+            mode,
+            acknowledge_offline_risk,
         };
         let authz = PolicyAuthorizer {
             core: self.core.clone(),
@@ -683,6 +759,12 @@ impl ThirdPartyBackendInner {
         let mut resp = Response::data_response(Some(data));
         if grant.kind == GrantKind::Static {
             resp.add_warning(STATIC_RISK_WARNING);
+        }
+        if grant.is_offline() {
+            resp.add_warning(OFFLINE_RISK_WARNING);
+            resp.add_warning(
+                "This token carries the secret itself: anyone who holds it and the viewer's keys can read it.",
+            );
         }
         resp.add_warning("The token is shown once and is not stored; send it to the recipient now.");
         Ok(Some(resp))
@@ -709,6 +791,9 @@ impl ThirdPartyBackendInner {
             .ok_or_else(|| bv_error_response_status!(404, format!("no grant {id}")))?;
         let mut resp = Response::data_response(Some(grant_map(&grant, now)?));
         lease_warnings(&grant, &mut resp);
+        if grant.is_offline() {
+            resp.add_warning(OFFLINE_REVOKE_WARNING);
+        }
         Ok(Some(resp))
     }
 

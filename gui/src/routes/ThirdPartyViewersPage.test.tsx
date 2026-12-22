@@ -37,6 +37,7 @@ function mounted(cmd: string) {
       });
     case "third_party_register_viewer":
     case "third_party_disable_viewer":
+    case "third_party_set_viewer_offline":
       return Promise.resolve({ data: {}, warnings: [] });
     default:
       return Promise.reject(new Error(`unexpected ${cmd}`));
@@ -129,5 +130,28 @@ describe("ThirdPartyViewersPage", () => {
     renderPage();
     expect(screen.getByText(/managed at the root namespace/i)).toBeInTheDocument();
     expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it("allows offline shares for a viewer only after the risk is shown", async () => {
+    const user = userEvent.setup();
+    mockInvoke.mockImplementation((cmd: string) =>
+      cmd === "third_party_list_viewers"
+        ? Promise.resolve({
+            keys: ["partners"],
+            key_info: { partners: { fingerprint: "ab:cd", epoch: 2, disabled: false, offline_allowed: false } },
+          })
+        : mounted(cmd),
+    );
+    renderPage();
+    expect(await screen.findByText("off")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Allow offline" }));
+    expect(screen.getByText(/carries the secret inside the token/)).toBeInTheDocument();
+    expect(screen.getByText(/--allow-offline/)).toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("third_party_set_viewer_offline", expect.anything());
+    const buttons = screen.getAllByRole("button", { name: "Allow offline" });
+    await user.click(buttons[buttons.length - 1]);
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("third_party_set_viewer_offline", { name: "partners", allowed: true }),
+    );
   });
 });

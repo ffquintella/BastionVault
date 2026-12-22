@@ -37,6 +37,8 @@ export function ThirdPartyViewersPage() {
   const [viewing, setViewing] = useState<string | null>(null);
   const [disabling, setDisabling] = useState<string | null>(null);
   const [disableBusy, setDisableBusy] = useState(false);
+  const [offlineChange, setOfflineChange] = useState<{ name: string; allowed: boolean } | null>(null);
+  const [offlineBusy, setOfflineBusy] = useState(false);
 
   const load = useCallback(async () => {
     setProbe({ kind: "loading" });
@@ -95,6 +97,27 @@ export function ThirdPartyViewersPage() {
     }
   }
 
+  async function changeOffline() {
+    if (!offlineChange) return;
+    setOfflineBusy(true);
+    try {
+      const res = await tp.tpSetViewerOffline(offlineChange.name, offlineChange.allowed);
+      toast(
+        "success",
+        offlineChange.allowed
+          ? `Viewer ${offlineChange.name} accepts offline shares`
+          : `Viewer ${offlineChange.name} no longer accepts offline shares`,
+      );
+      for (const w of res.warnings ?? []) toast("info", w);
+      setOfflineChange(null);
+      await load();
+    } catch (e) {
+      toast("error", extractError(e));
+    } finally {
+      setOfflineBusy(false);
+    }
+  }
+
   const columns = [
     { key: "name", header: "Name", render: (v: ViewerRow) => <span className="font-mono">{v.name}</span> },
     {
@@ -114,6 +137,12 @@ export function ThirdPartyViewersPage() {
         v.disabled ? <Badge label="disabled" variant="neutral" /> : <Badge label="enabled" variant="success" />,
     },
     {
+      key: "offline",
+      header: "Offline shares",
+      render: (v: ViewerRow) =>
+        v.offline_allowed ? <Badge label="allowed" variant="warning" /> : <Badge label="off" variant="neutral" />,
+    },
+    {
       key: "actions",
       header: "",
       render: (v: ViewerRow) => (
@@ -126,6 +155,15 @@ export function ThirdPartyViewersPage() {
               <Button size="sm" variant="secondary" onClick={() => setKeysDialog({ mode: "rotate", name: v.name })}>
                 Rotate keys
               </Button>
+              {v.offline_allowed !== undefined && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => setOfflineChange({ name: v.name, allowed: !v.offline_allowed })}
+                >
+                  {v.offline_allowed ? "Forbid offline" : "Allow offline"}
+                </Button>
+              )}
               <Button size="sm" variant="danger" onClick={() => setDisabling(v.name)}>
                 Disable
               </Button>
@@ -226,6 +264,19 @@ export function ThirdPartyViewersPage() {
         message="No new share can name this viewer, and every live share sealed to it is revoked. This cannot be undone; register the viewer again under a new name to use it later."
         confirmLabel="Disable"
         confirmPhrase={disabling ?? undefined}
+      />
+      <ConfirmModal
+        open={offlineChange !== null}
+        onClose={() => setOfflineChange(null)}
+        onConfirm={() => void changeOffline()}
+        loading={offlineBusy}
+        title={offlineChange?.allowed ? "Allow offline shares" : "Forbid offline shares"}
+        message={
+          offlineChange?.allowed
+            ? `${tp.OFFLINE_RISK_WARNING} The viewer must also be started with --allow-offline. Rotating its keys turns this off again.`
+            : "No new offline share can name this viewer, and its live offline shares are revoked. The viewer learns of that at its next revocation sync."
+        }
+        confirmLabel={offlineChange?.allowed ? "Allow offline" : "Forbid offline"}
       />
     </Layout>
   );

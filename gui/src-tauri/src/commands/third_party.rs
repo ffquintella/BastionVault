@@ -74,6 +74,16 @@ pub enum GrantKind {
     Dynamic,
 }
 
+/// Online (the default) or offline (T615): the static value sealed into the
+/// token, for a viewer that allows it.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantMode {
+    #[default]
+    Online,
+    Offline,
+}
+
 /// `POST grants`. The engine validates every bound and refuses, never
 /// clamps; this only shapes the body. The kind is always sent, so the
 /// engine's static default never applies to a request the dialog built.
@@ -92,6 +102,10 @@ pub struct NewGrant {
     pub acknowledge_static_risk: bool,
     pub label: Option<String>,
     pub claim_code: Option<String>,
+    #[serde(default)]
+    pub mode: GrantMode,
+    #[serde(default)]
+    pub acknowledge_offline_risk: bool,
 }
 
 impl NewGrant {
@@ -126,6 +140,11 @@ impl NewGrant {
         }
         if let Some(code) = self.claim_code.filter(|c| !c.is_empty()) {
             body.insert("claim_code".into(), Value::String(code));
+        }
+        // Sent only for an offline share; the engine's default is online.
+        if self.mode == GrantMode::Offline {
+            body.insert("mode".into(), Value::String("offline".into()));
+            body.insert("acknowledge_offline_risk".into(), Value::Bool(self.acknowledge_offline_risk));
         }
         body
     }
@@ -209,6 +228,20 @@ pub async fn third_party_disable_viewer(state: State<'_, AppState>, name: String
     call(&state, Operation::Write, &format!("viewers/{name}/disable"), Some(Map::new())).await
 }
 
+/// Allow or forbid offline grants for a viewer (T615). Forbidding them
+/// revokes the viewer's live offline grants.
+#[tauri::command]
+pub async fn third_party_set_viewer_offline(
+    state: State<'_, AppState>,
+    name: String,
+    allowed: bool,
+) -> CmdResult<ThirdPartyResponse> {
+    let name = segment("viewer name", &name)?;
+    let mut body = Map::new();
+    body.insert("allowed".into(), Value::Bool(allowed));
+    call(&state, Operation::Write, &format!("viewers/{name}/offline"), Some(body)).await
+}
+
 /// The public half of the vault's grant-signing key, for viewers to pin.
 #[tauri::command]
 pub async fn third_party_signing_key(state: State<'_, AppState>) -> CmdResult<ThirdPartyResponse> {
@@ -257,12 +290,14 @@ mod tests {
             acknowledge_static_risk: true,
             label: Some("  for ACME ".into()),
             claim_code: Some(String::new()),
+            mode: GrantMode::Online,
+            acknowledge_offline_risk: false,
         }
     }
 
     #[test]
     fn every_route_is_an_absolute_v2_third_party_path() {
-        for rest in ["viewers", "viewers/acme/rotate", "signing-key", "grants", "grants/x"] {
+        for rest in ["viewers", "viewers/acme/rotate", "viewers/acme/offline", "signing-key", "grants", "grants/x"] {
             assert!(path(rest).starts_with("/v2/third-party/"), "{rest}");
         }
     }
@@ -276,9 +311,27 @@ mod tests {
         assert_eq!((body["max_uses"].as_u64(), body["ttl"].as_u64()), (Some(3), Some(3600)));
         assert!(!body.contains_key("field") && !body.contains_key("claim_code") && !body.contains_key("version"));
 
+        assert!(!body.contains_key("mode") && !body.contains_key("acknowledge_offline_risk"), "online by default");
+
         let body = grant(GrantKind::Dynamic).body();
         assert_eq!(body["kind"], "dynamic");
         assert!(!body.contains_key("acknowledge_static_risk"), "only a static share carries it");
+    }
+
+    #[test]
+    fn an_offline_grant_body_names_its_mode_and_acknowledgement() {
+        let input = NewGrant { mode: GrantMode::Offline, acknowledge_offline_risk: true, ..grant(GrantKind::Static) };
+        let body = input.body();
+        assert_eq!((body["mode"].as_str(), body["acknowledge_offline_risk"].as_bool()), (Some("offline"), Some(true)));
+        assert_eq!(body["acknowledge_static_risk"], true);
+        let parsed: NewGrant = serde_json::from_str(
+            r#"{"viewer":"a","item_path":"s/x","kind":"static","field":null,"version":null,"max_uses":null,
+                "ttl":null,"label":null,"claim_code":null,"mode":"offline","acknowledge_offline_risk":true}"#,
+        )
+        .unwrap();
+        assert!(parsed.mode == GrantMode::Offline && parsed.acknowledge_offline_risk);
+        let bad = r#"{"viewer":"a","item_path":"s/x","kind":"static","mode":"sealed"}"#;
+        assert!(serde_json::from_str::<NewGrant>(bad).is_err(), "an unknown mode is refused");
     }
 
     #[test]

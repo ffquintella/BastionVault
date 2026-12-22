@@ -583,6 +583,7 @@ pub fn run() {
             commands::third_party::third_party_register_viewer,
             commands::third_party::third_party_rotate_viewer,
             commands::third_party::third_party_disable_viewer,
+            commands::third_party::third_party_set_viewer_offline,
             commands::third_party::third_party_signing_key,
             commands::third_party::third_party_list_grants,
             commands::third_party::third_party_create_grant,

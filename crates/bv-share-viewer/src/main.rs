@@ -112,6 +112,11 @@ struct ServeArgs {
     /// shares not yet opened are unaffected.
     #[arg(long, env = "BV_SHARE_VIEWER_ACCEPT_EMPTY_STORE")]
     accept_empty_store: bool,
+    /// Open offline shares: the token carries the secret and this viewer
+    /// alone enforces the PIN, the use count, the expiry and the revocation
+    /// list. Off by default; the vault must also allow it for this viewer.
+    #[arg(long, env = "BV_SHARE_VIEWER_ALLOW_OFFLINE")]
+    allow_offline: bool,
 }
 
 fn now() -> i64 {
@@ -164,7 +169,7 @@ fn open_store(dir: &Path, keys: &ViewerKeys, id: &str, epoch: u32, accept_empty:
                     "starting with an empty local store on request; shares enrolled before can no longer be opened"
                 );
             }
-            let store = Store::create(dir, mac_key, id, epoch).map_err(|e| e.to_string())?;
+            let store = Store::create(dir, mac_key, id, epoch, now()).map_err(|e| e.to_string())?;
             fs::write(&marker, format!("{}\n", now())).map_err(|e| format!("{}: {e}", marker.display()))?;
             Ok(store)
         }
@@ -208,7 +213,14 @@ fn serve(args: ServeArgs, env_key: Option<Zeroizing<Vec<u8>>>) -> Result<(), Str
         vault_dsa_public_key: pinned.public_key,
         audience: pinned.fingerprint,
         reveal_hide_secs: args.reveal_hide_secs,
+        allow_offline: args.allow_offline,
     };
+    if args.allow_offline {
+        log::warn!(
+            "offline shares are accepted (--allow-offline): this viewer alone counts their uses and applies their \
+             revocations, so protect its data directory and keys as the secrets themselves"
+        );
+    }
     let app = Arc::new(App::new(cfg, keys, store, link, system_clock()));
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -229,7 +241,12 @@ fn serve(args: ServeArgs, env_key: Option<Zeroizing<Vec<u8>>>) -> Result<(), Str
                 match poll_app.sync_revocations().await {
                     Ok(0) => {}
                     Ok(n) => log::info!("revocation list: {n} new entries"),
-                    Err(e) => log::warn!("revocation sync failed: {e}"),
+                    Err(e) => {
+                        log::warn!("revocation sync failed: {e}");
+                        if let Err(e) = poll_app.note_clock() {
+                            log::error!("could not record the clock for offline shares: {e}");
+                        }
+                    }
                 }
             }
         });

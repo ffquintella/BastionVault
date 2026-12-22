@@ -22,11 +22,17 @@ use crate::{
         policy::ExternalShareLimits,
     },
     keys::viewer_fingerprint,
-    model::{GrantKind, GrantRecord, GrantState, ItemRef, ItemType, LeaseState, GRANT_PREFIX, REVOCATION_PREFIX},
+    model::{
+        GrantKind, GrantMode, GrantRecord, GrantState, ItemRef, ItemType, LeaseState, GRANT_PREFIX, REVOCATION_PREFIX,
+        VIEWER_PREFIX,
+    },
     notice::SenderEvent,
-    service::{AuditSink, DynamicSource, ItemSource, NewGrant, Service, ShareAuthorizer, STATIC_RISK_WARNING},
+    service::{
+        AuditSink, DynamicSource, ItemSource, NewGrant, Service, ShareAuthorizer, OFFLINE_RISK_WARNING,
+        STATIC_RISK_WARNING,
+    },
     storage::{Storage, StorageEntry},
-    token::{self, TokenBody, ViewerIdentity},
+    token::{self, TokenBody, ViewerIdentity, TOKEN_FORMAT_V1, TOKEN_FORMAT_V2},
     viewer_request::{self, ViewerAction, ViewerRequest, VIEWER_REQUEST_V1},
 };
 
@@ -330,6 +336,8 @@ fn new_grant(viewer: &str) -> NewGrant {
         label: "db password for ACME".into(),
         claim_code: None,
         created_by: "entity-1".into(),
+        mode: GrantMode::Online,
+        acknowledge_offline_risk: false,
     }
 }
 
@@ -979,6 +987,8 @@ async fn version_1_records_read_and_other_versions_are_refused() {
     put(&GRANT_V1.replacen(r#""version":1"#, r#""version":2"#, 1));
     assert!(f.svc.get_grant(id).await.is_err(), "a static grant is version 1, never 2");
     put(&GRANT_V1.replacen(r#""version":1"#, r#""version":3"#, 1));
+    assert!(f.svc.get_grant(id).await.is_err(), "version 3 is an offline grant, and this one is online");
+    put(&GRANT_V1.replacen(r#""version":1"#, r#""version":4"#, 1));
     assert!(f.svc.get_grant(id).await.is_err(), "a newer record is not guessed at");
     let dynamic = GRANT_V1
         .replacen(r#""version":1"#, r#""version":2"#, 1)
@@ -1433,4 +1443,194 @@ async fn a_reveal_that_is_taken_back_is_not_noticed() {
     *f.audit.fail_on.lock().unwrap() = None;
     f.act(ViewerAction::Reveal, &body).await.unwrap();
     assert_eq!(f.notices(), [(SenderEvent::Exhausted, 1)]);
+}
+
+// ── Offline grants (T615) ────────────────────────────────────────────
+
+fn offline_grant(viewer: &str) -> NewGrant {
+    NewGrant { mode: GrantMode::Offline, acknowledge_offline_risk: true, ..new_grant(viewer) }
+}
+
+fn refusal(err: RvError) -> (u16, String) {
+    match err {
+        RvError::ErrResponseStatus(code, msg) => (code, msg),
+        other => panic!("expected a status error, got {other:?}"),
+    }
+}
+
+impl Fx {
+    async fn set_offline(&self, allowed: bool, at: i64) -> Result<crate::model::ViewerRecord, RvError> {
+        self.svc.set_viewer_offline("acme-viewer", allowed, self.audit.as_ref(), at).await
+    }
+
+    fn logged(&self) -> String {
+        serde_json::to_string(&*self.audit.events.lock().unwrap()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_offline_grant_seals_the_secret_into_the_token_and_the_vault_serves_nothing_for_it() {
+    let f = fx().await;
+    let viewer = f.set_offline(true, NOW).await.unwrap();
+    assert!(viewer.offline_allowed);
+    let (g, text) = f.create(NewGrant { max_uses: Some(3), ..offline_grant("acme-viewer") }).await.unwrap();
+    assert_eq!((g.mode, g.state, g.version), (GrantMode::Offline, GrantState::Released, 3));
+    assert!(g.acknowledged_offline_risk && g.acknowledged_static_risk);
+
+    let body = f.open(&text, &f.viewer).await.unwrap();
+    assert_eq!(body.v, TOKEN_FORMAT_V2);
+    assert_eq!((body.max_uses, body.not_after, body.grant_id.as_str()), (3, NOW + 86_400, g.id.as_str()));
+    let payload = body.offline.as_ref().expect("an offline token carries its payload");
+    assert_eq!(payload.fields.get("password").map(String::as_str), Some(SECRET));
+    assert_eq!(payload.fields.len(), 1, "only the field the grant names");
+
+    assert!(!f.store.contains_bytes(SECRET.as_bytes()), "the secret is not copied into the engine");
+    assert!(!f.store.contains_bytes(text.as_bytes()), "the token is not stored");
+    assert_eq!(f.audit.names(), ["viewer.offline", "grant.create", "grant.offline_release"]);
+    let logged = f.logged();
+    assert!(!logged.contains(SECRET) && !logged.contains(&text) && !logged.contains(&g.token_nonce), "{logged}");
+    let release = f.audit.events.lock().unwrap()[2].1.clone();
+    assert_eq!((release["mode"].clone(), release["payload_fields"].clone()), (json!("offline"), json!(1)));
+
+    // The viewer enforces an offline grant alone: every redeem is refused
+    // and nothing is counted on the vault side.
+    for action in [ViewerAction::Activate, ViewerAction::Reveal, ViewerAction::ReportFailure] {
+        assert_eq!(status(f.act(action, &body).await.unwrap_err()), 410);
+    }
+    let after = f.grant(&g.id).await;
+    assert_eq!((after.state, after.uses, after.failures), (GrantState::Released, 0, 0));
+    assert!(f.svc.take_notices().is_empty(), "the vault sees no use of an offline grant to notice");
+}
+
+#[tokio::test]
+async fn an_online_token_never_carries_a_payload_even_for_an_offline_viewer() {
+    let f = fx().await;
+    f.set_offline(true, NOW).await.unwrap();
+    let (g, text) = f.create(new_grant("acme-viewer")).await.unwrap();
+    assert_eq!((g.mode, g.state, g.version), (GrantMode::Online, GrantState::Issued, 1));
+    let body = f.open(&text, &f.viewer).await.unwrap();
+    assert_eq!((body.v, body.offline.is_none()), (TOKEN_FORMAT_V1, true));
+    let raw = token::decode_text(&text).unwrap();
+    assert!(!raw.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+}
+
+#[tokio::test]
+async fn offline_is_refused_unless_the_viewer_the_rules_and_the_sender_all_allow_it() {
+    let f = fx().await;
+    let (code, msg) = refusal(f.create(offline_grant("acme-viewer")).await.unwrap_err());
+    assert!(code == 400 && msg.contains("does not accept offline"), "{msg}");
+
+    f.set_offline(true, NOW).await.unwrap();
+    let no_ack = NewGrant { acknowledge_offline_risk: false, ..offline_grant("acme-viewer") };
+    let (code, msg) = refusal(f.create(no_ack).await.unwrap_err());
+    assert!(code == 400 && msg.contains(OFFLINE_RISK_WARNING) && msg.contains("acknowledge_offline_risk"), "{msg}");
+    let no_static_ack = NewGrant { acknowledge_static_risk: false, ..offline_grant("acme-viewer") };
+    assert_eq!(status(f.create(no_static_ack).await.unwrap_err()), 400);
+    let dynamic =
+        NewGrant { mode: GrantMode::Offline, acknowledge_offline_risk: true, ..dynamic_grant("acme-viewer", 1) };
+    let (code, msg) = refusal(f.create(dynamic).await.unwrap_err());
+    assert!(code == 400 && msg.contains("dynamic"), "{msg}");
+    let claimed = NewGrant { claim_code: Some(Zeroizing::new("123456".into())), ..offline_grant("acme-viewer") };
+    let (code, msg) = refusal(f.create(claimed).await.unwrap_err());
+    assert!(code == 400 && msg.contains("claim code"), "{msg}");
+
+    // A rule that forbids static external shares forbids offline ones.
+    let limits = ExternalShareLimits { static_denied_by: vec!["no-static".into()], ..Default::default() };
+    let rule = Authz { allow: Some(limits), calls: Mutex::new(vec![]) };
+    let err = f.svc.create_grant(offline_grant("acme-viewer"), &rule, f.items.as_ref(), f.audit.as_ref(), NOW).await;
+    assert_eq!(status(err.unwrap_err()), 403);
+    let capped = Authz {
+        allow: Some(ExternalShareLimits { max_uses: Some(2), ..Default::default() }),
+        calls: Mutex::new(vec![]),
+    };
+    let input = NewGrant { max_uses: Some(3), ..offline_grant("acme-viewer") };
+    let err = f.svc.create_grant(input, &capped, f.items.as_ref(), f.audit.as_ref(), NOW).await;
+    assert_eq!(status(err.unwrap_err()), 403, "a rule's use cap binds an offline grant too");
+    let refused = Authz { allow: None, calls: Mutex::new(vec![]) };
+    let err = f.svc.create_grant(offline_grant("acme-viewer"), &refused, f.items.as_ref(), f.audit.as_ref(), NOW);
+    assert_eq!(status(err.await.unwrap_err()), 403, "share-external is still required");
+
+    assert!(f.svc.list_grants().await.unwrap().is_empty(), "no refusal left a grant behind");
+    assert!(!f.logged().contains("grant.offline_release"));
+}
+
+#[tokio::test]
+async fn a_secret_too_large_for_a_token_is_refused_offline_only() {
+    let f = fx().await;
+    f.set_offline(true, NOW).await.unwrap();
+    let big = "x".repeat(crate::model::MAX_OFFLINE_PAYLOAD_BYTES + 1);
+    f.items.data.lock().unwrap().insert(ITEM.into(), Map::from_iter([("password".to_string(), json!(big))]));
+    let (code, msg) = refusal(f.create(offline_grant("acme-viewer")).await.unwrap_err());
+    assert!(code == 400 && msg.contains("offline token"), "{msg}");
+    assert!(!msg.contains("xxxx"), "the refusal does not quote the secret");
+    assert!(f.svc.list_grants().await.unwrap().is_empty());
+    assert!(f.create(new_grant("acme-viewer")).await.is_ok(), "online, the size does not matter");
+}
+
+#[tokio::test]
+async fn an_offline_release_that_cannot_be_audited_hands_out_no_token() {
+    let f = fx().await;
+    f.set_offline(true, NOW).await.unwrap();
+    *f.audit.fail_on.lock().unwrap() = Some("grant.offline_release");
+    assert_eq!(status(f.create(offline_grant("acme-viewer")).await.unwrap_err()), 500);
+}
+
+#[tokio::test]
+async fn an_offline_grant_is_revoked_onto_the_list_and_expires_like_any_other() {
+    let f = fx().await;
+    f.set_offline(true, NOW).await.unwrap();
+    let (g, _) = f.create(offline_grant("acme-viewer")).await.unwrap();
+    let revoked = f.svc.revoke_grant(&g.id, f.audit.as_ref(), NOW).await.unwrap().unwrap();
+    assert_eq!((revoked.state, revoked.version), (GrantState::Revoked, 3));
+    let signed = f.request_with(&f.viewer, ViewerAction::Revocations, None, None, Some(0), NOW);
+    let list = f.svc.revocations(&signed.0, &signed.1, NOW).await.unwrap();
+    assert_eq!(list["revocations"], json!([{ "seq": 1, "grant_id": g.id, "reason": "revoked", "at": NOW }]));
+
+    let (g, _) = f.create(NewGrant { ttl_secs: Some(60), ..offline_grant("acme-viewer") }).await.unwrap();
+    let expired = f.svc.revoke_grant(&g.id, f.audit.as_ref(), NOW + 60).await.unwrap().unwrap();
+    assert_eq!(expired.state, GrantState::Expired);
+    assert!(f.audit.names().contains(&"grant.expire".to_string()));
+}
+
+#[tokio::test]
+async fn turning_offline_off_revokes_the_offline_grants_only() {
+    let f = fx().await;
+    assert_eq!(status(f.svc.set_viewer_offline("nobody", true, f.audit.as_ref(), NOW).await.unwrap_err()), 404);
+    f.set_offline(true, NOW).await.unwrap();
+    let stored = f.store.map.lock().unwrap().get(&format!("{VIEWER_PREFIX}acme-viewer")).cloned().unwrap();
+    assert!(String::from_utf8(stored).unwrap().contains(r#""version":2"#), "an opted-in viewer is version 2");
+    let (offline, _) = f.create(offline_grant("acme-viewer")).await.unwrap();
+    let (online, _) = f.create(new_grant("acme-viewer")).await.unwrap();
+
+    let viewer = f.set_offline(false, NOW + 1).await.unwrap();
+    assert!(!viewer.offline_allowed);
+    assert_eq!(viewer.next_revocation_seq, 2, "one grant ended, one entry listed");
+    assert_eq!(f.grant(&offline.id).await.state, GrantState::Revoked);
+    assert_eq!(f.grant(&online.id).await.state, GrantState::Issued, "online grants are untouched");
+    let revoke = f.audit.events.lock().unwrap().iter().find(|(n, _)| n == "grant.revoke").cloned().unwrap();
+    assert_eq!(revoke.1["cause"], json!("viewer_offline_disabled"));
+    let stored = f.store.map.lock().unwrap().get(&format!("{VIEWER_PREFIX}acme-viewer")).cloned().unwrap();
+    assert!(String::from_utf8(stored).unwrap().contains(r#""version":1"#), "back to a version 1 viewer");
+    assert_eq!(status(f.create(offline_grant("acme-viewer")).await.unwrap_err()), 400);
+
+    let again = f.set_offline(false, NOW + 2).await.unwrap();
+    assert_eq!(again.next_revocation_seq, 2, "turning it off twice ends nothing twice");
+    let last = f.audit.events.lock().unwrap().last().cloned().unwrap();
+    assert_eq!((last.0.as_str(), last.1["changed"].clone()), ("viewer.offline", json!(false)));
+
+    f.svc.disable_viewer("acme-viewer", f.audit.as_ref(), NOW + 3).await.unwrap();
+    assert_eq!(status(f.set_offline(true, NOW + 4).await.unwrap_err()), 400, "a disabled viewer stays off");
+}
+
+#[tokio::test]
+async fn new_viewer_keys_ask_for_the_offline_opt_in_again() {
+    let f = fx().await;
+    f.set_offline(true, NOW).await.unwrap();
+    let (g, _) = f.create(offline_grant("acme-viewer")).await.unwrap();
+    let rotated = ViewerKeys::new("acme-viewer");
+    let (kem, dsa, fp) = rotated.b64();
+    let viewer = f.svc.rotate_viewer("acme-viewer", &kem, &dsa, &fp, f.audit.as_ref(), NOW).await.unwrap();
+    assert!(!viewer.offline_allowed && viewer.version == 1);
+    assert_eq!(f.grant(&g.id).await.state, GrantState::Revoked, "the old keys' offline grant ends");
+    assert_eq!(status(f.create(offline_grant("acme-viewer")).await.unwrap_err()), 400);
 }

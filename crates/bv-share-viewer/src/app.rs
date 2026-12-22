@@ -29,7 +29,7 @@ use crate::{
     keystore::ViewerKeys,
     lockout::{Gate, LockoutState},
     pin::{self, PinHash},
-    store::{GrantLocal, LocalState, Store, StoreBody, StoreError},
+    store::{GrantLocal, LocalState, OfflineUses, Store, StoreBody, StoreError},
     vault::{RequestFor, RequestSigner, VaultLink, VaultReply},
 };
 
@@ -60,6 +60,9 @@ pub struct AppConfig {
     /// Its fingerprint: the `audience` of every request.
     pub audience: String,
     pub reveal_hide_secs: u64,
+    /// The viewer side of the offline opt-in (T615), off by default. Without
+    /// it an offline token answers the uniform 410.
+    pub allow_offline: bool,
 }
 
 /// What a request comes to, before it is HTML.
@@ -232,12 +235,24 @@ impl<L: VaultLink> App<L> {
         if now >= body.not_after || !valid_grant_id(&body.grant_id) {
             return None;
         }
-        let store = self.store();
-        if store.body().revoked.contains_key(&body.grant_id) {
+        let offline = body.offline.is_some();
+        if offline && !self.cfg.allow_offline {
+            log::info!("grant {}: an offline share, and this viewer does not accept them", body.grant_id);
             return None;
         }
-        match store.body().grants.get(&body.grant_id) {
+        let store = self.store();
+        let local = store.body();
+        if local.revoked.contains_key(&body.grant_id) {
+            return None;
+        }
+        // Offline, this viewer is the only check: the clock may not run back,
+        // and a token older than this store may have been counted in a lost one.
+        if offline && (local.offline_now(now) >= body.not_after || body.created_at < local.offline_floor) {
+            return None;
+        }
+        match local.grants.get(&body.grant_id) {
             Some(g) if g.state != LocalState::Active || g.lockout.is_locked() => None,
+            Some(g) if g.offline.is_some() != offline => None,
             _ => Some(body),
         }
     }
@@ -343,6 +358,10 @@ impl<L: VaultLink> App<L> {
             log::error!("could not hash a new PIN");
             return Outcome::Unavailable;
         };
+        if body.offline.is_some() {
+            // Nothing to activate at the vault, and no claim code to check.
+            return self.record_enrollment(body, token, hash, now);
+        }
         let what = RequestFor {
             action: ViewerAction::Activate,
             grant_id: Some(&body.grant_id),
@@ -387,6 +406,7 @@ impl<L: VaultLink> App<L> {
             lockout: LockoutState::default(),
             last_wrong: None,
             unreported_failures: 0,
+            offline: body.offline.as_ref().map(|_| OfflineUses { uses: 0, max_uses: body.max_uses }),
         };
         let stored = self.update(|b| {
             b.prune(now, MAX_TTL_SECS as i64, PRUNE_GRACE_SECS);
@@ -453,10 +473,14 @@ impl<L: VaultLink> App<L> {
         // Count first, durably; act on the comparison second.
         let before = record.lockout;
         let counted = self.update(|b| {
+            b.observe_clock(now);
             let g = b.grants.get_mut(grant_id)?;
             g.lockout.record_failure(now);
             g.last_wrong = Some(derived_hex.to_string());
-            g.unreported_failures = g.unreported_failures.saturating_add(1);
+            // An offline grant's failures stay here: the vault takes none.
+            if g.offline.is_none() {
+                g.unreported_failures = g.unreported_failures.saturating_add(1);
+            }
             let locked_here = g.lockout.is_locked() && g.state == LocalState::Active;
             if locked_here {
                 g.state = LocalState::Locked;
@@ -474,7 +498,9 @@ impl<L: VaultLink> App<L> {
                 let g = b.grants.get_mut(grant_id)?;
                 g.lockout = LockoutState::after_success(&before);
                 g.last_wrong = None;
-                g.unreported_failures = g.unreported_failures.saturating_sub(1);
+                if g.offline.is_none() {
+                    g.unreported_failures = g.unreported_failures.saturating_sub(1);
+                }
                 if locked_here && g.state == LocalState::Locked {
                     g.state = record.state;
                 }
@@ -492,8 +518,10 @@ impl<L: VaultLink> App<L> {
         }
 
         log::info!("grant {grant_id}: wrong PIN");
-        if let Flush::Gone = self.flush_failures(body, client_addr, now).await {
-            return Outcome::Gone;
+        if record.offline.is_none() {
+            if let Flush::Gone = self.flush_failures(body, client_addr, now).await {
+                return Outcome::Gone;
+            }
         }
         match self.record(grant_id) {
             Some(g) if g.state == LocalState::Active && !g.lockout.is_locked() => {
@@ -600,6 +628,9 @@ impl<L: VaultLink> App<L> {
                 status: 403,
             };
         }
+        if body.offline.is_some() {
+            return self.reveal_offline(&body, now);
+        }
         match self.flush_failures(&body, client_addr, now).await {
             Flush::Delivered => {}
             Flush::Gone => return Outcome::Gone,
@@ -658,6 +689,50 @@ impl<L: VaultLink> App<L> {
         }
         log::info!("grant {grant_id}: revealed (use {uses} of {max_uses})");
         Outcome::Revealed { fields, uses_left: max_uses.saturating_sub(uses) }
+    }
+
+    /// An offline reveal: the use is counted and made durable first, and the
+    /// payload is shown only once that write stands. A store that cannot be
+    /// written shows nothing.
+    fn reveal_offline(&self, body: &TokenBody, now: i64) -> Outcome {
+        let grant_id = body.grant_id.as_str();
+        let Some(payload) = body.offline.as_ref() else {
+            return Outcome::Gone;
+        };
+        let counted = self.update(|b| {
+            b.observe_clock(now);
+            let g = b.grants.get_mut(grant_id)?;
+            let limit = body.max_uses.min(g.offline?.max_uses);
+            let o = g.offline.as_mut()?;
+            if g.state != LocalState::Active || o.uses >= limit {
+                return None;
+            }
+            o.uses += 1;
+            let uses = o.uses;
+            if uses >= limit {
+                g.state = LocalState::Gone;
+            }
+            Some((uses, limit))
+        });
+        let (uses, limit) = match counted {
+            Ok(Some(counted)) => counted,
+            Ok(None) => return Outcome::Gone,
+            Err(_) => return Outcome::Unavailable,
+        };
+        let fields = payload.fields.iter().map(|(name, value)| (name.clone(), Zeroizing::new(value.clone()))).collect();
+        log::info!("grant {grant_id}: revealed offline (use {uses} of {limit}, counted by this viewer)");
+        Outcome::Revealed { fields, uses_left: limit.saturating_sub(uses) }
+    }
+
+    /// Write the clock down while the vault cannot be reached, so offline
+    /// expiry holds against a clock turned back later. A no-op unless this
+    /// viewer accepts offline shares.
+    pub fn note_clock(&self) -> Result<(), StoreError> {
+        if !self.cfg.allow_offline {
+            return Ok(());
+        }
+        let now = self.now();
+        self.update(|b| b.observe_clock(now))
     }
 
     /// Pull this viewer's revocation list from the vault and apply it.

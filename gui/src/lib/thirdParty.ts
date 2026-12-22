@@ -9,7 +9,18 @@ import { invoke } from "./invoke";
 import { extractError } from "./error";
 
 export type GrantKind = "static" | "dynamic";
-export type GrantState = "issued" | "activated" | "active" | "exhausted" | "expired" | "revoked" | "locked";
+/** T615: an offline grant carries its static secret inside the token. */
+export type GrantMode = "online" | "offline";
+/** `released`: an offline grant, whose uses only its viewer sees (T615). */
+export type GrantState =
+  | "issued"
+  | "activated"
+  | "active"
+  | "released"
+  | "exhausted"
+  | "expired"
+  | "revoked"
+  | "locked";
 export type LeaseState = "live" | "revoked" | "gone" | "revoke_deferred" | "revoke_failed";
 
 /** Data plus the engine's warnings (static risk, "shown once", failed lease revokes). */
@@ -27,6 +38,8 @@ export interface ViewerInfo {
   fingerprint: string;
   epoch: number;
   disabled: boolean;
+  /** T615 and later servers: whether offline grants may target this viewer. */
+  offline_allowed?: boolean;
 }
 
 export interface Viewer extends ViewerInfo {
@@ -54,8 +67,11 @@ export interface SigningKey {
 export interface GrantInfo {
   viewer: string;
   kind: GrantKind;
+  /** T615 and later servers; absent means online. */
+  mode?: GrantMode;
   state: GrantState;
-  uses: number;
+  /** `null` for an offline grant: only its viewer counts them. */
+  uses: number | null;
   max_uses: number;
   not_after: number;
   label: string;
@@ -87,17 +103,20 @@ export interface Grant {
   viewer: string;
   viewer_epoch: number;
   kind: GrantKind;
+  mode?: GrantMode;
   item: GrantItem;
   label: string;
   state: GrantState;
-  uses: number;
+  /** `null` for an offline grant, like `failures`. */
+  uses: number | null;
   max_uses: number;
-  failures: number;
+  failures: number | null;
   max_failures: number;
   created_at: number;
   not_after: number;
   claim_code_required: boolean;
   acknowledged_static_risk: boolean;
+  acknowledged_offline_risk?: boolean;
   created_by: string;
   activated_at: number | null;
   last_reveal_at: number | null;
@@ -122,6 +141,9 @@ export interface NewGrantRequest {
   acknowledge_static_risk: boolean;
   label?: string | null;
   claim_code?: string | null;
+  /** Online when absent. */
+  mode?: GrantMode;
+  acknowledge_offline_risk?: boolean;
 }
 
 // ── Bounds (the engine's, `model.rs`; it refuses, never clamps) ─────
@@ -141,6 +163,12 @@ export const STATIC_RISK_WARNING =
   "Static passwords stay valid after this share ends and cannot be taken back. " +
   "Dynamic credentials are safer: they are created for this share and revoked when it ends.";
 
+/** The engine's offline warning, word for word (`service.rs`, OFFLINE_RISK_WARNING). */
+export const OFFLINE_RISK_WARNING =
+  "An offline share carries the secret inside the token. The viewer alone counts its uses, checks its PIN " +
+  "and expiry, and learns of a revocation only when it next reaches the vault: on a compromised or cloned " +
+  "viewer, use counts and revocation are best effort. Online shares keep the vault as the authority.";
+
 // ── Commands ────────────────────────────────────────────────────────
 
 export const tpEnableMount = () => invoke<void>("third_party_enable_mount");
@@ -152,6 +180,9 @@ export const tpRotateViewer = (name: string, keys: ViewerKeys) =>
   invoke<TpResponse<Viewer>>("third_party_rotate_viewer", { name, keys: cleanKeys(keys) });
 export const tpDisableViewer = (name: string) =>
   invoke<TpResponse<Viewer>>("third_party_disable_viewer", { name });
+/** T615: allow or forbid offline grants; forbidding revokes the viewer's live offline grants. */
+export const tpSetViewerOffline = (name: string, allowed: boolean) =>
+  invoke<TpResponse<Viewer>>("third_party_set_viewer_offline", { name, allowed });
 export const tpSigningKey = () => invoke<TpResponse<SigningKey>>("third_party_signing_key");
 export const tpListGrants = () => invoke<TpList<GrantInfo>>("third_party_list_grants");
 export const tpReadGrant = (id: string) => invoke<TpResponse<Grant>>("third_party_read_grant", { id });
@@ -170,6 +201,8 @@ export function tpCreateGrant(req: NewGrantRequest) {
     acknowledge_static_risk: req.kind === "static" && req.acknowledge_static_risk,
     label: req.label?.trim() || null,
     claim_code: req.claim_code ? req.claim_code : null,
+    mode: req.mode === "offline" ? "offline" : "online",
+    acknowledge_offline_risk: req.mode === "offline" && req.acknowledge_offline_risk === true,
   };
   return invoke<TpResponse<CreatedGrant>>("third_party_create_grant", { request });
 }
@@ -206,6 +239,9 @@ export interface ShareFormInput {
   label: string;
   claimCode: string;
   version?: number | null;
+  /** Online when absent. */
+  mode?: GrantMode;
+  acknowledgedOffline?: boolean;
 }
 
 /** Everything the engine would refuse, said before the request is sent. */
@@ -231,6 +267,13 @@ export function shareFormProblems(f: ShareFormInput): string[] {
   }
   if (f.version !== undefined && f.version !== null && (!Number.isInteger(f.version) || f.version < 1)) {
     out.push("A version starts at 1; leave it empty for the current one.");
+  }
+  if (f.mode === "offline") {
+    if (f.kind !== "static") out.push("An offline share carries a static secret; a dynamic share is always online.");
+    if (code > 0) out.push("An offline share takes no claim code: the vault never sees it activated.");
+    if (!f.acknowledgedOffline) {
+      out.push("Acknowledge that the viewer alone enforces an offline share's uses and revocation.");
+    }
   }
   return out;
 }
@@ -314,6 +357,7 @@ export function isTerminal(state: GrantState): boolean {
 export function stateVariant(state: GrantState): "success" | "warning" | "error" | "info" | "neutral" {
   switch (state) {
     case "issued":
+    case "released":
       return "info";
     case "activated":
     case "active":

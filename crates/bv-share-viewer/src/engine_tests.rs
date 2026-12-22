@@ -13,7 +13,7 @@ use std::{
 };
 
 use bv_engine_third_party::{
-    model::{GrantKind, GrantRecord, GrantState, ItemRef, ItemType},
+    model::{GrantKind, GrantMode, GrantRecord, GrantState, ItemRef, ItemType},
     service::{AuditSink, ItemSource, NewGrant, Service, ShareAuthorizer},
     viewer_request,
 };
@@ -180,6 +180,19 @@ struct Fx {
 }
 
 async fn fx() -> Fx {
+    fx_with(false).await
+}
+
+/// A viewer started with `--allow-offline`, registered as accepting offline
+/// shares at the vault too.
+async fn fx_offline() -> Fx {
+    let fx = fx_with(true).await;
+    let v = &fx.vault;
+    v.svc.set_viewer_offline(VIEWER, true, &v.audit, NOW).await.unwrap();
+    fx
+}
+
+async fn fx_with(allow_offline: bool) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let clock = Arc::new(AtomicI64::new(NOW));
     let svc = Service::new(Arc::new(MemStorage::default()));
@@ -198,6 +211,7 @@ async fn fx() -> Fx {
         vault_dsa_public_key: pinned.public_key,
         audience: pinned.fingerprint,
         reveal_hide_secs: 60,
+        allow_offline,
     };
     let store = open_store(dir.path(), &keys);
     let app = Arc::new(App::new(
@@ -216,6 +230,20 @@ impl Fx {
     }
 
     async fn create(&self, viewer: &str, max_uses: i64, claim_code: Option<&str>) -> (String, String) {
+        self.create_in(GrantMode::Online, viewer, max_uses, claim_code).await
+    }
+
+    async fn create_offline(&self, max_uses: i64) -> (String, String) {
+        self.create_in(GrantMode::Offline, VIEWER, max_uses, None).await
+    }
+
+    async fn create_in(
+        &self,
+        mode: GrantMode,
+        viewer: &str,
+        max_uses: i64,
+        claim_code: Option<&str>,
+    ) -> (String, String) {
         let input = NewGrant {
             viewer: viewer.into(),
             item: ItemRef { item_type: ItemType::Kv, path: ITEM.into(), field: Some("password".into()), version: None },
@@ -226,6 +254,8 @@ impl Fx {
             label: "db password for ACME".into(),
             claim_code: claim_code.map(|c| Zeroizing::new(c.to_string())),
             created_by: "entity-1".into(),
+            mode,
+            acknowledge_offline_risk: mode == GrantMode::Offline,
         };
         let v = &self.vault;
         let (grant, token) = v.svc.create_grant(input, &Allow, &v.items, &v.audit, v.now()).await.unwrap();
@@ -348,4 +378,56 @@ async fn a_token_for_another_viewer_is_gone_and_a_rotated_viewer_is_refused() {
     assert_eq!(label(&fx.app.pin(enroll_form(&token, PIN, PIN, None), CLIENT).await), "unavailable");
     assert!(fx.app.sync_revocations().await.is_err());
     assert_eq!(fx.grant(&id).await.state, GrantState::Revoked);
+}
+
+// ── Offline shares (T615) ────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_offline_share_goes_from_grant_to_secret_without_a_redeem() {
+    let fx = fx_offline().await;
+    let (token, id) = fx.create_offline(2).await;
+    assert_eq!(fx.grant(&id).await.state, GrantState::Released);
+    assert_eq!(fx.vault.events("grant.offline_release").len(), 1);
+
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "enroll 200 ");
+    let n = nonce(fx.app.pin(enroll_form(&token, PIN, PIN, None), CLIENT).await);
+    assert_eq!(revealed_secret(fx.app.reveal(reveal_form(&token, &n), CLIENT).await), (SECRET.to_string(), 1));
+    let n = nonce(fx.app.pin(pin_form(&token, PIN), CLIENT).await);
+    assert_eq!(revealed_secret(fx.app.reveal(reveal_form(&token, &n), CLIENT).await).1, 0);
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "gone");
+
+    // The vault saw none of it, and counts nothing it cannot see.
+    let g = fx.grant(&id).await;
+    assert_eq!((g.state, g.uses, g.failures), (GrantState::Released, 0, 0));
+    assert!(fx.vault.events("grant.activate").is_empty() && fx.vault.events("grant.reveal").is_empty());
+}
+
+#[tokio::test]
+async fn an_offline_share_revoked_at_the_vault_ends_at_the_viewers_next_sync() {
+    let fx = fx_offline().await;
+    let (token, id) = fx.create_offline(3).await;
+    let n = nonce(fx.app.pin(enroll_form(&token, PIN, PIN, None), CLIENT).await);
+    revealed_secret(fx.app.reveal(reveal_form(&token, &n), CLIENT).await);
+    let v = &fx.vault;
+    v.svc.revoke_grant(&id, &v.audit, v.now()).await.unwrap();
+    // Best effort: until the viewer syncs, it does not know.
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "unlock 200 ");
+    assert_eq!(fx.app.sync_revocations().await.unwrap(), 1);
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "gone");
+
+    // Turning offline off at the vault revokes the rest the same way.
+    let (other, _) = fx.create_offline(1).await;
+    v.svc.set_viewer_offline(VIEWER, false, &v.audit, v.now()).await.unwrap();
+    assert_eq!(fx.app.sync_revocations().await.unwrap(), 1);
+    assert_eq!(label(&fx.app.open(&token_form(&other))), "gone");
+}
+
+#[tokio::test]
+async fn a_viewer_without_allow_offline_refuses_the_vaults_offline_token() {
+    let fx = fx().await;
+    let v = &fx.vault;
+    v.svc.set_viewer_offline(VIEWER, true, &v.audit, NOW).await.unwrap();
+    let (token, _) = fx.create_offline(1).await;
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "gone");
+    assert_eq!(label(&fx.app.pin(enroll_form(&token, PIN, PIN, None), CLIENT).await), "gone");
 }

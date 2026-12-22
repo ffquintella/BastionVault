@@ -20,7 +20,7 @@ use bv_crypto::{MlDsa65Keypair, MlDsa65Provider};
 use bv_engine_third_party::{
     keys::signer_fingerprint,
     model::{GrantKind, ItemRef, ItemType},
-    token::{self, TokenBody, TOKEN_FORMAT_V1},
+    token::{self, OfflinePayload, TokenBody, TOKEN_FORMAT_V1, TOKEN_FORMAT_V2},
     viewer_request::{self, ViewerAction},
 };
 use bytes::Bytes;
@@ -50,7 +50,7 @@ use crate::{
     http::{self, Server, MAX_FORM_BYTES, POSTS_PER_MINUTE},
     keystore::{self, OperatorKey, ViewerKeys},
     pin,
-    store::{LocalState, Store, StoreBody, StoreError, STORE_FILE},
+    store::{LocalState, OfflineUses, Store, StoreBody, StoreError, STORE_FILE},
     tls,
     vault::{HttpsVaultLink, LinkError, VaultAddr, VaultLink, VaultReply},
 };
@@ -73,7 +73,7 @@ pub(crate) fn operator_key() -> OperatorKey {
 pub(crate) fn open_store(dir: &Path, keys: &ViewerKeys) -> Store {
     match Store::open(dir, keys.store_mac_key(), VIEWER, 1) {
         Ok(store) => store,
-        Err(StoreError::Missing) => Store::create(dir, keys.store_mac_key(), VIEWER, 1).unwrap(),
+        Err(StoreError::Missing) => Store::create(dir, keys.store_mac_key(), VIEWER, 1, NOW).unwrap(),
         Err(e) => panic!("store: {e}"),
     }
 }
@@ -287,6 +287,7 @@ struct Fx {
     clock: Arc<AtomicI64>,
     app: Arc<App<FakeLink>>,
     next_id: AtomicU64,
+    allow_offline: bool,
 }
 
 fn start(
@@ -294,6 +295,7 @@ fn start(
     vault: &Arc<Mutex<FakeVault>>,
     signer: &MlDsa65Keypair,
     clock: &Arc<AtomicI64>,
+    allow_offline: bool,
 ) -> (Arc<App<FakeLink>>, Vec<u8>) {
     let (keys, _) = keystore::load_or_create(dir, &operator_key(), NOW).unwrap();
     let store = open_store(dir, &keys);
@@ -306,6 +308,7 @@ fn start(
         vault_dsa_public_key: signer.public_key().to_vec(),
         audience: signer_fingerprint(signer.public_key()),
         reveal_hide_secs: 60,
+        allow_offline,
     };
     let c = clock.clone();
     (Arc::new(App::new(cfg, keys, store, link, Arc::new(move || c.load(Ordering::SeqCst)))), kem_public_key)
@@ -313,17 +316,26 @@ fn start(
 
 impl Fx {
     fn new() -> Self {
+        Self::with(false)
+    }
+
+    /// A viewer started with `--allow-offline`.
+    fn offline() -> Self {
+        Self::with(true)
+    }
+
+    fn with(allow_offline: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let vault = Arc::new(Mutex::new(FakeVault::default()));
         let signer = MlDsa65Provider.generate_keypair().unwrap();
         let clock = Arc::new(AtomicI64::new(NOW));
-        let (app, kem_public_key) = start(dir.path(), &vault, &signer, &clock);
-        Fx { dir, vault, signer, kem_public_key, clock, app, next_id: AtomicU64::new(1) }
+        let (app, kem_public_key) = start(dir.path(), &vault, &signer, &clock, allow_offline);
+        Fx { dir, vault, signer, kem_public_key, clock, app, next_id: AtomicU64::new(1), allow_offline }
     }
 
     /// Stop the viewer and start it again on the same data directory.
     fn restart(&mut self) {
-        self.app = start(self.dir.path(), &self.vault, &self.signer, &self.clock).0;
+        self.app = start(self.dir.path(), &self.vault, &self.signer, &self.clock, self.allow_offline).0;
     }
 
     fn advance(&self, secs: i64) {
@@ -349,7 +361,21 @@ impl Fx {
                 version: None,
             },
             label: "db password for ACME".into(),
+            offline: None,
         }
+    }
+
+    /// An offline token's body (T615): the secret rides inside it.
+    fn offline_body(&self, max_uses: u32) -> TokenBody {
+        let payload = OfflinePayload { fields: [("password".to_string(), SECRET.to_string())].into() };
+        TokenBody { v: TOKEN_FORMAT_V2, offline: Some(payload), ..self.body(max_uses) }
+    }
+
+    /// An offline grant's token. The vault serves nothing for it, so the
+    /// simulated one does not know it.
+    fn offline_grant(&self, max_uses: u32) -> (String, String) {
+        let body = self.offline_body(max_uses);
+        (self.seal(&body), body.grant_id.clone())
     }
 
     fn seal(&self, body: &TokenBody) -> String {
@@ -449,7 +475,7 @@ async fn every_share_that_cannot_be_opened_gets_the_same_410() {
     };
     let newer_format = {
         let mut bytes = token::decode_text(&good).unwrap();
-        bytes[4] = TOKEN_FORMAT_V1 + 1;
+        bytes[4] = TOKEN_FORMAT_V2 + 1;
         token::encode_text(&bytes)
     };
     let tampered = {
@@ -476,6 +502,7 @@ async fn every_share_that_cannot_be_opened_gets_the_same_410() {
         ("malformed grant id", bad_grant_id),
         ("another signer", other_signer),
         ("revoked here", revoked),
+        ("offline, not accepted here", fx.seal(&fx.offline_body(1))),
     ];
 
     let server = Server::new(fx.app.clone());
@@ -932,6 +959,254 @@ async fn revocations_from_the_vault_end_shares_here() {
     fx.vault.lock().unwrap().offline = true;
     assert!(fx.app.sync_revocations().await.is_err());
     assert_eq!(fx.count(Activate), 1, "the revoked tokens never reached the vault");
+}
+
+// ── Offline shares (T615) ────────────────────────────────────────────
+
+impl Fx {
+    /// Take the simulated vault off the network.
+    fn unplug(&self) {
+        self.vault.lock().unwrap().offline = true;
+    }
+
+    fn offline_uses(&self, id: &str) -> Option<OfflineUses> {
+        self.on_disk().0.grants[id].offline
+    }
+}
+
+#[tokio::test]
+async fn an_offline_share_opens_and_reveals_here_without_the_vault() {
+    let fx = Fx::offline();
+    fx.unplug();
+    let (token, id) = fx.offline_grant(2);
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "enroll 200 ");
+    // A claim code typed by mistake is ignored: there is nothing to check it against.
+    let n = nonce(fx.app.pin(enroll_form(&token, PIN, PIN, Some("123456")), CLIENT).await);
+    assert_eq!(fx.offline_uses(&id), Some(OfflineUses { uses: 0, max_uses: 2 }));
+    assert_eq!(revealed_secret(fx.reveal(&token, &n).await), (SECRET.to_string(), 1));
+    let n = nonce(fx.unlock(&token, PIN).await);
+    assert_eq!(revealed_secret(fx.reveal(&token, &n).await), (SECRET.to_string(), 0));
+
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "gone");
+    assert_eq!(label(&fx.unlock(&token, PIN).await), "gone");
+    assert!(fx.calls().is_empty(), "nothing reached the vault");
+    let (body, _) = fx.on_disk();
+    assert_eq!(body.grants[&id].state, LocalState::Gone);
+    assert_eq!(body.grants[&id].offline, Some(OfflineUses { uses: 2, max_uses: 2 }));
+    for entry in std::fs::read_dir(fx.dir.path()).unwrap() {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        for needle in [SECRET.as_bytes(), PIN.as_bytes(), &token.as_bytes()[..48]] {
+            assert!(!bytes.windows(needle.len()).any(|w| w == needle), "nothing secret on disk");
+        }
+    }
+}
+
+#[tokio::test]
+async fn offline_uses_are_enforced_here_at_1_and_at_100() {
+    let fx = Fx::offline();
+    fx.unplug();
+    let (once, id) = fx.offline_grant(1);
+    let n = fx.enroll(&once).await;
+    assert_eq!(revealed_secret(fx.reveal(&once, &n).await).1, 0);
+    assert_eq!(label(&fx.app.open(&token_form(&once))), "gone");
+    assert_eq!(label(&fx.unlock(&once, PIN).await), "gone");
+    assert_eq!(label(&fx.reveal(&once, &n).await), "gone");
+    assert_eq!(fx.offline_uses(&id).unwrap().uses, 1);
+
+    let (hundred, id) = fx.offline_grant(100);
+    let mut n = fx.enroll(&hundred).await;
+    for used in 1..=100u32 {
+        assert_eq!(revealed_secret(fx.reveal(&hundred, &n).await).1, 100 - used, "use {used}");
+        if used < 100 {
+            n = nonce(fx.unlock(&hundred, PIN).await);
+        }
+    }
+    assert_eq!(label(&fx.unlock(&hundred, PIN).await), "gone");
+    assert_eq!(fx.offline_uses(&id), Some(OfflineUses { uses: 100, max_uses: 100 }));
+    assert!(fx.calls().is_empty());
+}
+
+#[tokio::test]
+async fn offline_counts_survive_a_restart() {
+    let mut fx = Fx::offline();
+    fx.unplug();
+    let (token, id) = fx.offline_grant(3);
+    let n = fx.enroll(&token).await;
+    assert_eq!(revealed_secret(fx.reveal(&token, &n).await).1, 2);
+    fx.restart();
+    fx.unplug();
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "unlock 200 ", "enrolled before the restart");
+    let n = nonce(fx.unlock(&token, PIN).await);
+    assert_eq!(revealed_secret(fx.reveal(&token, &n).await).1, 1);
+    fx.unlock(&token, &wrong(1)).await;
+    fx.restart();
+    assert_eq!(fx.on_disk().0.grants[&id].lockout.total_failures, 1, "failures too");
+    let n = nonce(fx.unlock(&token, PIN).await);
+    assert_eq!(revealed_secret(fx.reveal(&token, &n).await).1, 0);
+    fx.restart();
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "gone");
+}
+
+#[tokio::test]
+async fn an_offline_use_that_cannot_be_written_shows_nothing() {
+    let fx = Fx::offline();
+    let (token, id) = fx.offline_grant(2);
+    let n = fx.enroll(&token).await;
+    let path = fx.dir.path().join(STORE_FILE);
+    let good = std::fs::read(&path).unwrap();
+    let mut bad = good.clone();
+    let mid = bad.len() / 2;
+    bad[mid] ^= 1;
+    std::fs::write(&path, &bad).unwrap();
+    assert_eq!(label(&fx.reveal(&token, &n).await), "unavailable", "no durable count, no secret");
+    std::fs::write(&path, &good).unwrap();
+    assert_eq!(fx.offline_uses(&id).unwrap().uses, 0);
+}
+
+#[tokio::test]
+async fn offline_expiry_is_checked_here_and_the_clock_cannot_run_back() {
+    let fx = Fx::offline();
+    fx.unplug();
+    let (token, _) = fx.offline_grant(3);
+    let n = fx.enroll(&token).await;
+    revealed_secret(fx.reveal(&token, &n).await);
+    fx.advance(3600);
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "gone", "expired by the clock");
+    // The vault is unreachable, so the poll loop writes the clock down.
+    assert!(fx.app.sync_revocations().await.is_err());
+    fx.app.note_clock().unwrap();
+    fx.advance(-3000);
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "gone", "a clock turned back does not revive it");
+    assert_eq!(label(&fx.unlock(&token, PIN).await), "gone");
+    // A token never opened before is held to the same clock.
+    let (fresh, _) = fx.offline_grant(1);
+    assert_eq!(label(&fx.app.open(&token_form(&fresh))), "gone");
+}
+
+#[tokio::test]
+async fn an_offline_token_older_than_the_store_is_refused() {
+    let mut fx = Fx::offline();
+    let older = {
+        let mut body = fx.offline_body(1);
+        body.created_at = NOW - 1;
+        fx.seal(&body)
+    };
+    assert_eq!(label(&fx.app.open(&token_form(&older))), "gone", "sealed before this store existed");
+
+    // A store that was lost (or deleted to reset the counts) and started
+    // again empty: what was sealed before it cannot be counted afresh.
+    let (token, _) = fx.offline_grant(2);
+    let n = fx.enroll(&token).await;
+    revealed_secret(fx.reveal(&token, &n).await);
+    fx.advance(10);
+    std::fs::remove_file(fx.dir.path().join(STORE_FILE)).unwrap();
+    let (keys, _) = keystore::load_or_create(fx.dir.path(), &operator_key(), NOW).unwrap();
+    Store::create(fx.dir.path(), keys.store_mac_key(), VIEWER, 1, NOW + 10).unwrap();
+    fx.restart();
+    assert_eq!(label(&fx.app.open(&token_form(&token))), "gone");
+    let (later, _) = {
+        let mut body = fx.offline_body(1);
+        body.created_at = NOW + 10;
+        let id = body.grant_id.clone();
+        (fx.seal(&body), id)
+    };
+    assert_eq!(label(&fx.app.open(&token_form(&later))), "enroll 200 ", "sealed after it: fine");
+}
+
+#[tokio::test]
+async fn wrong_pins_on_an_offline_share_lock_it_here_and_nothing_is_reported() {
+    let fx = Fx::offline();
+    fx.unplug();
+    let (token, id) = fx.offline_grant(1);
+    fx.enroll(&token).await;
+    let mut delay = 15;
+    for i in 1..=10 {
+        let o = fx.unlock(&token, &wrong(i)).await;
+        if i == 10 {
+            assert_eq!(label(&o), "gone");
+        } else {
+            assert!(label(&o).starts_with("unlock 403 Wrong PIN."), "{}", label(&o));
+        }
+        if i >= 5 {
+            delay *= 2;
+            fx.advance(delay);
+        }
+    }
+    assert_eq!(label(&fx.unlock(&token, PIN).await), "gone");
+    let (body, _) = fx.on_disk();
+    assert_eq!((body.grants[&id].state, body.grants[&id].unreported_failures), (LocalState::Locked, 0));
+    assert!(fx.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_revocation_reaches_an_offline_share_at_the_next_sync() {
+    let fx = Fx::offline();
+    let (token, id) = fx.offline_grant(3);
+    let n = fx.enroll(&token).await;
+    revealed_secret(fx.reveal(&token, &n).await);
+    let (unopened, unopened_id) = fx.offline_grant(1);
+    {
+        let mut vault = fx.vault.lock().unwrap();
+        vault.revocations.push((1, id.clone(), "revoked"));
+        vault.revocations.push((2, unopened_id, "revoked"));
+    }
+    assert_eq!(fx.app.sync_revocations().await.unwrap(), 2);
+    assert_eq!(label(&fx.unlock(&token, PIN).await), "gone");
+    assert_eq!(label(&fx.app.open(&token_form(&unopened))), "gone");
+    assert_eq!(fx.on_disk().0.grants[&id].state, LocalState::Gone);
+    assert_eq!(fx.calls(), [Revocations]);
+}
+
+#[tokio::test]
+async fn an_offline_token_never_takes_over_an_online_record() {
+    let fx = Fx::offline();
+    let (online, id) = fx.grant(2);
+    fx.enroll(&online).await;
+    let forged_mode = {
+        let mut body = fx.offline_body(2);
+        body.grant_id = id;
+        fx.seal(&body)
+    };
+    assert_eq!(label(&fx.app.open(&token_form(&forged_mode))), "gone");
+    assert_eq!(label(&fx.unlock(&forged_mode, PIN).await), "gone");
+}
+
+/// Captures every log line, to show the offline path never writes the
+/// secret or the PIN, even before the redacting logger sees it.
+struct Capture(Arc<Mutex<Vec<String>>>);
+
+impl log::Log for Capture {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        self.0.lock().unwrap().push(record.args().to_string());
+    }
+
+    fn flush(&self) {}
+}
+
+#[tokio::test]
+async fn an_offline_reveal_never_logs_the_secret_or_the_pin() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    if log::set_boxed_logger(Box::new(Capture(lines.clone()))).is_err() {
+        // Another logger owns this process (not under nextest): nothing to see.
+        return;
+    }
+    log::set_max_level(log::LevelFilter::Trace);
+    let fx = Fx::offline();
+    let (token, _) = fx.offline_grant(2);
+    let n = fx.enroll(&token).await;
+    revealed_secret(fx.reveal(&token, &n).await);
+    fx.unlock(&token, &wrong(1)).await;
+    let n = nonce(fx.unlock(&token, PIN).await);
+    revealed_secret(fx.reveal(&token, &n).await);
+    let lines = lines.lock().unwrap();
+    assert!(lines.iter().any(|l| l.contains("revealed offline")), "{lines:?}");
+    for line in lines.iter() {
+        assert!(!line.contains(SECRET) && !line.contains(PIN) && !line.contains(&token[..40]), "{line}");
+    }
 }
 
 // ── Forms and rate limits ────────────────────────────────────────────

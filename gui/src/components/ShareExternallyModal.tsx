@@ -21,6 +21,7 @@ type Created = { grant: tp.CreatedGrant; warnings: string[] };
  */
 export function ShareExternallyModal({ target, onClose }: { target: ShareTarget; onClose: () => void }) {
   const [viewers, setViewers] = useState<string[] | null>(null);
+  const [viewerInfo, setViewerInfo] = useState<Record<string, tp.ViewerInfo>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [viewer, setViewer] = useState("");
   const [address, setAddress] = useState("");
@@ -34,6 +35,8 @@ export function ShareExternallyModal({ target, onClose }: { target: ShareTarget;
   const [acknowledged, setAcknowledged] = useState(false);
   const [label, setLabel] = useState("");
   const [claimCode, setClaimCode] = useState("");
+  const [offline, setOffline] = useState(false);
+  const [acknowledgedOffline, setAcknowledgedOffline] = useState(false);
   const [problems, setProblems] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -48,6 +51,7 @@ export function ShareExternallyModal({ target, onClose }: { target: ShareTarget;
       .then((list) => {
         if (cancelled) return;
         const usable = list.keys.filter((k) => list.key_info[k] && !list.key_info[k].disabled).sort();
+        setViewerInfo(list.key_info);
         setViewers(usable);
         if (usable.length === 1) pickViewer(usable[0]);
       })
@@ -73,6 +77,15 @@ export function ShareExternallyModal({ target, onClose }: { target: ShareTarget;
   const itemPath = kind === "static" ? (target.kind === "kv" ? target.path : "") : rolePath;
   const versionNumber = version.trim() === "" ? null : Number(version);
   const addressCheck = tp.normalizeViewerAddress(address);
+  // Offline (T615) only for a static secret and a viewer the vault lets take it.
+  const offlineAvailable = kind === "static" && target.kind === "kv" && viewerInfo[viewer]?.offline_allowed === true;
+  const mode: tp.GrantMode = offline && offlineAvailable ? "offline" : "online";
+
+  function chooseOffline(on: boolean) {
+    setOffline(on);
+    setAcknowledgedOffline(false);
+    if (on) setClaimCode("");
+  }
 
   async function create() {
     const form: tp.ShareFormInput = {
@@ -85,6 +98,8 @@ export function ShareExternallyModal({ target, onClose }: { target: ShareTarget;
       label,
       claimCode,
       version: kind === "static" ? versionNumber : null,
+      mode,
+      acknowledgedOffline,
     };
     const found = tp.shareFormProblems(form);
     setProblems(found);
@@ -102,7 +117,9 @@ export function ShareExternallyModal({ target, onClose }: { target: ShareTarget;
         ttl: form.ttlSecs,
         acknowledge_static_risk: kind === "static" && acknowledged,
         label,
-        claim_code: claimCode || null,
+        claim_code: mode === "offline" ? null : claimCode || null,
+        mode,
+        acknowledge_offline_risk: mode === "offline" && acknowledgedOffline,
       });
       if (addressCheck.ok) tp.rememberViewerAddress(viewer, address);
       setClaimCodeSet(claimCode !== "");
@@ -258,7 +275,11 @@ export function ShareExternallyModal({ target, onClose }: { target: ShareTarget;
                         value={version}
                         onChange={(e) => setVersion(e.target.value)}
                         placeholder="current"
-                        hint="Empty: the version current at each reveal."
+                        hint={
+                          mode === "offline"
+                            ? "Empty: the version current now, sealed into the token."
+                            : "Empty: the version current at each reveal."
+                        }
                       />
                     )}
                   </div>
@@ -276,6 +297,14 @@ export function ShareExternallyModal({ target, onClose }: { target: ShareTarget;
                       <span>I understand: this password stays valid after the share ends until someone rotates it.</span>
                     </label>
                   </div>
+                  {offlineAvailable && (
+                    <OfflineChoice
+                      offline={offline}
+                      onOffline={chooseOffline}
+                      acknowledged={acknowledgedOffline}
+                      onAcknowledged={setAcknowledgedOffline}
+                    />
+                  )}
                 </>
               )
             )}
@@ -333,7 +362,12 @@ export function ShareExternallyModal({ target, onClose }: { target: ShareTarget;
                 label="Claim code (optional)"
                 value={claimCode}
                 onChange={(e) => setClaimCode(e.target.value)}
-                hint={`${tp.MIN_CLAIM_CODE_LEN}+ characters. Tell it to the recipient over another channel than the link.`}
+                disabled={mode === "offline"}
+                hint={
+                  mode === "offline"
+                    ? "Not for an offline share: the vault never sees it activated."
+                    : `${tp.MIN_CLAIM_CODE_LEN}+ characters. Tell it to the recipient over another channel than the link.`
+                }
               />
             </div>
             {!claimCode && (
@@ -417,6 +451,12 @@ function CreatedView({
       <p className="text-sm font-medium" role="status">
         This token is shown once: the vault does not keep it. Send it to the recipient now, as the link or the file.
       </p>
+      {grant.mode === "offline" && (
+        <p className="text-sm font-medium text-[var(--color-danger)]" role="note">
+          Offline share: this token carries the secret itself. Anyone holding it and the viewer&apos;s keys can read
+          it, so handle it as the secret.
+        </p>
+      )}
 
       {warnings.length > 0 && (
         <ul className="rounded-lg border border-yellow-500/40 bg-yellow-500/10 p-3 text-sm list-disc pl-6 space-y-1">
@@ -489,6 +529,41 @@ function CreatedView({
           You have not copied or downloaded the token. Once this dialog closes it cannot be shown again; you would have
           to revoke this share and create a new one.
         </p>
+      )}
+    </div>
+  );
+}
+
+/** The offline toggle, its warning and the acknowledgement it needs (T615). */
+function OfflineChoice({
+  offline,
+  onOffline,
+  acknowledged,
+  onAcknowledged,
+}: {
+  offline: boolean;
+  onOffline: (on: boolean) => void;
+  acknowledged: boolean;
+  onAcknowledged: (on: boolean) => void;
+}) {
+  return (
+    <div className="rounded-lg border border-[var(--color-border)] p-3 text-sm space-y-2">
+      <label className="flex items-start gap-2">
+        <input type="checkbox" checked={offline} onChange={(e) => onOffline(e.target.checked)} />
+        <span>Offline share: seal the secret into the token, for a viewer that cannot reach the vault.</span>
+      </label>
+      {offline && (
+        <div className="rounded-lg border border-red-500/40 bg-red-500/10 p-3 space-y-2" role="note">
+          <p>{tp.OFFLINE_RISK_WARNING}</p>
+          <p>
+            The vault does not see the activation or the reveals, so you are not notified of them. Revoking reaches the
+            viewer only at its next revocation sync.
+          </p>
+          <label className="flex items-start gap-2">
+            <input type="checkbox" checked={acknowledged} onChange={(e) => onAcknowledged(e.target.checked)} />
+            <span>I understand: the viewer alone enforces this share&apos;s uses, expiry and revocation.</span>
+          </label>
+        </div>
       )}
     </div>
   );

@@ -967,6 +967,10 @@ export interface RecentSession {
   /** Operator who opened it. Display name when known, else the
    *  vault entity id, else "unknown". */
   actor: string;
+  /** Login name of the human operator (entity username, else role name).
+   *  Absent on entries recorded before this field existed, and empty when
+   *  it could not be resolved. `actor` may be a machine identity. */
+  user?: string;
   /** Effective protocol of the session (`ssh` / `rdp`). */
   protocol: SessionProtocol;
 }

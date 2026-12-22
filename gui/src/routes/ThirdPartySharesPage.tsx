@@ -96,7 +96,16 @@ export function ThirdPartySharesPage() {
       ),
     },
     { key: "viewer", header: "Viewer", render: (r: tp.GrantRow) => <span className="font-mono">{r.viewer}</span> },
-    { key: "kind", header: "Kind", render: (r: tp.GrantRow) => r.kind },
+    {
+      key: "kind",
+      header: "Kind",
+      render: (r: tp.GrantRow) => (
+        <span className="flex flex-wrap items-center gap-1">
+          {r.kind}
+          {r.mode === "offline" && <Badge label="offline" variant="warning" />}
+        </span>
+      ),
+    },
     {
       key: "state",
       header: "State",
@@ -105,7 +114,12 @@ export function ThirdPartySharesPage() {
     {
       key: "uses",
       header: "Uses left",
-      render: (r: tp.GrantRow) => `${Math.max(r.max_uses - r.uses, 0)} of ${r.max_uses}`,
+      render: (r: tp.GrantRow) =>
+        r.uses === null ? (
+          <span title="Offline: only the viewer counts its uses">{`counted by the viewer (max ${r.max_uses})`}</span>
+        ) : (
+          `${Math.max(r.max_uses - r.uses, 0)} of ${r.max_uses}`
+        ),
     },
     {
       key: "expiry",
@@ -224,9 +238,12 @@ export function ThirdPartySharesPage() {
         loading={revokeBusy}
         title="Revoke share"
         message={
-          revoking?.kind === "static"
-            ? "The recipient can no longer open this share. A password already revealed stays valid until you rotate it."
-            : "The recipient can no longer open this share, and the credentials created for it are revoked."
+          revoking?.mode === "offline"
+            ? "This offline share carries the secret in its token. The viewer drops it at its next revocation sync; " +
+              "until then, and on a compromised or cloned viewer, it may still open. Rotate the password."
+            : revoking?.kind === "static"
+              ? "The recipient can no longer open this share. A password already revealed stays valid until you rotate it."
+              : "The recipient can no longer open this share, and the credentials created for it are revoked."
         }
         confirmLabel="Revoke"
       />
@@ -256,9 +273,13 @@ function GrantDetail({ id, onClose }: { id: string; onClose: () => void }) {
         ["Field", grant.item.field ?? "all"],
         ["Version", grant.item.version ?? (grant.item.type === "kv" ? "current" : "—")],
         ["Kind", grant.kind],
+        ["Mode", grant.mode === "offline" ? "offline (sealed in the token)" : "online"],
         ["Viewer", `${grant.viewer} (epoch ${grant.viewer_epoch})`],
-        ["Uses", `${grant.uses} of ${grant.max_uses}`],
-        ["Failed PIN or code attempts", `${grant.failures} of ${grant.max_failures}`],
+        ["Uses", grant.uses === null ? `counted by the viewer (max ${grant.max_uses})` : `${grant.uses} of ${grant.max_uses}`],
+        [
+          "Failed PIN or code attempts",
+          grant.failures === null ? "counted by the viewer" : `${grant.failures} of ${grant.max_failures}`,
+        ],
         ["Claim code", grant.claim_code_required ? "required" : "none"],
         ["Created", tp.formatUnix(grant.created_at)],
         ["Created by", <span key="c" className="break-all">{grant.created_by || "—"}</span>],
@@ -291,6 +312,13 @@ function GrantDetail({ id, onClose }: { id: string; onClose: () => void }) {
           {grant.kind === "static" && (
             <p className="text-sm rounded-lg border border-yellow-500/40 bg-yellow-500/10 p-3">
               Static share: rotate the password once the recipient no longer needs it.
+            </p>
+          )}
+          {grant.mode === "offline" && (
+            <p className="text-sm rounded-lg border border-red-500/40 bg-red-500/10 p-3" role="note">
+              Offline share: the secret left the vault in the token when it was created. The viewer alone enforces its
+              uses, PIN and expiry, and a revocation reaches it only at its next sync: best effort on a compromised or
+              cloned viewer.
             </p>
           )}
           {grant.leases && grant.leases.length > 0 && (

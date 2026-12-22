@@ -2588,7 +2588,12 @@ function RecentSessionsList({ resource }: { resource: ResourceMetadata }) {
             <span>via</span>
             <strong className="text-[var(--color-text)]">{e.profile_name}</strong>
             <span>by</span>
-            <span className="font-mono">{e.actor}</span>
+            {e.user && e.user !== e.actor && (
+              <strong className="text-[var(--color-text)]">{e.user}</strong>
+            )}
+            <span className="font-mono min-w-0 truncate" title={e.actor}>
+              {e.user && e.user !== e.actor ? `(${e.actor})` : e.actor}
+            </span>
           </li>
         ))}
       </ul>

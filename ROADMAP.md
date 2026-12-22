@@ -913,8 +913,9 @@ Next-up list recorded before the migration, in its order:
   - initiative: Phase 3 of [Third Party Sharing](features/third-party-sharing.md). Static sharing needs `acknowledge_static_risk`; dynamic leases are revoked when the grant ends; sharing rules may forbid static or cap the limits.
 - [x] T614 Add the external-share dialog, shares page and viewer registry to the GUI, with sender notifications (S128)
   - initiative: Phase 4 of [Third Party Sharing](features/third-party-sharing.md). Token shown once as link and `.bvshare` file.
-- [ ] T615 Add an opt-in offline mode where the token carries a static secret and the viewer enforces the limits (S128)
+- [x] T615 Add an opt-in offline mode where the token carries a static secret and the viewer enforces the limits (S128)
   - initiative: Phase 5 of [Third Party Sharing](features/third-party-sharing.md). Per viewer and per grant, weaker guarantees stated at creation, forbiddable by a sharing rule.
+  - note: token format 2 (own signature context) carries the payload; double opt-in (`viewers/<name>/offline` and `--allow-offline`), `acknowledge_offline_risk`, no claim code, `deny_external_static` forbids it; grant record v3 (`released`, counts `null`), viewer record v2, viewer store format 2 with a durable count before display, a store-creation floor and a clock high-water mark. Store rollback across a restart is not detected. See "Phase 5 as built".
 - [ ] T616 Let an outsider open a brokered, recorded session to a resource through the viewer (S128, S51, S111)
   - initiative: Phase 6 of [Third Party Sharing](features/third-party-sharing.md). `connect` grants count sessions, inject the credential server-side so the recipient never sees it, record every session, and end a live session on expiry or revocation. Design pass first: reuse of Rustion and the session broker.
 - [ ] T617 Send the share's access message by e-mail in the recipient's language, as a well-formed multipart message (S128, S28)
@@ -923,9 +924,9 @@ Next-up list recorded before the migration, in its order:
   - initiative: Phase 7 of [Third Party Sharing](features/third-party-sharing.md). URL, method, headers from encrypted secrets, body template with placeholders, success rule, idempotency key, host allow-list and SSRF checks, redacted code, capped resends, a *Send test* button. The two channels of a share must differ.
 - [ ] T619 Bind the Share Viewer's client certificate to its viewer record, enroll it with a single-use token, and build its image in CI (S128)
   - initiative: Follow-up to T612 in [Third Party Sharing](features/third-party-sharing.md). The third-party engine checks that the redeem's client certificate belongs to the signing viewer (today only the listener-wide `tls_require_and_verify_client_cert` applies), a single-use enrollment token issues the viewer's first mTLS credential (step 2 of "Viewer enrollment"), and CI plus a make target build and publish the `deploy/share-viewer` image. Authn and TLS: `make test-release` before release.
-
 - [x] T620 Name the requester in the key id of the SSH certificates the vault mints for brokered sessions, so the target's sshd log attributes the login to a person (S111, S58, S57)
   - note: The in-process `ssh/sign` sub-request carried no `auth`, so `{{token_display_name}}` rendered `unknown` (`ID vault-agents-esi-unknown`) and the target saw only the bastion's address. `BrokeredCertRequest.requester` now stamps the operator's login name (the machine's label only when no operator is bound) as the sub-request's display name; no token, policies or metadata ride along. Role templates are unchanged.
+
 ## [M9] Packaging and distribution
 > outcome: Done when the signed server image, native client installers and the downloads website with a signed manifest are published by release CI.
 

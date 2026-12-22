@@ -25,14 +25,15 @@ use crate::{
     },
     keys::{self, signer_fingerprint, viewer_fingerprint},
     model::{
-        decode_grant, decode_versioned, valid_grant_id, valid_viewer_name, validate_label, validate_ttl, validate_uses,
-        GrantKind, GrantLease, GrantRecord, GrantState, ItemRef, ItemType, LeaseState, PendingMint, ReplayMarker,
-        RevocationEntry, RevocationReason, SigningKeyRecord, ViewerRecord, GRANT_PREFIX, MAX_FAILURES, RECORD_VERSION,
-        REPLAY_PREFIX, REQUEST_SKEW_SECS, REVOCATION_PREFIX, SIGNING_KEY, VIEWER_PREFIX,
+        decode_grant, decode_versioned, decode_viewer, valid_grant_id, valid_viewer_name, validate_label, validate_ttl,
+        validate_uses, GrantKind, GrantLease, GrantMode, GrantRecord, GrantState, ItemRef, ItemType, LeaseState,
+        PendingMint, ReplayMarker, RevocationEntry, RevocationReason, SigningKeyRecord, ViewerRecord, GRANT_PREFIX,
+        MAX_FAILURES, MAX_OFFLINE_PAYLOAD_BYTES, RECORD_VERSION, REPLAY_PREFIX, REQUEST_SKEW_SECS, REVOCATION_PREFIX,
+        SIGNING_KEY, VIEWER_PREFIX,
     },
     notice::{NoticeQueue, SenderEvent, SenderNotice},
     storage::{Storage, StorageEntry},
-    token::{self, TokenBody, TOKEN_FORMAT_V1},
+    token::{self, OfflinePayload, TokenBody, TOKEN_FORMAT_V1, TOKEN_FORMAT_V2},
     viewer_request::{self, ViewerAction, ViewerRequest},
 };
 
@@ -44,6 +45,13 @@ const MAX_REVOCATIONS_PER_PAGE: usize = 1000;
 /// The warning the spec puts in front of every static share.
 pub const STATIC_RISK_WARNING: &str = "Static passwords stay valid after this share ends and cannot be taken back. \
      Dynamic credentials are safer: they are created for this share and revoked when it ends.";
+
+/// The warning in front of every offline share (T615): what the viewer
+/// enforces alone, and what that is worth on a viewer that is not honest.
+pub const OFFLINE_RISK_WARNING: &str = "An offline share carries the secret inside the token. The viewer alone \
+     counts its uses, checks its PIN and expiry, and learns of a revocation only when it next reaches the vault: \
+     on a compromised or cloned viewer, use counts and revocation are best effort. Online shares keep the vault \
+     as the authority.";
 
 /// Both halves of the write lock. Field order is drop order: the storage lock
 /// is released before the process-local one.
@@ -107,6 +115,11 @@ pub struct NewGrant {
     pub label: String,
     pub claim_code: Option<Zeroizing<String>>,
     pub created_by: String,
+    /// Online (the default) or offline (T615): a static value sealed into
+    /// the token, for a viewer that opted in.
+    pub mode: GrantMode,
+    /// Required, with `acknowledge_static_risk`, for an offline share.
+    pub acknowledge_offline_risk: bool,
 }
 
 pub struct Service {
@@ -198,8 +211,44 @@ fn validate_item(item: &ItemRef) -> Result<(), RvError> {
 fn select(data: Map<String, Value>, field: Option<&str>) -> Option<Map<String, Value>> {
     match field {
         None => Some(data),
-        Some(f) => data.get(f).cloned().map(|v| Map::from_iter([(f.to_string(), v)])),
+        Some(f) => {
+            let mut data = data;
+            let picked = data.get(f).cloned().map(|v| Map::from_iter([(f.to_string(), v)]));
+            wipe_fields(&mut data);
+            picked
+        }
     }
+}
+
+/// What an offline token carries: each field's value as the viewer shows it
+/// (a JSON string as is, anything else as its JSON text). Refused when it is
+/// empty or too large to fit a usable token.
+fn offline_payload(data: &Map<String, Value>) -> Result<OfflinePayload, RvError> {
+    let fields = data
+        .iter()
+        .map(|(name, value)| {
+            let text = match value {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            (name.clone(), text)
+        })
+        .collect();
+    let payload = OfflinePayload { fields };
+    if payload.fields.is_empty() {
+        return Err(bv_error_response_status!(400, "the secret has no field to share"));
+    }
+    let size = token::cbor(&payload).map_err(|_| bv_error_string!("could not encode the offline payload"))?.len();
+    if size > MAX_OFFLINE_PAYLOAD_BYTES {
+        return Err(bv_error_response_status!(
+            400,
+            format!(
+                "the secret takes {size} bytes in an offline token; at most {MAX_OFFLINE_PAYLOAD_BYTES} fit. Share it \
+                 online, or one field at a time"
+            )
+        ));
+    }
+    Ok(payload)
 }
 
 /// Fields every `grant.*` event carries. Never the token, the claim code,
@@ -210,6 +259,7 @@ pub fn grant_fields(grant: &GrantRecord) -> Map<String, Value> {
     m.insert("viewer".into(), json!(grant.viewer));
     m.insert("viewer_epoch".into(), json!(grant.viewer_epoch));
     m.insert("kind".into(), json!(grant.kind.as_str()));
+    m.insert("mode".into(), json!(grant.mode.as_str()));
     m.insert("state".into(), json!(grant.state.as_str()));
     m.insert("uses".into(), json!(grant.uses));
     m.insert("max_uses".into(), json!(grant.max_uses));
@@ -274,7 +324,17 @@ impl Service {
         if !valid_viewer_name(name) {
             return Ok(None);
         }
-        self.get("viewer", &viewer_key(name)).await
+        match self.storage.get_uncached(&viewer_key(name)).await? {
+            Some(entry) => Ok(Some(decode_viewer(&entry.value)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every viewer write goes through here: the record's version follows
+    /// what it holds, so an older build refuses a viewer it cannot honour.
+    async fn put_viewer(&self, viewer: &mut ViewerRecord) -> Result<(), RvError> {
+        viewer.version = viewer.record_version();
+        self.put(&viewer_key(&viewer.name), viewer).await
     }
 
     pub async fn list_viewers(&self) -> Result<Vec<String>, RvError> {
@@ -317,7 +377,7 @@ impl Service {
                 format!("viewer {name} is already registered; change its keys at viewers/{name}/rotate")
             ));
         }
-        let record = ViewerRecord {
+        let mut record = ViewerRecord {
             version: RECORD_VERSION,
             name: name.to_string(),
             kem_public_key: kem_b64.trim().to_string(),
@@ -328,8 +388,9 @@ impl Service {
             created_at: now,
             updated_at: now,
             next_revocation_seq: 1,
+            offline_allowed: false,
         };
-        self.put(&viewer_key(name), &record).await?;
+        self.put_viewer(&mut record).await?;
         Ok(record)
     }
 
@@ -362,14 +423,53 @@ impl Service {
         let epoch = viewer.epoch.checked_add(1).ok_or_else(|| bv_error_string!("viewer key epoch is exhausted"))?;
         // Grants first: a rotation cut short leaves the old keys with their
         // grants ended, and the operator's retry finishes it.
-        self.end_viewer_grants(name, "viewer_rotated", audit, now).await?;
+        self.end_viewer_grants(name, "viewer_rotated", false, audit, now).await?;
         let mut viewer = self.current_viewer(name).await?;
         viewer.epoch = epoch;
         viewer.kem_public_key = kem_b64.trim().to_string();
         viewer.dsa_public_key = dsa_b64.trim().to_string();
         viewer.fingerprint = computed;
         viewer.updated_at = now;
-        self.put(&viewer_key(name), &viewer).await?;
+        // New keys may be a new machine: its offline opt-in is asked again.
+        viewer.offline_allowed = false;
+        self.put_viewer(&mut viewer).await?;
+        Ok(viewer)
+    }
+
+    /// The vault side of the offline opt-in (T615), off by default. Turning
+    /// it off revokes the viewer's live offline grants, which reach it on its
+    /// revocation list: best effort, as everything offline is.
+    pub async fn set_viewer_offline(
+        &self,
+        name: &str,
+        allowed: bool,
+        audit: &dyn AuditSink,
+        now: i64,
+    ) -> Result<ViewerRecord, RvError> {
+        let _lock = self.lock().await?;
+        let viewer = self
+            .get_viewer(name)
+            .await?
+            .ok_or_else(|| bv_error_response_status!(404, format!("no viewer named {name}")))?;
+        if allowed && viewer.disabled {
+            return Err(bv_error_response_status!(400, format!("viewer {name} is disabled")));
+        }
+        if !allowed {
+            self.end_viewer_grants(name, "viewer_offline_disabled", true, audit, now).await?;
+        }
+        let mut viewer = self.current_viewer(name).await?;
+        let changed = viewer.offline_allowed != allowed;
+        if changed {
+            viewer.offline_allowed = allowed;
+            viewer.updated_at = now;
+            self.put_viewer(&mut viewer).await?;
+        }
+        let mut fields = Map::new();
+        fields.insert("viewer".into(), json!(viewer.name));
+        fields.insert("viewer_epoch".into(), json!(viewer.epoch));
+        fields.insert("offline_allowed".into(), json!(allowed));
+        fields.insert("changed".into(), json!(changed));
+        audit.record("viewer.offline", fields).await?;
         Ok(viewer)
     }
 
@@ -380,12 +480,12 @@ impl Service {
         self.get_viewer(name)
             .await?
             .ok_or_else(|| bv_error_response_status!(404, format!("no viewer named {name}")))?;
-        self.end_viewer_grants(name, "viewer_disabled", audit, now).await?;
+        self.end_viewer_grants(name, "viewer_disabled", false, audit, now).await?;
         let mut viewer = self.current_viewer(name).await?;
         if !viewer.disabled {
             viewer.disabled = true;
             viewer.updated_at = now;
-            self.put(&viewer_key(name), &viewer).await?;
+            self.put_viewer(&mut viewer).await?;
         }
         Ok(viewer)
     }
@@ -399,11 +499,13 @@ impl Service {
     /// Under the write lock: revoke every grant of `viewer` that is still
     /// live, each on the viewer's revocation list and audited as
     /// `grant.revoke` with `cause`. One already past its expiry is written
-    /// down as expired instead. Reads every grant record.
+    /// down as expired instead. Reads every grant record. `offline_only`
+    /// leaves its online grants alone.
     async fn end_viewer_grants(
         &self,
         viewer: &str,
         cause: &'static str,
+        offline_only: bool,
         audit: &dyn AuditSink,
         now: i64,
     ) -> Result<(), RvError> {
@@ -411,7 +513,10 @@ impl Service {
             let Some(mut grant) = self.get_grant(&id).await? else {
                 continue;
             };
-            if grant.viewer != viewer || self.settle_expiry(&mut grant, audit, now).await? {
+            if grant.viewer != viewer || (offline_only && !grant.is_offline()) {
+                continue;
+            }
+            if self.settle_expiry(&mut grant, audit, now).await? {
                 continue;
             }
             if grant.state.is_terminal() {
@@ -496,6 +601,10 @@ impl Service {
                 format!("{STATIC_RISK_WARNING} Set acknowledge_static_risk=true to share it anyway.")
             ));
         }
+        let offline = input.mode == GrantMode::Offline;
+        if offline {
+            Self::check_offline_request(&input)?;
+        }
         let dynamic = match input.kind {
             GrantKind::Dynamic => Some(self.dynamic_source()?),
             GrantKind::Static => None,
@@ -532,6 +641,16 @@ impl Service {
         if viewer.disabled {
             return Err(bv_error_response_status!(400, "viewer {} is disabled", viewer.name));
         }
+        if offline && !viewer.offline_allowed {
+            return Err(bv_error_response_status!(
+                400,
+                format!(
+                    "viewer {} does not accept offline shares; enable it at viewers/{}/offline first",
+                    viewer.name, viewer.name
+                )
+            ));
+        }
+        let mut payload = None;
         match dynamic {
             Some(source) => {
                 if !source.role_exists(&input.item).await? {
@@ -540,9 +659,14 @@ impl Service {
             }
             None => {
                 let data = items.read(&input.item).await?;
-                if data.and_then(|d| select(d, input.item.field.as_deref())).is_none() {
+                let Some(mut selected) = data.and_then(|d| select(d, input.item.field.as_deref())) else {
                     return Err(bv_error_response_status!(400, "the item, version or field to share does not exist"));
-                }
+                };
+                // An offline token carries the value as it is now; an online
+                // one reads it again at every reveal.
+                let built = if offline { Some(offline_payload(&selected)) } else { None };
+                wipe_fields(&mut selected);
+                payload = built.transpose()?;
             }
         }
         let signer = self.ensure_signing_key_locked(now).await?;
@@ -552,7 +676,7 @@ impl Service {
 
         let not_after = now.checked_add(ttl as i64).ok_or_else(|| bv_error_response_status!(400, "ttl overflows"))?;
         let body = TokenBody {
-            v: TOKEN_FORMAT_V1,
+            v: if offline { TOKEN_FORMAT_V2 } else { TOKEN_FORMAT_V1 },
             grant_id: uuid::Uuid::new_v4().to_string(),
             viewer_id: viewer.name.clone(),
             viewer_epoch: viewer.epoch,
@@ -563,9 +687,12 @@ impl Service {
             nonce: random_hex_32(),
             item: input.item.clone(),
             label: input.label.clone(),
+            offline: payload,
         };
         let sealed = token::seal(&body, &seed, &kem_public_key)
             .map_err(|e| bv_error_string!(format!("could not seal the share token: {e}")))?;
+        let payload_fields = body.offline.as_ref().map_or(0, |p| p.fields.len());
+        drop(body.offline);
         let mut grant = GrantRecord {
             version: RECORD_VERSION,
             id: body.grant_id.clone(),
@@ -578,7 +705,8 @@ impl Service {
             uses: 0,
             created_at: now,
             not_after,
-            state: GrantState::Issued,
+            // The vault never sees an offline grant again: it is released.
+            state: if offline { GrantState::Released } else { GrantState::Issued },
             failures: 0,
             token_nonce: body.nonce.clone(),
             claim_code: claim,
@@ -590,6 +718,8 @@ impl Service {
             ended_at: None,
             leases: Vec::new(),
             pending_mint: None,
+            mode: input.mode,
+            acknowledged_offline_risk: offline && input.acknowledge_offline_risk,
         };
         grant.version = grant.record_version();
         self.put(&grant_key(&grant.id), &grant).await?;
@@ -598,8 +728,48 @@ impl Service {
         fields.insert("claim_code_required".into(), json!(grant.claim_code.is_some()));
         fields.insert("acknowledged_static_risk".into(), json!(grant.acknowledged_static_risk));
         fields.insert("created_by".into(), json!(grant.created_by));
+        if offline {
+            fields.insert("acknowledged_offline_risk".into(), json!(grant.acknowledged_offline_risk));
+        }
         audit.record("grant.create", fields).await?;
+        if offline {
+            // The secret leaves the vault here, not at a reveal: say so, and
+            // hand out no token whose release is not on the record.
+            let mut fields = grant_fields(&grant);
+            fields.insert("item_path".into(), json!(grant.item.path));
+            fields.insert("item_field".into(), json!(grant.item.field));
+            fields.insert("item_version".into(), json!(grant.item.version));
+            fields.insert("payload_fields".into(), json!(payload_fields));
+            audit.record("grant.offline_release", fields).await?;
+        }
         Ok((grant, token::encode_text(&sealed)))
+    }
+
+    /// What an offline share must be before anything is read: a static
+    /// secret, both risks acknowledged, and no claim code.
+    fn check_offline_request(input: &NewGrant) -> Result<(), RvError> {
+        if input.kind != GrantKind::Static {
+            return Err(bv_error_response_status!(
+                400,
+                "an offline share carries a static secret; a dynamic share is always online"
+            ));
+        }
+        if input.claim_code.is_some() {
+            // The vault checks a claim code when the grant is activated, and
+            // it never sees an offline grant activated.
+            return Err(bv_error_response_status!(
+                400,
+                "an offline share takes no claim code: the vault never sees it activated. Send the token over a \
+                 channel only the recipient reads"
+            ));
+        }
+        if !input.acknowledge_offline_risk {
+            return Err(bv_error_response_status!(
+                400,
+                format!("{OFFLINE_RISK_WARNING} Set acknowledge_offline_risk=true to share it offline anyway.")
+            ));
+        }
+        Ok(())
     }
 
     /// Revoke a grant. A terminal grant is returned as it is; revoking twice
@@ -782,7 +952,7 @@ impl Service {
             seq.checked_add(1).ok_or_else(|| bv_error_string!("revocation sequence is exhausted"))?;
         // Reserve the number before using it: a write cut short between the
         // two leaves a gap in the list, never an entry a later one overwrites.
-        self.put(&viewer_key(&viewer.name), &viewer).await?;
+        self.put_viewer(&mut viewer).await?;
         let entry = RevocationEntry { version: RECORD_VERSION, seq, grant_id: grant.id.clone(), reason, at: now };
         self.put(&format!("{REVOCATION_PREFIX}{}/{seq:020}", viewer.name), &entry).await
     }
@@ -880,6 +1050,17 @@ impl Service {
         }
         let nonce = req.token_nonce.as_deref().unwrap_or("");
         if !bool::from(nonce.as_bytes().ct_eq(grant.token_nonce.as_bytes())) {
+            return Err(gone());
+        }
+        if grant.is_offline() {
+            // The viewer enforces an offline grant alone; the vault serves
+            // nothing for it and counts nothing.
+            log::warn!(
+                target: "security",
+                "grant {}: viewer {} sent a redeem request for an offline grant; refused",
+                grant.id,
+                viewer.name
+            );
             return Err(gone());
         }
         self.settle_expiry(&mut grant, audit, now).await?;

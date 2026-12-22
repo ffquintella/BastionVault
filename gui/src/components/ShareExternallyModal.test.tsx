@@ -125,6 +125,8 @@ describe("ShareExternallyModal", () => {
           acknowledge_static_risk: true,
           label: "DB for ACME",
           claim_code: null,
+          mode: "online",
+          acknowledge_offline_risk: false,
         },
       }),
     );
@@ -172,6 +174,64 @@ describe("ShareExternallyModal", () => {
       expect(localStorage.getItem(localStorage.key(i)!)).not.toContain(TOKEN);
     }
     expect(sessionStorage.length).toBe(0);
+  });
+
+  it("offers offline only for a viewer that allows it, and only with its own acknowledgement", async () => {
+    const user = userEvent.setup();
+    mockInvoke.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "third_party_list_viewers") {
+        return Promise.resolve({
+          keys: ["partners"],
+          key_info: { partners: { fingerprint: "bb", epoch: 1, disabled: false, offline_allowed: true } },
+        });
+      }
+      if (cmd === "third_party_create_grant") {
+        const req = (args as { request: { item_path: string; mode: string } }).request;
+        const res = created("static", req.item_path);
+        return Promise.resolve({ ...res, data: { ...res.data, mode: req.mode, state: "released", uses: null } });
+      }
+      return Promise.reject(new Error(`unexpected ${cmd}`));
+    });
+    render(
+      <ShareExternallyModal
+        target={{ kind: "kv", path: "secret/team/db", fields: ["password"], versioned: false }}
+        onClose={() => {}}
+      />,
+    );
+    await waitFor(() => expect(screen.getByLabelText("Share Viewer")).toHaveValue("partners"));
+    expect(screen.getByLabelText(/offline share/i)).toBeInTheDocument();
+    // A dynamic share is always online.
+    await user.click(screen.getByLabelText(/dynamic credential/i));
+    expect(screen.queryByLabelText(/offline share/i)).not.toBeInTheDocument();
+    await user.click(screen.getByLabelText(/static password/i));
+    await user.click(screen.getByLabelText(/this password stays valid/i));
+    await user.type(screen.getByLabelText(/claim code/i), "orange-falcon-42");
+    await user.click(screen.getByLabelText(/offline share/i));
+
+    expect(screen.getByText(/carries the secret inside the token/)).toBeInTheDocument();
+    expect(screen.getByLabelText(/claim code/i)).toBeDisabled();
+    expect(screen.getByLabelText(/claim code/i)).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "Create share" }));
+    expect(await screen.findByRole("alert", { name: "Problems" })).toHaveTextContent(/alone enforces/i);
+    expect(mockInvoke).not.toHaveBeenCalledWith("third_party_create_grant", expect.anything());
+
+    await user.click(screen.getByLabelText(/the viewer alone enforces/i));
+    await user.click(screen.getByRole("button", { name: "Create share" }));
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith(
+        "third_party_create_grant",
+        expect.objectContaining({
+          request: expect.objectContaining({
+            kind: "static",
+            mode: "offline",
+            acknowledge_offline_risk: true,
+            acknowledge_static_risk: true,
+            claim_code: null,
+          }),
+        }),
+      ),
+    );
+    expect(await screen.findByText(/this token carries the secret itself/i)).toBeInTheDocument();
   });
 
   it("says when third-party sharing is not enabled", async () => {

@@ -48,6 +48,40 @@ describe("shareFormProblems", () => {
   });
 });
 
+describe("offline shares (T615)", () => {
+  const OFFLINE: tp.ShareFormInput = { ...OK, mode: "offline", acknowledgedOffline: true };
+
+  it("needs a static secret, its own acknowledgement and no claim code", () => {
+    expect(tp.shareFormProblems(OFFLINE)).toEqual([]);
+    expect(tp.shareFormProblems({ ...OFFLINE, acknowledgedOffline: false })).toEqual([
+      "Acknowledge that the viewer alone enforces an offline share's uses and revocation.",
+    ]);
+    expect(tp.shareFormProblems({ ...OFFLINE, kind: "dynamic" })).toEqual([
+      "An offline share carries a static secret; a dynamic share is always online.",
+    ]);
+    expect(tp.shareFormProblems({ ...OFFLINE, claimCode: "123456" })).toEqual([
+      "An offline share takes no claim code: the vault never sees it activated.",
+    ]);
+    expect(tp.shareFormProblems({ ...OFFLINE, acknowledged: false })).toHaveLength(1);
+    // Online needs none of it.
+    expect(tp.shareFormProblems({ ...OK, acknowledgedOffline: false })).toEqual([]);
+  });
+
+  it("treats a released grant as live", () => {
+    expect(tp.isTerminal("released")).toBe(false);
+    expect(tp.stateVariant("released")).toBe("info");
+    const rows = tp.grantRows({
+      keys: ["a"],
+      key_info: { a: { viewer: "v", kind: "static", mode: "offline", state: "released", uses: null, max_uses: 2, not_after: 9, label: "" } },
+    });
+    expect(tp.filterGrants(rows, "all", "live", "")).toHaveLength(1);
+  });
+
+  it("carries the engine's warning word for word", () => {
+    expect(tp.OFFLINE_RISK_WARNING).toContain("on a compromised or cloned viewer, use counts and revocation are best effort");
+  });
+});
+
 describe("share link", () => {
   it("puts the token in the fragment of an https address", () => {
     expect(tp.buildShareLink("https://share.example.com/", "tok")).toBe("https://share.example.com/s#tok");

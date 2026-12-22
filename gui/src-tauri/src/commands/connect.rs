@@ -3807,11 +3807,13 @@ pub(super) async fn record_recent_session(
     let mut meta = read_resource_meta(state, resource_name).await?;
     let mut recent: Vec<Value> = meta.get("recent_sessions").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let actor = caller_display(state).await;
+    let user = caller_user(state).await;
     let entry = serde_json::json!({
         "ts": now_rfc3339(),
         "profile_id": profile.get("id").and_then(|v| v.as_str()).unwrap_or(""),
         "profile_name": profile.get("name").and_then(|v| v.as_str()).unwrap_or(""),
         "actor": actor,
+        "user": user,
         "protocol": protocol.as_str(),
     });
     recent.insert(0, entry); // newest first
@@ -3901,6 +3903,25 @@ fn libc_time_breakdown(unix: i64) -> BrokenDownTime {
 
 fn is_leap(y: i32) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+/// Human operator behind the caller's token: the entity's login name (or
+/// role name for AppRole), i.e. what the GUI sidebar shows as the signed-in
+/// principal. `actor` alone is the token display name, which for machine
+/// auth (FerroGate) is the host's SPIFFE id. Empty when it cannot be resolved.
+async fn caller_user(state: &State<'_, AppState>) -> String {
+    match make_request(state, Operation::Read, "identity/entity/self".to_string(), None).await {
+        Ok(Some(resp)) => {
+            let data = resp.data.unwrap_or_default();
+            ["username", "role_name"]
+                .iter()
+                .filter_map(|k| data.get(*k).and_then(|v| v.as_str()))
+                .find(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_string()
+        }
+        _ => String::new(),
+    }
 }
 
 async fn caller_display(state: &State<'_, AppState>) -> String {

@@ -10,12 +10,24 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{bv_error_response_status, bv_error_string, errors::RvError};
 
-/// The record version this build writes for everything but a dynamic grant.
+/// The record version this build writes for everything but a dynamic grant,
+/// an offline grant and a viewer that accepts offline grants.
 pub const RECORD_VERSION: u32 = 1;
 /// A dynamic grant (T613): its item names a dynamic-secrets role and it
 /// records the leases minted for it. A build older than T613 refuses it
 /// rather than read it as a static share; a static grant stays version 1.
 pub const GRANT_RECORD_VERSION_DYNAMIC: u32 = 2;
+/// An offline grant (T615): its secret left the vault sealed inside the
+/// token and the viewer alone counts its uses. A build older than T615
+/// refuses it rather than read it as an online grant it could redeem.
+pub const GRANT_RECORD_VERSION_OFFLINE: u32 = 3;
+/// A viewer that accepts offline grants (T615). A build older than T615
+/// refuses the record rather than rewrite it without the opt-in.
+pub const VIEWER_RECORD_VERSION_OFFLINE: u32 = 2;
+
+/// The largest offline payload, as CBOR inside the token. It keeps the token
+/// usable as a link (the fragment) and well under `token::MAX_TOKEN_BYTES`.
+pub const MAX_OFFLINE_PAYLOAD_BYTES: usize = 16 * 1024;
 
 // Storage keys under the mount's barrier-encrypted view.
 pub const VIEWER_PREFIX: &str = "viewer/";
@@ -73,11 +85,48 @@ impl GrantKind {
     }
 }
 
+/// Who enforces a grant's limits (T615). Online, the default, keeps the
+/// vault the authority on uses, failures, revocation and dynamic minting;
+/// offline seals the static value inside the token and leaves all of that to
+/// the viewer, best effort.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GrantMode {
+    #[default]
+    Online,
+    Offline,
+}
+
+impl GrantMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "online" => Some(Self::Online),
+            "offline" => Some(Self::Offline),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Offline => "offline",
+        }
+    }
+
+    pub fn is_online(&self) -> bool {
+        *self == Self::Online
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GrantState {
     /// Token emitted, not yet opened.
     Issued,
+    /// Offline grants only (T615): the secret left the vault inside the
+    /// token. The vault never sees the activation, a reveal or a PIN
+    /// failure; the grant stays here until it is revoked or expires.
+    Released,
     /// The recipient set a PIN (and gave the claim code, when one is set).
     Activated,
     /// At least one reveal done, uses left, not expired.
@@ -96,6 +145,7 @@ impl GrantState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Issued => "issued",
+            Self::Released => "released",
             Self::Activated => "activated",
             Self::Active => "active",
             Self::Exhausted => "exhausted",
@@ -152,6 +202,23 @@ pub struct ViewerRecord {
     pub updated_at: i64,
     /// Next sequence number of this viewer's revocation list.
     pub next_revocation_seq: u64,
+    /// The vault-side opt-in to offline grants (T615), off by default and
+    /// cleared by a key rotation. A record that sets it is version
+    /// [`VIEWER_RECORD_VERSION_OFFLINE`]; absent otherwise, so a viewer that
+    /// never opted in keeps its version-1 record unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offline_allowed: bool,
+}
+
+impl ViewerRecord {
+    /// The version this viewer is written as.
+    pub fn record_version(&self) -> u32 {
+        if self.offline_allowed {
+            VIEWER_RECORD_VERSION_OFFLINE
+        } else {
+            RECORD_VERSION
+        }
+    }
 }
 
 /// Argon2id parameters and output for a claim code; never the code.
@@ -211,6 +278,14 @@ pub struct GrantRecord {
     /// is abandoned. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_mint: Option<PendingMint>,
+    /// Offline grants (T615) carry their static value in the token and are
+    /// counted by the viewer; absent for an online grant, whose record is
+    /// unchanged.
+    #[serde(default, skip_serializing_if = "GrantMode::is_online")]
+    pub mode: GrantMode,
+    /// Recorded, and audited, for offline grants only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledged_offline_risk: bool,
 }
 
 /// How long a dynamic reveal's reservation holds off the next reveal. A node
@@ -285,10 +360,15 @@ pub struct GrantLease {
 impl GrantRecord {
     /// The version this grant is written as.
     pub fn record_version(&self) -> u32 {
-        match self.kind {
-            GrantKind::Static => RECORD_VERSION,
-            GrantKind::Dynamic => GRANT_RECORD_VERSION_DYNAMIC,
+        match (self.mode, self.kind) {
+            (GrantMode::Offline, _) => GRANT_RECORD_VERSION_OFFLINE,
+            (GrantMode::Online, GrantKind::Static) => RECORD_VERSION,
+            (GrantMode::Online, GrantKind::Dynamic) => GRANT_RECORD_VERSION_DYNAMIC,
         }
+    }
+
+    pub fn is_offline(&self) -> bool {
+        self.mode == GrantMode::Offline
     }
 
     pub fn has_outstanding_leases(&self) -> bool {
@@ -366,18 +446,44 @@ pub fn decode_versioned<T: DeserializeOwned>(what: &str, bytes: &[u8]) -> Result
     decode_versions(what, bytes, &[RECORD_VERSION])
 }
 
-/// Decode a stored grant: version 1, or 2 for a dynamic grant (T613). The
-/// version must agree with the kind, so neither can be read as the other.
+/// Decode a stored grant: version 1, 2 for a dynamic grant (T613) or 3 for an
+/// offline grant (T615). The version must agree with the kind and the mode,
+/// so none can be read as another, and an offline grant is static only.
 pub fn decode_grant(bytes: &[u8]) -> Result<GrantRecord, RvError> {
-    let grant: GrantRecord = decode_versions("grant", bytes, &[RECORD_VERSION, GRANT_RECORD_VERSION_DYNAMIC])?;
-    if grant.version != grant.record_version() {
+    let accepted = [RECORD_VERSION, GRANT_RECORD_VERSION_DYNAMIC, GRANT_RECORD_VERSION_OFFLINE];
+    let grant: GrantRecord = decode_versions("grant", bytes, &accepted)?;
+    // The vault sees no activation, reveal or failure of an offline grant,
+    // so it is released until revoked or expired; an online one never is.
+    let offline_state_ok = match grant.mode {
+        GrantMode::Offline => matches!(grant.state, GrantState::Released | GrantState::Revoked | GrantState::Expired),
+        GrantMode::Online => grant.state != GrantState::Released,
+    };
+    let consistent = grant.version == grant.record_version()
+        && !(grant.is_offline() && grant.kind != GrantKind::Static)
+        && offline_state_ok;
+    if !consistent {
         return Err(bv_error_string!(format!(
-            "stored third-party grant record has version {} for a {} grant",
+            "stored third-party grant record has version {} for a {} {} grant in state {}",
             grant.version,
-            grant.kind.as_str()
+            grant.mode.as_str(),
+            grant.kind.as_str(),
+            grant.state.as_str()
         )));
     }
     Ok(grant)
+}
+
+/// Decode a stored viewer: version 1, or 2 for one that accepts offline
+/// grants (T615). The version must agree with the opt-in.
+pub fn decode_viewer(bytes: &[u8]) -> Result<ViewerRecord, RvError> {
+    let viewer: ViewerRecord = decode_versions("viewer", bytes, &[RECORD_VERSION, VIEWER_RECORD_VERSION_OFFLINE])?;
+    if viewer.version != viewer.record_version() {
+        return Err(bv_error_string!(format!(
+            "stored third-party viewer record has version {} with offline_allowed={}",
+            viewer.version, viewer.offline_allowed
+        )));
+    }
+    Ok(viewer)
 }
 
 fn decode_versions<T: DeserializeOwned>(what: &str, bytes: &[u8], accepted: &[u32]) -> Result<T, RvError> {
@@ -581,6 +687,87 @@ pub(crate) mod tests {
             ended_at: None,
             leases: Vec::new(),
             pending_mint: None,
+            mode: GrantMode::Online,
+            acknowledged_offline_risk: false,
         }
+    }
+
+    pub(crate) fn sample_viewer() -> ViewerRecord {
+        ViewerRecord {
+            version: RECORD_VERSION,
+            name: "dmz".into(),
+            kem_public_key: "a2Vt".into(),
+            dsa_public_key: "ZHNh".into(),
+            fingerprint: "ab".repeat(32),
+            epoch: 1,
+            disabled: false,
+            created_at: 1,
+            updated_at: 1,
+            next_revocation_seq: 1,
+            offline_allowed: false,
+        }
+    }
+
+    fn json_with(value: &impl Serialize, change: impl FnOnce(&mut serde_json::Value)) -> Vec<u8> {
+        let mut v = serde_json::to_value(value).unwrap();
+        change(&mut v);
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    /// Old records still read: a version-1 grant and viewer written before
+    /// T615 carry no `mode` and no `offline_allowed`, and are online.
+    #[test]
+    fn records_written_before_offline_mode_still_read_as_online() {
+        let g = sample_grant();
+        let bytes = serde_json::to_vec(&g).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("mode") && !text.contains("offline"), "{text}");
+        let read = decode_grant(&bytes).unwrap();
+        assert_eq!((read.mode, read.version), (GrantMode::Online, 1));
+        let v = sample_viewer();
+        let bytes = serde_json::to_vec(&v).unwrap();
+        assert!(!String::from_utf8(bytes.clone()).unwrap().contains("offline"));
+        assert!(!decode_viewer(&bytes).unwrap().offline_allowed);
+    }
+
+    /// The version names the mode: an offline grant is version 3, static,
+    /// and released (or ended); any disagreement is refused, never guessed.
+    #[test]
+    fn an_offline_grant_is_version_3_and_nothing_else_reads_as_one() {
+        let mut g = sample_grant();
+        g.mode = GrantMode::Offline;
+        g.state = GrantState::Released;
+        g.acknowledged_offline_risk = true;
+        g.version = g.record_version();
+        assert_eq!(g.version, GRANT_RECORD_VERSION_OFFLINE);
+        assert_eq!(decode_grant(&serde_json::to_vec(&g).unwrap()).unwrap(), g);
+
+        let as_v1 = json_with(&g, |v| v["version"] = 1.into());
+        assert!(decode_grant(&as_v1).is_err(), "an offline grant labelled version 1");
+        let online_v3 = json_with(&sample_grant(), |v| v["version"] = 3.into());
+        assert!(decode_grant(&online_v3).is_err(), "an online grant labelled version 3");
+        let dynamic = json_with(&g, |v| v["kind"] = "dynamic".into());
+        assert!(decode_grant(&dynamic).is_err(), "offline is static only");
+        let activated = json_with(&g, |v| v["state"] = "activated".into());
+        assert!(decode_grant(&activated).is_err(), "the vault never sees an offline activation");
+        let released_online = json_with(&sample_grant(), |v| v["state"] = "released".into());
+        assert!(decode_grant(&released_online).is_err());
+        let revoked = json_with(&g, |v| v["state"] = "revoked".into());
+        assert_eq!(decode_grant(&revoked).unwrap().state, GrantState::Revoked);
+        let unknown = json_with(&g, |v| v["mode"] = "sideways".into());
+        assert!(decode_grant(&unknown).is_err());
+    }
+
+    #[test]
+    fn a_viewer_that_accepts_offline_grants_is_version_2_and_only_that() {
+        let mut v = sample_viewer();
+        v.offline_allowed = true;
+        v.version = v.record_version();
+        assert_eq!(v.version, VIEWER_RECORD_VERSION_OFFLINE);
+        assert!(decode_viewer(&serde_json::to_vec(&v).unwrap()).unwrap().offline_allowed);
+        assert!(decode_viewer(&json_with(&v, |j| j["version"] = 1.into())).is_err());
+        let not_opted_in_v2 = json_with(&sample_viewer(), |j| j["version"] = 2.into());
+        assert!(decode_viewer(&not_opted_in_v2).is_err());
+        assert!(decode_viewer(&json_with(&v, |j| j["version"] = 3.into())).is_err());
     }
 }
