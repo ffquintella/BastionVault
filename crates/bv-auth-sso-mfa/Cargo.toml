@@ -1,6 +1,6 @@
 [package]
 name = "bv-auth-sso-mfa"
-version = "0.41.0"
+version = "0.41.1"
 edition = "2021"
 description = "BastionVault's second factor for SSO logins: an OIDC/SAML login held until a TOTP code or FIDO2 assertion is verified"
 license = "Apache-2.0"
